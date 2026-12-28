@@ -156,6 +156,12 @@ def allocate_port():
         s.close()
 
 
+def esperar_tentativa_recusada():
+    # A parada termina a entrega em andamento. No Windows a recusa de uma porta sem servidor
+    # pode demorar ate o --connect-timeout de 2 s; espera ela acabar antes de medir a parada.
+    time.sleep(3.0 if IS_WIN else 0.25)
+
+
 class App:
     def __init__(self, responder):
         self.responder = responder
@@ -1094,7 +1100,7 @@ def part_e(ck):
                          "--max-time", "5", "--connect-timeout", "2"], tmp_base=tmp)
     okw = wait_for(lambda: srv_a.count() >= 5 and srv_g.count() >= 5, 2.5)
     got_ms = (time.monotonic() - tstart) * 1000.0
-    time.sleep(0.25)
+    esperar_tentativa_recusada()
     res = stop_outbox(proc, stopf)
     need(okw, f"E1 alpha={srv_a.count()} gamma={srv_g.count()}")
     need(got_ms < 2000.0, f"E1 tempo {got_ms:.0f}ms >= 2000ms")
@@ -1230,7 +1236,7 @@ def part_e(ck):
                          env_extra={"BLOOD_THREADS": "1"}, tmp_base=tmp4)
     okw4 = wait_for(lambda: srv_a4.count() >= 3 and srv_g4.count() >= 3, 3.0)
     ms4 = (time.monotonic() - t4) * 1000.0
-    time.sleep(0.2)
+    esperar_tentativa_recusada()
     res4 = stop_outbox(proc4, stopf4)
     need(okw4, f"E4 counts a={srv_a4.count()} g={srv_g4.count()}")
     need(ms4 < 2000.0, f"E4 tempo {ms4:.0f}ms")
