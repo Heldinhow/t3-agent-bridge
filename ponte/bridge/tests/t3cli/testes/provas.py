@@ -447,6 +447,207 @@ def parte_execucao(binario, work, c):
     c.check("constantes", (rc.stdout or "").strip().startswith("TIMEOUT_MS=560000"), (rc.stdout or "").strip()[:120])
 
 
+def render_launcher(exe, entry, lpath, t3home, force_unicode=None):
+    vals = [exe, entry, lpath, t3home]
+    uni = any(ord(ch) > 127 for v in vals for ch in v)
+    if force_unicode is not None:
+        uni = bool(force_unicode)
+    ee = [v.replace("%", "%%") for v in vals]
+    exe_e, entry_e, lpath_e, home_e = ee
+    lines = [
+        "@echo off",
+        "rem Written by T3 Code: runs the desktop app's bundled t3 CLI.",
+        "setlocal EnableExtensions DisableDelayedExpansion",
+    ]
+    if uni:
+        lines += [
+            "for /f \"tokens=2 delims=:.\" %%c in ('chcp') do set \"t3_codepage=%%c\"",
+            "chcp 65001 >nul",
+        ]
+    lines += [
+        f"set \"T3CODE_CLI_PATH={lpath_e}\"",
+        f"if not defined T3CODE_HOME set \"T3CODE_HOME={home_e}\"",
+        "set \"ELECTRON_RUN_AS_NODE=1\"",
+        "set \"T3CODE_DESKTOP_CLI_LAUNCHER=1\"",
+        f"if exist \"{exe_e}\" goto run",
+    ]
+    if uni:
+        lines.append("chcp %t3_codepage% >nul")
+    lines += [
+        "echo T3 Code has moved or been removed. Open the app once to update this command. 1>&2",
+        "exit /b 127",
+        ":run",
+        f"\"{exe_e}\" \"{entry_e}\" %*",
+        "set \"t3_exit=%ERRORLEVEL%\"",
+    ]
+    if uni:
+        lines.append("chcp %t3_codepage% >nul")
+    lines.append("exit /b %t3_exit%")
+    return "\r\n".join(lines) + "\r\n"
+
+
+def escrever_bytes(path, data):
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+def chamar_resolve(binario, cli_path):
+    r = rodar([binario, "resolve", "--cli", cli_path], timeout=30)
+    linhas = [l.strip() for l in (r.stdout or "").splitlines() if l.strip()]
+    if not linhas:
+        return {"parse_error": (r.stdout or "") + (r.stderr or ""), "rc": r.returncode}
+    try:
+        return json.loads(linhas[-1])
+    except Exception:
+        return {"parse_error": linhas[-1][:200], "rc": r.returncode}
+
+
+def parte_launcher(binario, work, c):
+    if not WIN:
+        r = chamar_resolve(binario, "/usr/bin/true")
+        c.check("launcher.posix_caminho_igual",
+                r.get("ok") is True and r.get("program") == "/usr/bin/true"
+                and r.get("prefix_args") == [] and r.get("env") == [], str(r)[:200])
+        r2 = chamar_resolve(binario, "/tmp/qualquer.cmd")
+        c.check("launcher.posix_cmd_nao_e_lido",
+                r2.get("ok") is True and r2.get("program") == "/tmp/qualquer.cmd"
+                and r2.get("prefix_args") == [] and r2.get("env") == [], str(r2)[:200])
+        c.info("launcher.windows: tabela de reconhecimento pulada fora do Windows")
+        return
+
+    base = os.path.join(work, "launcher", "casos espaço % ç")
+    os.makedirs(base, exist_ok=True)
+    ascii_dir = os.path.join(work, "launcher", "ascii com espaco %100%")
+    os.makedirs(os.path.join(ascii_dir, "app 100%"), exist_ok=True)
+    exe_ascii = os.path.join(ascii_dir, "app 100%", "T3 fake.exe")
+    escrever_bytes(exe_ascii, b"MZ\r\n")
+    entry_ascii = os.path.join(ascii_dir, "resources %TEMP%", "bin.mjs")
+    home_ascii = os.path.join(ascii_dir, "home %USERPROFILE%")
+    lpath_ascii = os.path.join(ascii_dir, "t3.cmd")
+
+    uni_dir = os.path.join(base, "laçador %EXE%")
+    os.makedirs(uni_dir, exist_ok=True)
+    exe_uni = os.path.join(uni_dir, "T3 Código Ação.exe")
+    escrever_bytes(exe_uni, b"MZ\r\n")
+    entry_uni = os.path.join(uni_dir, "binário ção %ENTRY%.mjs")
+    home_uni = os.path.join(base, "\.t3 ação %HOME%")
+    lpath_uni = os.path.join(base, "t3 ç %PATH%.cmd")
+
+    def env_esp(lpath):
+        return [f"T3CODE_CLI_PATH={lpath}", "ELECTRON_RUN_AS_NODE=1", "T3CODE_DESKTOP_CLI_LAUNCHER=1"]
+
+    def caso_ok(label, exe, entry, lpath, home, texto=None, ext="cmd"):
+        if texto is None:
+            texto = render_launcher(exe, entry, lpath, home)
+        escrever_bytes(lpath, texto)
+        r = chamar_resolve(binario, lpath)
+        c.check("launcher." + label,
+                r.get("ok") is True and r.get("program") == exe
+                and r.get("prefix_args") == [entry] and r.get("env") == env_esp(lpath),
+                str(r)[:260])
+        return texto
+
+    texto_ascii = caso_ok("ascii_espaco_porcento", exe_ascii, entry_ascii, lpath_ascii, home_ascii)
+    # Variante com acentos em cada um dos quatro valores.
+    caso_ok("unicode_quatro_valores", exe_uni, entry_uni, lpath_uni, home_uni)
+    # Somente um valor com acento ja exige as quatro linhas [U].
+    lpath_home = os.path.join(ascii_dir, "t3 uni home.cmd")
+    home_uni_only = os.path.join(ascii_dir, "home ação")
+    caso_ok("unicode_so_t3home", exe_ascii, entry_ascii, lpath_home, home_uni_only)
+    lpath_only = os.path.join(base, "t3 só launcher.cmd")
+    caso_ok("unicode_so_launcher", exe_ascii, entry_ascii, lpath_only, home_ascii)
+    # Extensao .CMD em maiuscula e lida como launcher.
+    lpath_upper = os.path.join(ascii_dir, "T3UPPER.CMD")
+    caso_ok("cmd_maiuscula", exe_ascii, entry_ascii, lpath_upper, home_ascii)
+    # Valores com %% literal: cada % e dobrado no arquivo e desfeito no resultado.
+    lpath_pp = os.path.join(ascii_dir, "t3 %% duplo.cmd")
+    home_pp = os.path.join(ascii_dir, "home %% duplo")
+    caso_ok("porcento_duplo", exe_ascii, entry_ascii, lpath_pp, home_pp)
+
+    def caso_recusa(label, cli_path, texto=None, detalhe_proibido=None):
+        if texto is not None:
+            escrever_bytes(cli_path, texto)
+        r = chamar_resolve(binario, cli_path)
+        d = r.get("detail", "")
+        ok = (r.get("ok") is False and r.get("kind") == "refused" and isinstance(d, str)
+              and d and "T3 Code" in d
+              and "rewrite" in d and "update the bridge" in d
+              and (detalhe_proibido is None or detalhe_proibido not in d))
+        c.check("launcher." + label, ok, str(r)[:260])
+
+    def caso_nao_encontrado(label, cli_path, texto=None):
+        if texto is not None:
+            escrever_bytes(cli_path, texto)
+        r = chamar_resolve(binario, cli_path)
+        c.check("launcher." + label,
+                r.get("ok") is False and r.get("kind") == "not_found"
+                and isinstance(r.get("detail"), str) and len(r.get("detail", "")) > 0,
+                str(r)[:260])
+
+    # Um arquivo adulterado por tipo de adulteracao.
+    p = os.path.join(base, "tamper_casos", "t3.cmd")
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    e_ok, en_ok, h_ok = exe_ascii, entry_ascii, home_ascii
+    l_ok = p
+    valid = render_launcher(e_ok, en_ok, l_ok, h_ok)
+    valid_uni = render_launcher(exe_uni, entry_uni, l_ok, home_uni)
+
+    caso_recusa("tamper_lf", p, valid.replace("\r\n", "\n"))
+    caso_recusa("tamper_sem_crlf_final", p, valid[:-2])
+    caso_recusa("tamper_linha_extra", p, valid + "echo extra\r\n")
+    caso_recusa("tamper_linha_extra_no_meio", p, valid.replace(":run\r\n", ":run\r\necho extra\r\n"))
+    caso_recusa("tamper_bom", p, b"\xef\xbb\xbf" + valid.encode("utf-8"))
+    ordem = valid.replace('set "ELECTRON_RUN_AS_NODE=1"\r\nset "T3CODE_DESKTOP_CLI_LAUNCHER=1"',
+                         'set "T3CODE_DESKTOP_CLI_LAUNCHER=1"\r\nset "ELECTRON_RUN_AS_NODE=1"')
+    caso_recusa("tamper_ordem", p, ordem)
+    caso_recusa("tamper_texto_fixo", p, valid.replace("1>&2", "1>&1"))
+    caso_recusa("tamper_setlocal", p, valid.replace("setlocal EnableExtensions DisableDelayedExpansion", "setlocal"))
+    caso_recusa("tamper_espaco_fim_linha", p, valid.replace("@echo off\r\n", "@echo off \r\n"))
+    caso_recusa("tamper_sem_u_com_acento", p, render_launcher(exe_uni, entry_uni, l_ok, home_uni, force_unicode=False))
+    l_ascii_u = os.path.join(ascii_dir, "t3 u ascii.cmd")
+    caso_recusa("tamper_u_com_ascii", l_ascii_u, render_launcher(exe_ascii, entry_ascii, l_ascii_u, home_ascii, force_unicode=True))
+    uma_u_menos = valid_uni.replace("chcp %t3_codepage% >nul\r\n", "", 1)
+    caso_recusa("tamper_u_parcial", p, uma_u_menos)
+    caso_recusa("tamper_porcento_sozinho", p, valid.replace("%%", "%", 1))
+    caso_recusa("tamper_aspas_valor", p, render_launcher(e_ok, en_ok, os.path.join(base, 't3 "aspas".cmd'), h_ok))
+    caso_recusa("tamper_controle_valor", p, render_launcher(e_ok, en_ok, os.path.join(base, "t3\x01ctl.cmd"), h_ok))
+    caso_recusa("tamper_valor_vazio", p, render_launcher(e_ok, en_ok, l_ok, ""))
+    caso_recusa("tamper_utf8_invalido", p, valid.encode("utf-8") + b"\xff\xfe")
+    caso_recusa("tamper_exe_unc", p, render_launcher(r"\\srv\share\t3.exe", en_ok, l_ok, h_ok))
+    caso_recusa("tamper_exe_cmd", p, render_launcher(os.path.join(base, "outro.cmd"), en_ok, l_ok, h_ok))
+    caso_recusa("tamper_exe_bat", p, render_launcher(os.path.join(base, "outro.bat"), en_ok, l_ok, h_ok))
+    caso_recusa("tamper_exe_txt", p, render_launcher(os.path.join(base, "outro.txt"), en_ok, l_ok, h_ok))
+    caso_recusa("tamper_exe_relativo", p, render_launcher("t3.exe", en_ok, l_ok, h_ok))
+    caso_recusa("tamper_exe_chars", p, render_launcher(os.path.join(base, "bad|t3.exe"), en_ok, l_ok, h_ok))
+    caso_recusa("tamper_entry_relativo", p, render_launcher(e_ok, "bin.mjs", l_ok, h_ok))
+    caso_recusa("tamper_entry_unc", p, render_launcher(e_ok, r"\\srv\share\bin.mjs", l_ok, h_ok))
+    caso_recusa("tamper_entry_chars", p, render_launcher(e_ok, os.path.join(base, "bad|bin.mjs"), l_ok, h_ok))
+    marcador = "MARCADOR-NO-CONTEUDO-4f2"
+    caso_recusa("tamper_sem_vazar_conteudo", p,
+                valid.replace("@echo off\r\n", "@echo off\r\necho " + marcador + " > marcador.txt\r\n"),
+                detalhe_proibido=marcador)
+    caso_recusa("tamper_grande", p, valid + ("x" * 20000))
+    # Cria o diretorio com extensao .cmd para a recusa por nao ser arquivo regular.
+    d_cmd = os.path.join(base, "pasta.cmd")
+    os.makedirs(d_cmd, exist_ok=True)
+    caso_recusa("tamper_diretorio", d_cmd)
+    # .bat nunca e lido, mesmo com o conteudo exato do modelo.
+    bat = os.path.join(base, "t3.bat")
+    caso_recusa("bat_sempre_recusado", bat, render_launcher(e_ok, en_ok, bat, h_ok))
+    # .cmd que nao e o modelo.
+    outro = os.path.join(base, "outro_qualquer.cmd")
+    caso_recusa("cmd_qualquer_recusado", outro, "@echo off\r\necho marcador\r\n")
+
+    # Launcher e executavel ausentes.
+    caso_nao_encontrado("launcher_ausente", os.path.join(base, "nao_existe.cmd"))
+    faltando_exe = os.path.join(base, "exe_ausente", "T3 Faltando.exe")
+    launcher_faltando = os.path.join(base, "t3_exe_ausente.cmd")
+    caso_nao_encontrado("executavel_ausente", launcher_faltando,
+                        render_launcher(faltando_exe, entry_ascii, launcher_faltando, home_ascii))
+
+
 def main():
     binario = os.path.abspath(sys.argv[1])
     work = os.path.abspath(sys.argv[2])
@@ -454,6 +655,7 @@ def main():
     c = C()
     parte_vetores(binario, work, c)
     parte_execucao(binario, work, c)
+    parte_launcher(binario, work, c)
     return c.fim()
 
 

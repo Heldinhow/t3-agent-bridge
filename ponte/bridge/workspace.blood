@@ -24,6 +24,7 @@ Workspace {
         "tests/outbox/fakecurl",
         "lib/status",
         "tests/status",
+        "lib/launcher",
         "lib/t3cli",
         "tests/t3cli",
         "lib/ws_t3",
