@@ -1,5 +1,5 @@
 #!/bin/bash
-# Instala o Blood 0.0.23 fixado (conferindo SHA-256) e compila os 11 programas neste sistema.
+# Instala o Blood 0.0.23 fixado (conferindo SHA-256) e compila os programas neste sistema.
 # Uso: build.sh <pasta de resultados>. Sai com 1 se algum programa não compilar.
 set -uo pipefail
 OUT="$1"; mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
@@ -60,7 +60,7 @@ prova_resumo() {
     store) grep -a -m1 '^=== RESUMO GERAL' "$2" | sed 's/^=== //; s/ ===$//' ;;
     cfg) grep -a -m1 -E '^=== (TODAS AS PARTES OK|ALGUMA PARTE FALHOU)' "$2" | sed 's/^=== //; s/ ===$//' ;;
     runner|command_folder) grep -a -m1 -E '^RESUMO (GERAL |)' "$2" ;;
-    events|status|t3cli|outbox|ws_t3|arbiter|totp|http_inbox|protocol|http_api) grep -a -m1 -E '^RESULTADO GERAL:' "$2" ;;
+    events|status|t3cli|outbox|ws_t3|arbiter|totp|http_inbox|protocol|http_api|docs) grep -a -m1 -E '^RESULTADO GERAL:' "$2" ;;
   esac
 }
 if [ "$(uname -s)" = Linux ] && sudo -n true 2>/dev/null; then
@@ -86,4 +86,10 @@ for PAR in "runner runner_prova.main" "cfg cfgprovar.main" "store store.teste.ma
     echo "prova $S PULADA: $M nao compilou" | tee -a "$OUT/resumo.txt"
   fi
 done
+echo "=== docs (blocos JSON, links, paridade EN/PT e exemplos curl/PowerShell) ==="
+PRONTO=1 bash "tests/docs/provar.sh" > "$OUT/prova-docs.log" 2>&1 < /dev/null; R=$?
+cat "tests/docs/saida.txt" >> "$OUT/prova-docs.log" 2>/dev/null || true
+[ $R = 0 ] || FALHAS=$((FALHAS+1))
+echo "prova docs rc=$R $(grep -a -m1 -E '^RESULTADO GERAL:' tests/docs/saida.txt 2>/dev/null)" | tee -a "$OUT/resumo.txt"
+grep -a -E 'CHECK FALHOU|RESULTADO GERAL: HA FALHAS' "$OUT/prova-docs.log" | head -40 | tee -a "$OUT/resumo.txt" || true
 echo "falhas=$FALHAS" | tee -a "$OUT/resumo.txt"; [ $FALHAS = 0 ]

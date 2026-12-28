@@ -190,6 +190,13 @@ R_HTTP=$?
 T_HTTP=$(( $(agora) - t0 ))
 [ "$R_HTTP" = "0" ] || cat "$BRIDGE/tests/http_api/saida.txt"
 
+echo "=== docs (blocos JSON, links, paridade e exemplos curl/PowerShell) ==="
+t0=$(agora)
+PRONTO=1 bash "$BRIDGE/tests/docs/provar.sh" > "$TMP/docs.log" 2>&1
+R_DOCS=$?
+T_DOCS=$(( $(agora) - t0 ))
+[ "$R_DOCS" = "0" ] || cat "$BRIDGE/tests/docs/saida.txt"
+
 # Resumo e contagens (mínimos por sistema quando a cobertura difere)
 conta() {
   local n
@@ -243,6 +250,8 @@ PROTO_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/protocol/saida.txt")
 PROTO_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/protocol/saida.txt")
 HTTP_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/http_api/saida.txt")
 HTTP_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/http_api/saida.txt")
+DOCS_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/docs/saida.txt")
+DOCS_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/docs/saida.txt")
 TOTAL=$(( $(agora) - INICIO ))
 
 echo "=== resumo ==="
@@ -267,6 +276,7 @@ echo "arbiter: rc=$R_AR checks=${AR_CHECKS} (min=87) geral_ok=${AR_OK} tempo=${T
 echo "totp:    rc=$R_TOTP checks=${TOTP_CHECKS} (min=50) geral_ok=${TOTP_OK} tempo=${T_TOTP}s"
 echo "http_inbox: rc=$R_INBOX checks=${INBOX_CHECKS} (min=47) geral_ok=${INBOX_OK} tempo=${T_INBOX}s"
 echo "http_api: rc=$R_HTTP checks=${HTTP_CHECKS} (min=130) geral_ok=${HTTP_OK} tempo=${T_HTTP}s"
+echo "docs:    rc=$R_DOCS checks=${DOCS_CHECKS} (min=30) geral_ok=${DOCS_OK} tempo=${T_DOCS}s"
 echo "tempo_total=${TOTAL}s"
 if [ "$R_STORE" = "0" ] && [ "$ST_PROVAS" = "17" ] && [ "$ST_OK" = "1" ] \
    && [ "$R_CFG" = "0" ] && [ "$CFG_PARTES" = "7" ] && [ "$CFG_OK" = "1" ] \
@@ -284,7 +294,8 @@ if [ "$R_STORE" = "0" ] && [ "$ST_PROVAS" = "17" ] && [ "$ST_OK" = "1" ] \
    && [ "$R_AR" = "0" ] && [ "$AR_OK" = "1" ] && [ "$AR_CHECKS" -ge 87 ] \
    && [ "$R_TOTP" = "0" ] && [ "$TOTP_OK" = "1" ] && [ "$TOTP_CHECKS" -ge 50 ] \
    && [ "$R_INBOX" = "0" ] && [ "$INBOX_OK" = "1" ] && [ "$INBOX_CHECKS" -ge 47 ] \
-   && [ "$R_HTTP" = "0" ] && [ "$HTTP_OK" = "1" ] && [ "$HTTP_CHECKS" -ge 130 ]; then
+   && [ "$R_HTTP" = "0" ] && [ "$HTTP_OK" = "1" ] && [ "$HTTP_CHECKS" -ge 130 ] \
+   && [ "$R_DOCS" = "0" ] && [ "$DOCS_OK" = "1" ] && [ "$DOCS_CHECKS" -ge 30 ]; then
   echo "RESULTADO GERAL: TODOS OS CHECKS PASSARAM"
   exit 0
 else
