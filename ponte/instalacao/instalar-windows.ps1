@@ -29,7 +29,7 @@ if (-not (Test-Path -LiteralPath $Config -PathType Leaf)) { throw "config nao en
 $Root = [System.IO.Path]::GetFullPath($Root)
 $binDir = Join-Path $Root "bin"
 $secretsDir = Join-Path $Root "secrets"
-$mailboxDir = Join-Path $Root "mailbox"
+$commandsDir = Join-Path $Root "commands"
 $destExe = Join-Path $binDir "ponte.exe"
 $destCfg = Join-Path $Root "config.json"
 $logPath = Join-Path $Root "ponte.log"
@@ -43,7 +43,7 @@ $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 & icacls $Root /inheritance:r /grant:r "*${sid}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "icacls falhou na raiz $Root" }
 
-New-Item -ItemType Directory -Force -Path $binDir, $secretsDir, $mailboxDir | Out-Null
+New-Item -ItemType Directory -Force -Path $binDir, $secretsDir, $commandsDir | Out-Null
 Copy-Item -LiteralPath $PonteExe -Destination $destExe -Force
 if (-not (Test-Path -LiteralPath $destCfg)) {
     Copy-Item -LiteralPath $Config -Destination $destCfg

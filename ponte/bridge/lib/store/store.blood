@@ -111,6 +111,15 @@ pub enum RefLookupInfo {
     NotFound,
 }
 
+// Resolucao do ref curto (derivado de canal + pedido) entre pedidos abertos daquele
+// canal. Zero ou mais de um pedido correspondente e recusa sem efeito.
+@derive(std.Eq, std.Show)
+pub enum OpenRefResult {
+    Found { request_id: str },
+    NotFound,
+    Ambiguous,
+}
+
 @derive(Copy, std.Eq, std.Show)
 pub enum FinishOutcome { Confirmed, AlreadyDecided, Expired, Cancelled, Failed }
 
@@ -134,6 +143,12 @@ pub struct UnfinishedRequest {
 }
 
 // Linha de requests para leitura pontual (repeticao de answer_id e conferencia de desfecho).
+@derive(std.Eq)
+pub struct PendingRef {
+    pub request_id: str,
+    pub ref_id: str,
+}
+
 @derive(std.Eq, std.Show)
 pub struct RequestInfo {
     pub id: str,
@@ -2319,6 +2334,58 @@ pub fn lookup_ref_info(mut st: Store, channel: str, code: str, now: i64) -> RefL
     })?
 }
 
+pub fn resolve_open_ref(mut st: Store, channel: str, ref_id: str, now: i64) -> OpenRefResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !canal_formato_ok(channel) || ref_id.len() == 0u64 || now < 0i64 { fail StoreError.InvalidInput }
+    com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<OpenRefResult, bsqlite.Error> = try {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(channel.clone()), bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(now)]
+            let q: bsqlite.RowSet = db.query_params("SELECT DISTINCT r.id FROM requests r JOIN refs f ON f.pedido_id = r.id AND f.canal = ? WHERE r.estado = 'aberto' AND f.usado_em IS NULL AND f.valida_ate > ? AND (r.expira_em <= 0 OR r.expira_em > ?) ORDER BY r.id", p.view_of())?
+            let count: u64 = 0u64
+            let first: str = "".clone()
+            let i: u64 = 0u64
+            while i < q.len() {
+                let rid: str = cel_str(q, i, 0u64)
+                if ref_for(channel.clone(), rid.clone()) == ref_id {
+                    count += 1u64
+                    if count == 1u64 { first = rid }
+                }
+                i += 1u64
+            }
+            let out: OpenRefResult = if count == 0u64 {
+                OpenRefResult.NotFound
+            } else if count == 1u64 {
+                OpenRefResult.Found { request_id: first }
+            } else {
+                OpenRefResult.Ambiguous
+            }
+            Result<OpenRefResult, bsqlite.Error>.Ok(out)
+        } catch { e => Result<OpenRefResult, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+// Leitura para t3.pending: pedidos abertos, ainda validos e nao usados daquele
+// canal, com o ref derivado do canal + pedido. Nao depende do payload do outbox
+// (que e apagado na entrega) nem guarda code.
+pub fn pending_refs(mut st: Store, channel: str, now: i64) -> Vec<PendingRef> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !canal_formato_ok(channel) || now < 0i64 { fail StoreError.InvalidInput }
+    com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<Vec<PendingRef>, bsqlite.Error> = try {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(channel.clone()), bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(now)]
+            let q: bsqlite.RowSet = db.query_params("SELECT DISTINCT r.id FROM requests r JOIN refs f ON f.pedido_id = r.id AND f.canal = ? WHERE r.estado = 'aberto' AND f.usado_em IS NULL AND f.valida_ate > ? AND (r.expira_em <= 0 OR r.expira_em > ?) ORDER BY r.id", p.view_of())?
+            let out: Vec<PendingRef> = Vec.new()
+            let i: u64 = 0u64
+            while i < q.len() {
+                let rid: str = cel_str(q, i, 0u64)
+                out.push(PendingRef { request_id: rid.clone(), ref_id: ref_for(channel.clone(), rid) })
+                i += 1u64
+            }
+            Result<Vec<PendingRef>, bsqlite.Error>.Ok(out)
+        } catch { e => Result<Vec<PendingRef>, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
 // Proximo resultado de resposta ja registrada (identidade do answer_id): duplicata
 // devolve o mesmo desfecho sem tocar em TOTP/ref.
 pub fn lookup_duplicate_answer(mut st: Store, channel: str, answer_id: str) -> Option<ClaimResult> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
@@ -2554,6 +2621,88 @@ priv fn claim_by_ref_gated_db(
         _ => (),
     }
     claim
+}
+
+// Claim para canal ja autenticado: sem code/ref de aviso, mas com o mesmo gate
+// atomico de TOTP (uso unico, bloqueio, contagem de falhas) e marca do ref usado.
+priv fn claim_request_gated_db(
+    mut db: bsqlite.Database, request_id: str, channel: str, decision: str, answer_id: str, now: i64,
+    totp_step: Option<i64>, max_failures: i64, fail_window_ms: i64, lock_ms: i64,
+) -> ClaimResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let dup: Option<ClaimResult> = duplicado_se_existe(mut db, channel, answer_id)?
+    match dup {
+        Option.Some(v) => return v,
+        Option.None => (),
+    }
+    let atv: i64 = ativo_no_db(mut db, channel)?
+    if atv < 0i64 { return ClaimResult.UnknownChannel }
+    if atv == 0i64 { return ClaimResult.ChannelInactive }
+    let p0: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(request_id)]
+    let q: bsqlite.RowSet = db.query_params("SELECT estado, expira_em FROM requests WHERE id=?", p0.view_of())?
+    if q.len() == 0u64 { return ClaimResult.NotFound }
+    let estado: str = cel_str(q, 0u64, 0u64)
+    let expira: i64 = cel_i64(q, 0u64, 1u64)
+    if estado != "aberto" { return claim_pedido_no_db(mut db, request_id, channel, decision, answer_id, now)? }
+    if expira > 0i64 && now >= expira { return claim_pedido_no_db(mut db, request_id, channel, decision, answer_id, now)? }
+    let mut_consumir: Option<i64> = Option.None
+    match totp_step {
+        Option.Some(step) => {
+            let ts: TotpStoreState = totp_state_db(mut db, channel)?
+            if ts.bloqueado_ate > now { return ClaimResult.TotpLocked }
+            if step <= ts.ultimo_passo {
+                let fo: TotpFailOutcome = totp_fail_db(mut db, channel, now, max_failures, fail_window_ms, lock_ms)?
+                match fo {
+                    TotpFailOutcome.Locked { .. } => return ClaimResult.TotpLocked,
+                    TotpFailOutcome.Counted { bloqueado, .. } => {
+                        if bloqueado { return ClaimResult.TotpLocked }
+                        return ClaimResult.TotpReused
+                    },
+                }
+            }
+            mut_consumir = Option.Some(step)
+        },
+        Option.None => (),
+    }
+    let claim: ClaimResult = claim_pedido_no_db(mut db, request_id, channel, decision, answer_id, now)?
+    match claim {
+        ClaimResult.Won { .. } => {
+            match mut_consumir {
+                Option.Some(step) => {
+                    let p: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.text(channel),
+                        bsqlite.OwnedVal.Int(step),
+                        bsqlite.OwnedVal.Int(0i64),
+                        bsqlite.OwnedVal.Int(0i64),
+                        bsqlite.OwnedVal.Int(0i64),
+                        bsqlite.OwnedVal.Int(now),
+                    ]
+                    let _ = db.exec_params("INSERT OR REPLACE INTO totp_state(canal, ultimo_passo, falhas, primeira_falha_em, bloqueado_ate, atualizado_em) VALUES(?, ?, ?, ?, ?, ?)", p.view_of())?
+                },
+                Option.None => (),
+            }
+            let pu: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.text(request_id)]
+            let _ = db.exec_params("UPDATE refs SET usado_em=? WHERE canal=? AND pedido_id=? AND usado_em IS NULL", pu.view_of())?
+        },
+        _ => (),
+    }
+    claim
+}
+
+pub fn claim_request_gated(
+    mut st: Store, request_id: str, channel: str, decision: str, answer_id: str, now: i64,
+    totp_step: Option<i64>, max_failures: i64, fail_window_ms: i64, lock_ms: i64,
+) -> ClaimResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if request_id.len() == 0u64 || decision.len() == 0u64 || answer_id.len() == 0u64 || !canal_formato_ok(channel) { fail StoreError.InvalidInput }
+    match totp_step {
+        Option.Some(_) => if max_failures < 1i64 || fail_window_ms < 0i64 || lock_ms < 0i64 { fail StoreError.InvalidInput },
+        Option.None => (),
+    }
+    com_tx(mut st, { _p: u32 => () }, { mut db: bsqlite.Database =>
+        let r: Result<ClaimResult, bsqlite.Error> = try {
+            Result<ClaimResult, bsqlite.Error>.Ok(claim_request_gated_db(mut db, request_id, channel, decision, answer_id, now, totp_step, max_failures, fail_window_ms, lock_ms)?)
+        } catch { e => Result<ClaimResult, bsqlite.Error>.Err(e) }
+        r
+    })?
 }
 
 pub fn claim_by_ref_gated(

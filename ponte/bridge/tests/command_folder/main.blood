@@ -1,4 +1,4 @@
-namespace mailbox_prova
+namespace command_folder_prova
 
 @derive(std.Eq, std.Show)
 pub struct HConfig {
@@ -370,12 +370,12 @@ fn build_call_err(args: Vec<str>) -> Option<str> {
     Option.Some(usage)
 }
 
-fn classify_argv(argv: Vec<str>) -> mailbox.Classification {
+fn classify_argv(argv: Vec<str>) -> command_folder.Classification {
     if argv.len() == 1u64 && argv[0] == "bridge-ping" {
-        return mailbox.Classification.Quick { forced_timeout_ms: Option.None }
+        return command_folder.Classification.Quick { forced_timeout_ms: Option.None }
     }
     if argv[0] != "python3" || argv.len() < 3u64 {
-        return mailbox.Classification.Refused { reason: "command not on the allowlist".clone() }
+        return command_folder.Classification.Refused { reason: "command not on the allowlist".clone() }
     }
     let tool: str = argv[1].clone()
     let command: str = argv[2].clone()
@@ -388,15 +388,15 @@ fn classify_argv(argv: Vec<str>) -> mailbox.Classification {
     if tool == "hellt3r.py" {
         let ok: bool = rest.len() == 0u64 && (command == "schema" || command == "health" || command == "status")
         if ok {
-            return mailbox.Classification.Quick { forced_timeout_ms: Option.None }
+            return command_folder.Classification.Quick { forced_timeout_ms: Option.None }
         }
-        return mailbox.Classification.Refused { reason: "hellt3r.py arguments not allowed".clone() }
+        return command_folder.Classification.Refused { reason: "hellt3r.py arguments not allowed".clone() }
     }
     if tool == "hellt3a.py" {
         if command == "answer" {
             match parse_answer_ok(rest) {
-                Option.Some(reason) => return mailbox.Classification.Refused { reason: reason },
-                Option.None => return mailbox.Classification.Quick { forced_timeout_ms: Option.None },
+                Option.Some(reason) => return command_folder.Classification.Refused { reason: reason },
+                Option.None => return command_folder.Classification.Quick { forced_timeout_ms: Option.None },
             }
         }
         let is_ok: bool = rest.len() == 0u64 && (command == "issue-token" || command == "pending" || command == "renew")
@@ -406,16 +406,16 @@ fn classify_argv(argv: Vec<str>) -> mailbox.Classification {
             } else {
                 Option.None
             };
-            return mailbox.Classification.Quick { forced_timeout_ms: forced }
+            return command_folder.Classification.Quick { forced_timeout_ms: forced }
         }
-        return mailbox.Classification.Refused { reason: "hellt3a.py arguments not allowed".clone() }
+        return command_folder.Classification.Refused { reason: "hellt3a.py arguments not allowed".clone() }
     }
     if tool == "hellt3w.py" {
         let callargs: Vec<str> = Vec.new()
         let j: u64 = 2u64
         while j < argv.len() { callargs.push(argv[j].clone()); j += 1u64 }
         match build_call_err(callargs) {
-            Option.Some(reason) => return mailbox.Classification.Refused { reason: reason },
+            Option.Some(reason) => return command_folder.Classification.Refused { reason: reason },
             Option.None => {
                 let mut_wait: bool = false
                 let k: u64 = 5u64
@@ -424,13 +424,13 @@ fn classify_argv(argv: Vec<str>) -> mailbox.Classification {
                     k += 1u64
                 }
                 if mut_wait {
-                    return mailbox.Classification.Waiting { forced_timeout_ms: Option.None }
+                    return command_folder.Classification.Waiting { forced_timeout_ms: Option.None }
                 }
-                return mailbox.Classification.Quick { forced_timeout_ms: Option.None }
+                return command_folder.Classification.Quick { forced_timeout_ms: Option.None }
             },
         }
     }
-    mailbox.Classification.Refused { reason: "command not on the allowlist".clone() }
+    command_folder.Classification.Refused { reason: "command not on the allowlist".clone() }
 }
 
 fn child_env() -> Vec<str> needs { std.sys.Env } {
@@ -451,17 +451,17 @@ fn bool_txt(v: bool) -> str {
     if v { "true" } else { "false" }
 }
 
-pub layer Handler(cfg: HConfig): mailbox.CommandHandler
+pub layer Handler(cfg: HConfig): command_folder.CommandHandler
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.ProcSys } {
-    fn classify(argv: Vec<str>) -> mailbox.Classification {
+    fn classify(argv: Vec<str>) -> command_folder.Classification {
         classify_argv(argv)
     }
-    fn run(id: str, argv: Vec<str>, timeout_ms: u64) -> mailbox.CommandResult {
+    fn run(id: str, argv: Vec<str>, timeout_ms: u64) -> command_folder.CommandResult {
         let _ = id
         if argv.len() == 1u64 && argv[0] == "bridge-ping" {
             let tools_exists: bool = try { std.sys.Fs.exists(cfg.tools_dir)? } catch { e => false };
             let ping: str = "{\"pong\": true, \"python\": \"${cfg.python_version}\", \"tools_folder_exists\": ${bool_txt(tools_exists)}, \"notify\": \"${cfg.notify}\"}"
-            return mailbox.CommandResult.Ran {
+            return command_folder.CommandResult.Ran {
                 ok: true,
                 exit_code: Option.Some(0i64),
                 stdout: ping,
@@ -495,8 +495,8 @@ pub layer Handler(cfg: HConfig): mailbox.CommandHandler
         }
         match r.failure {
             Option.Some(f) => match f {
-                runner.RunFailure.Spawn { .. } => mailbox.CommandResult.Failed { error: "could not run the tool (OSError)".clone() },
-                _ => mailbox.CommandResult.Ran {
+                runner.RunFailure.Spawn { .. } => command_folder.CommandResult.Failed { error: "could not run the tool (OSError)".clone() },
+                _ => command_folder.CommandResult.Ran {
                     ok: r.ok,
                     exit_code: r.exit_code,
                     stdout: r.stdout.clone(),
@@ -505,7 +505,7 @@ pub layer Handler(cfg: HConfig): mailbox.CommandHandler
                     error: runner.error_message(r.clone()),
                 },
             },
-            Option.None => mailbox.CommandResult.Ran {
+            Option.None => command_folder.CommandResult.Ran {
                 ok: r.ok,
                 exit_code: r.exit_code,
                 stdout: r.stdout.clone(),
@@ -517,30 +517,30 @@ pub layer Handler(cfg: HConfig): mailbox.CommandHandler
     }
 }
 
-fn prepare_mb(args: Vec<str>, hcfg: HConfig) -> Mailbox_or_err needs { std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+fn prepare_mb(args: Vec<str>, hcfg: HConfig) -> CommandFolder_or_err needs { std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     let root: str = arg_val(args.clone(), "--data") ?? ""
-    let opts: mailbox.MailboxOptions = mailbox.MailboxOptions {
+    let opts: command_folder.CommandFolderOptions = command_folder.CommandFolderOptions {
         poll_ms: hcfg.poll_ms,
         cleanup_age_days: hcfg.cleanup_days,
     }
-    let mb_res: Result<mailbox.Mailbox, mailbox.MailboxError> = try {
-        Result.Ok(mailbox.prepare(root, opts)?)
+    let mb_res: Result<command_folder.CommandFolder, command_folder.CommandFolderError> = try {
+        Result.Ok(command_folder.prepare(root, opts)?)
     } catch {
         e => Result.Err(e)
     };
     match move mb_res {
-        .Ok(mb) => Mailbox_or_err.Ok(mb),
-        .Err(e) => Mailbox_or_err.Err(e),
+        .Ok(mb) => CommandFolder_or_err.Ok(mb),
+        .Err(e) => CommandFolder_or_err.Err(e),
     }
 }
 
-enum Mailbox_or_err {
-    Ok(mailbox.Mailbox),
-    Err(mailbox.MailboxError),
+enum CommandFolder_or_err {
+    Ok(command_folder.CommandFolder),
+    Err(command_folder.CommandFolderError),
 }
 
-fn lane_txt(l: mailbox.Lane) -> str {
-    match l { mailbox.Lane.Quick => "quick", mailbox.Lane.Waiting => "waiting" }
+fn lane_txt(l: command_folder.Lane) -> str {
+    match l { command_folder.Lane.Quick => "quick", command_folder.Lane.Waiting => "waiting" }
 }
 
 fn escaped_json(s: str) -> str {
@@ -549,7 +549,7 @@ fn escaped_json(s: str) -> str {
     std.text.from_utf8_slice(b.view_of()) ?? ""
 }
 
-fn accepted_json(job: mailbox.Accepted) -> str {
+fn accepted_json(job: command_folder.Accepted) -> str {
     let va: str = ""
     let i: u64 = 0u64
     while i < job.argv.len() {
@@ -560,7 +560,7 @@ fn accepted_json(job: mailbox.Accepted) -> str {
     "{\"accepted\":true,\"id\":${escaped_json(job.id)},\"lane\":\"${lane_txt(job.lane)}\",\"timeout_ms\":${job.timeout_ms},\"argv\":[${va}]}"
 }
 
-fn run_parse_envelope(args: Vec<str>, hcfg: HConfig) -> u8 needs { mailbox.CommandHandler, std.sys.Fs, std.sys.Stdio } {
+fn run_parse_envelope(args: Vec<str>, hcfg: HConfig) -> u8 needs { command_folder.CommandHandler, std.sys.Fs, std.sys.Stdio } {
     let file: str = arg_val(args.clone(), "--file") ?? ""
     let stem: str = arg_val(args.clone(), "--stem") ?? "x"
     let raw_res: Result<Vec<u8>, std.sys.IoError> = try {
@@ -573,49 +573,52 @@ fn run_parse_envelope(args: Vec<str>, hcfg: HConfig) -> u8 needs { mailbox.Comma
         .Err(_) => { let _ = out("{\"ok\":false,\"reason\":\"read error\"}\n") ?? (); return 1u8 },
     };
     let bytes: [u8] = raw
-    let pr: Result<mailbox.Accepted, mailbox.RequestError> = mailbox.parse_request_bytes(bytes, stem.clone())
+    let pr: Result<command_folder.Accepted, command_folder.RequestError> = command_folder.parse_request_bytes(bytes, stem.clone())
     match pr {
         .Ok(job) => { let _ = out("${accepted_json(job)}\n") ?? (); 0u8 },
         .Err(e) => { let _ = out("{\"ok\":false,\"reason\":${escaped_json(e.reason)}}\n") ?? (); 0u8 },
     }
 }
 
-fn run_accept_one(args: Vec<str>, hcfg: HConfig) -> u8 needs { mailbox.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+fn run_accept_one(args: Vec<str>, hcfg: HConfig) -> u8 needs { protocol.Executor, command_folder.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     let name: str = arg_val(args.clone(), "--name") ?? ""
     let mb_res = prepare_mb(args, hcfg)
     match mb_res {
-        Mailbox_or_err.Ok(mb) => {
-            match mailbox.accept_path(mb, name) {
+        CommandFolder_or_err.Ok(mb) => {
+            match command_folder.accept_path(mb, name) {
                 Option.Some(job) => { let _ = out("${accepted_json(job)}\n") ?? (); 0u8 },
                 Option.None => { let _ = out("{\"accepted\":false}\n") ?? (); 0u8 },
             }
         },
-        Mailbox_or_err.Err(e) => { let _ = out("{\"ok\":false,\"reason\":${escaped_json(e.detail)}}\n") ?? (); 1u8 },
+        CommandFolder_or_err.Err(e) => { let _ = out("{\"ok\":false,\"reason\":${escaped_json(e.detail)}}\n") ?? (); 1u8 },
     }
 }
 
-fn run_run_one(args: Vec<str>, hcfg: HConfig) -> u8 needs { mailbox.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+fn run_run_one(args: Vec<str>, hcfg: HConfig) -> u8 needs { protocol.Executor, command_folder.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks } {
     let name: str = arg_val(args.clone(), "--name") ?? ""
     let mb_res = prepare_mb(args, hcfg)
     match mb_res {
-        Mailbox_or_err.Ok(mb) => {
-            match mailbox.accept_path(mb, name) {
+        CommandFolder_or_err.Ok(mb) => {
+            match command_folder.accept_path(mb, name) {
                 Option.Some(job) => {
-                    let _ = mailbox.execute_job(mb, job)
+                    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+                    let stop: std.tasks.CancelToken = src.token()
+                    let _ = command_folder.execute_job(mb, job, stop)
+                    std.tasks.CancelSource.close(move src)
                     let _ = out("{\"executed\":true}\n") ?? ()
                 },
                 Option.None => { let _ = out("{\"executed\":false}\n") ?? () },
             }
             0u8
         },
-        Mailbox_or_err.Err(e) => { let _ = out("{\"ok\":false,\"reason\":${escaped_json(e.detail)}}\n") ?? (); 1u8 },
+        CommandFolder_or_err.Err(e) => { let _ = out("{\"ok\":false,\"reason\":${escaped_json(e.detail)}}\n") ?? (); 1u8 },
     }
 }
 
-fn run_accept_all(args: Vec<str>, hcfg: HConfig) -> u8 needs { mailbox.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+fn run_accept_all(args: Vec<str>, hcfg: HConfig) -> u8 needs { protocol.Executor, command_folder.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     let mb_res = prepare_mb(args, hcfg)
     match mb_res {
-        Mailbox_or_err.Ok(mb) => {
+        CommandFolder_or_err.Ok(mb) => {
             let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
                 Result.Ok(std.sys.Fs.list(mb.inbox)?)
             } catch {
@@ -629,7 +632,7 @@ fn run_accept_all(args: Vec<str>, hcfg: HConfig) -> u8 needs { mailbox.CommandHa
                         let name: str = entry.name.clone()
                         if name.ends_with(".json") {
                             seen += 1u64
-                            match mailbox.accept_path(mb, name) {
+                            match command_folder.accept_path(mb, name) {
                                 Option.Some(_) => accepted += 1u64,
                                 Option.None => (),
                             }
@@ -641,19 +644,22 @@ fn run_accept_all(args: Vec<str>, hcfg: HConfig) -> u8 needs { mailbox.CommandHa
             let _ = out("{\"seen\":${seen},\"accepted\":${accepted}}\n") ?? ()
             0u8
         },
-        Mailbox_or_err.Err(e) => { let _ = out("{\"ok\":false,\"reason\":${escaped_json(e.detail)}}\n") ?? (); 1u8 },
+        CommandFolder_or_err.Err(e) => { let _ = out("{\"ok\":false,\"reason\":${escaped_json(e.detail)}}\n") ?? (); 1u8 },
     }
 }
 
-fn run_recover(args: Vec<str>, hcfg: HConfig) -> u8 needs { mailbox.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+fn run_recover(args: Vec<str>, hcfg: HConfig) -> u8 needs { command_folder.CommandHandler, protocol.Executor, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks } {
     let mb_res = prepare_mb(args, hcfg)
     match mb_res {
-        Mailbox_or_err.Ok(mb) => {
-            mailbox.recover(mb)
+        CommandFolder_or_err.Ok(mb) => {
+            let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+            let stop: std.tasks.CancelToken = src.token()
+            command_folder.recover(mb, stop)
+            std.tasks.CancelSource.close(move src)
             let _ = out("{\"recovered\":true}\n") ?? ()
             0u8
         },
-        Mailbox_or_err.Err(e) => { let _ = out("{\"ok\":false,\"reason\":${escaped_json(e.detail)}}\n") ?? (); 1u8 },
+        CommandFolder_or_err.Err(e) => { let _ = out("{\"ok\":false,\"reason\":${escaped_json(e.detail)}}\n") ?? (); 1u8 },
     }
 }
 
@@ -665,7 +671,7 @@ fn xorshift(mut_state: u64) -> (u64, u64) {
     (x3, x3)
 }
 
-fn run_fuzz_parse(args: Vec<str>) -> u8 needs { mailbox.CommandHandler, std.sys.Stdio } {
+fn run_fuzz_parse(args: Vec<str>) -> u8 needs { command_folder.CommandHandler, std.sys.Stdio } {
     let n: u64 = arg_u64(args.clone(), "--n", 2000u64)
     let seed0: u64 = arg_u64(args.clone(), "--seed", 1u64)
     let checksum: u64 = 0u64
@@ -716,7 +722,7 @@ fn run_fuzz_parse(args: Vec<str>) -> u8 needs { mailbox.CommandHandler, std.sys.
         }
         let stem: str = if (r % 5u64) == 0u64 { "../x" } else { "fuzz${i}" }
         let rb: [u8] = raw
-        let _res: Result<mailbox.Accepted, mailbox.RequestError> = mailbox.parse_request_bytes(rb, stem)
+        let _res: Result<command_folder.Accepted, command_folder.RequestError> = command_folder.parse_request_bytes(rb, stem)
         checksum += 1u64
         i += 1u64
     }
@@ -724,13 +730,13 @@ fn run_fuzz_parse(args: Vec<str>) -> u8 needs { mailbox.CommandHandler, std.sys.
     0u8
 }
 
-fn run_daemon(args: Vec<str>, hcfg: HConfig) -> u8 needs { mailbox.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+fn run_daemon(args: Vec<str>, hcfg: HConfig) -> u8 needs { protocol.Executor, command_folder.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     let root: str = arg_val(args.clone(), "--data") ?? ""
-    let mopts: mailbox.MailboxOptions = mailbox.MailboxOptions {
+    let mopts: command_folder.CommandFolderOptions = command_folder.CommandFolderOptions {
         poll_ms: hcfg.poll_ms,
         cleanup_age_days: hcfg.cleanup_days,
     }
-    mailbox.run_daemon(root, mopts)
+    command_folder.run_daemon(root, mopts)
 }
 
 pub fn main() -> u8
@@ -745,7 +751,7 @@ pub fn main() -> u8
     }
     let cmd: str = args[0].clone()
     let hcfg: HConfig = parse_hcfg(args.clone())
-    provide { std.Unsafe } { provide { std.sys.ProcSys, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.tasks.PoolTasks, Handler(hcfg.clone()) } {
+    provide { std.Unsafe } { provide { std.sys.ProcSys, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.tasks.PoolTasks, Handler(hcfg.clone()), protocol.Unsupported } {
         match runner.adopt_process_tree() {
             .Ok(_) => (),
             .Err(why) => {

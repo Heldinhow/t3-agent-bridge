@@ -704,7 +704,7 @@ def scenario_loop():
 
 
 def scenario_races():
-    p("=== H. corridas: inbox x mailbox, decisao externa no T3 e queda no meio ===")
+    p("=== H. corridas: inbox x command_folder, decisao externa no T3 e queda no meio ===")
     e = Env("h_races")
     sim = e.ensure_sim()
     try:
@@ -762,7 +762,7 @@ def scenario_races():
                 ok_races = False
                 det += f"[{rid} estado={req}]"
                 break
-        check("H: 15 corridas inbox(alpha) x mailbox(beta) -> 1 decisao aplicada, 1 vencedor, perdedor already_decided, request.resolved unico por canal", ok_races, det)
+        check("H: 15 corridas inbox(alpha) x command_folder(beta) -> 1 decisao aplicada, 1 vencedor, perdedor already_decided, request.resolved unico por canal", ok_races, det)
 
         # decisao externa (evento thread.input_resolved simulado) x poll do inbox
         ok_ext = True

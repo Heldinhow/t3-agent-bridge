@@ -257,7 +257,7 @@ cat "$WORK/out-h.txt"
 echo "PARTE_H_RC=$RH"
 
 echo ""
-echo "================ PARTE I: daemon run (T3 real, webhooks, mailbox, quedas) ================"
+echo "================ PARTE I: daemon run (T3 real, webhooks, command_folder, quedas) ================"
 cat "$WORK/out-i.txt"
 echo "PARTE_I_RC=$RI"
 

@@ -1,10 +1,11 @@
 #!/bin/bash
 # Compila tudo e roda as provas dos módulos em macOS, Linux e Windows (Git Bash).
-# Cada módulo roda sozinho: store (bench), app (tempos de queda), mailbox (fila rápida/
+# Cada módulo roda sozinho: store (bench), app (tempos de queda), command_folder (fila rápida/
 # p95/CPU), runner (janelas de prazo/cancelamento), cfg (corridas de trava), token e mcp
 # (T3 isolado e latência) medem tempos ou disputam CPU; rodar em sequência evita que um
 # atrapalhe o outro. Saídas literais em tests/<módulo>/saida.txt.
 set -u
+umask 077
 
 SIS=$(uname -s)
 case "$SIS" in
@@ -53,7 +54,8 @@ cd "$BRIDGE" || exit 1
 "$BLOOD" build --release cli_runner.main -o "$BRIDGE_W/tests/token/cli_runner$EXT" || { echo "FALHOU build cli_runner token"; exit 1; }
 "$BLOOD" build --release cli_runner.main -o "$BRIDGE_W/tests/mcp/cli_runner$EXT" || { echo "FALHOU build cli_runner mcp"; exit 1; }
 "$BLOOD" build --release cli_runner.main -o "$BRIDGE_W/tests/status/cli_runner$EXT" || { echo "FALHOU build cli_runner status"; exit 1; }
-"$BLOOD" build --release mailbox_prova.main -o "$BRIDGE_W/tests/mailbox/mailbox_prova$EXT" || { echo "FALHOU build mailbox"; exit 1; }
+"$BLOOD" build --release command_folder_prova.main -o "$BRIDGE_W/tests/command_folder/command_folder_prova$EXT" || { echo "FALHOU build command_folder"; exit 1; }
+"$BLOOD" build --release protocol_prova.main -o "$BRIDGE_W/tests/protocol/protocol_prova$EXT" || { echo "FALHOU build protocol"; exit 1; }
 "$BLOOD" build --release t3cli_prova.main -o "$BRIDGE_W/tests/t3cli/t3cli_prova$EXT" || { echo "FALHOU build t3cli"; exit 1; }
 "$BLOOD" build --release status_prova.main -o "$BRIDGE_W/tests/status/status_prova$EXT" || { echo "FALHOU build status"; exit 1; }
 "$BLOOD" build --release runner_prova.main -o "$BRIDGE_W/tests/runner/runner_prova$EXT" || { echo "FALHOU build runner"; exit 1; }
@@ -67,6 +69,7 @@ cd "$BRIDGE" || exit 1
 "$BLOOD" build --release cli_runner.main -o "$BRIDGE_W/tests/arbiter/cli_runner$EXT" || { echo "FALHOU build cli_runner arbiter"; exit 1; }
 "$BLOOD" build --release totp_prova.main -o "$BRIDGE_W/tests/totp/totp_prova$EXT" || { echo "FALHOU build totp"; exit 1; }
 "$BLOOD" build --release http_inbox_prova.main -o "$BRIDGE_W/tests/http_inbox/http_inbox_prova$EXT" || { echo "FALHOU build http_inbox"; exit 1; }
+"$BLOOD" build --release http_api_prova.main -o "$BRIDGE_W/tests/http_api/http_api_prova$EXT" || { echo "FALHOU build http_api"; exit 1; }
 echo "compilacao_ok=sim"
 
 echo "=== store (sozinho: mede desempenho) ==="
@@ -83,12 +86,19 @@ R_APP=$?
 T_APP=$(( $(agora) - t0 ))
 [ "$R_APP" = "0" ] || cat "$BRIDGE/tests/app/saida.txt"
 
-echo "=== mailbox (sozinho: mede fila rapida/p95/CPU) ==="
+echo "=== command_folder (sozinho: mede fila rapida/p95/CPU) ==="
 t0=$(agora)
-PRONTO=1 bash "$BRIDGE/tests/mailbox/provar.sh" > "$TMP/mailbox.log" 2>&1
+PRONTO=1 bash "$BRIDGE/tests/command_folder/provar.sh" > "$TMP/command_folder.log" 2>&1
 R_MB=$?
 T_MB=$(( $(agora) - t0 ))
-[ "$R_MB" = "0" ] || cat "$BRIDGE/tests/mailbox/saida.txt"
+[ "$R_MB" = "0" ] || cat "$BRIDGE/tests/command_folder/saida.txt"
+
+echo "=== protocol (sozinho: protocolo JSON, registro e pasta) ==="
+t0=$(agora)
+PRONTO=1 bash "$BRIDGE/tests/protocol/provar.sh" > "$TMP/protocol.log" 2>&1
+R_PROTO=$?
+T_PROTO=$(( $(agora) - t0 ))
+[ "$R_PROTO" = "0" ] || cat "$BRIDGE/tests/protocol/saida.txt"
 
 echo "=== runner (sozinho: mede janelas de prazo/cancelamento) ==="
 t0=$(agora)
@@ -174,19 +184,38 @@ R_INBOX=$?
 T_INBOX=$(( $(agora) - t0 ))
 [ "$R_INBOX" = "0" ] || cat "$BRIDGE/tests/http_inbox/saida.txt"
 
+echo "=== http_api (sozinho: HTTP local, socket cru, T3 falso e concorrencia) ==="
+t0=$(agora)
+PRONTO=1 bash "$BRIDGE/tests/http_api/provar.sh" > "$TMP/http_api.log" 2>&1
+R_HTTP=$?
+T_HTTP=$(( $(agora) - t0 ))
+[ "$R_HTTP" = "0" ] || cat "$BRIDGE/tests/http_api/saida.txt"
+
+echo "=== docs (blocos JSON, links, paridade e exemplos curl/PowerShell) ==="
+t0=$(agora)
+PRONTO=1 bash "$BRIDGE/tests/docs/provar.sh" > "$TMP/docs.log" 2>&1
+R_DOCS=$?
+T_DOCS=$(( $(agora) - t0 ))
+[ "$R_DOCS" = "0" ] || cat "$BRIDGE/tests/docs/saida.txt"
+
 # Resumo e contagens (mínimos por sistema quando a cobertura difere)
 conta() {
   local n
   n=$(grep -c -a "$1" "$2" 2>/dev/null) || n=0
   echo "${n:-0}"
 }
+falhas() {
+  local n
+  n=$(grep -a -c -E 'CHECK FALHOU|RESULTADO GERAL: HA FALHAS' "$1" 2>/dev/null) || n=0
+  echo "${n:-0}"
+}
 if [ "$WIN" = "1" ]; then
-  # Windows: mailbox pula a parte B (original ausente) e avisa_antes_de_matar -> 38 checks;
+  # Windows: command_folder pula a parte B (original ausente) e avisa_antes_de_matar -> 38 checks;
   # runner roda 14 checks exclusivos de Windows -> 53.
   MB_MIN=38
   RN_MIN=53
 else
-  # macOS/Linux: mailbox 39 checks (parte B exige BRIDGE_ORIGINAL); runner 39 comuns (14 exclusivos de Windows ficam PULADO).
+  # macOS/Linux: command_folder 39 checks (parte B exige BRIDGE_ORIGINAL); runner 39 comuns (14 exclusivos de Windows ficam PULADO).
   MB_MIN=39
   RN_MIN=39
 fi
@@ -201,8 +230,8 @@ APP_CHECKS=$(awk '/^RESUMO /{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="check
 APP_FALHAS=$(awk '/^RESUMO /{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="check_falhou") s+=a[2]}} END{print s+0}' "$BRIDGE/tests/app/saida.txt" 2>/dev/null)
 APP_PARTES=$(conta '^PARTE .* OK$' "$BRIDGE/tests/app/saida.txt")
 APP_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/app/saida.txt")
-MB_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/mailbox/saida.txt")
-MB_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/mailbox/saida.txt")
+MB_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/command_folder/saida.txt")
+MB_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/command_folder/saida.txt")
 RN_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/runner/saida.txt")
 RN_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/runner/saida.txt")
 MCP_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/mcp/saida.txt")
@@ -223,6 +252,30 @@ TOTP_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/totp/saida.txt")
 TOTP_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/totp/saida.txt")
 INBOX_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/http_inbox/saida.txt")
 INBOX_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/http_inbox/saida.txt")
+PROTO_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/protocol/saida.txt")
+PROTO_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/protocol/saida.txt")
+HTTP_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/http_api/saida.txt")
+HTTP_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/http_api/saida.txt")
+DOCS_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/docs/saida.txt")
+DOCS_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/docs/saida.txt")
+ST_FAIL=$(falhas "$BRIDGE/tests/store/saida.txt")
+CFG_FAIL=$(falhas "$BRIDGE/tests/cfg/saida.txt")
+TOK_FAIL=$(falhas "$BRIDGE/tests/token/saida.txt")
+APP_FAIL=$(falhas "$BRIDGE/tests/app/saida.txt")
+MB_FAIL=$(falhas "$BRIDGE/tests/command_folder/saida.txt")
+RN_FAIL=$(falhas "$BRIDGE/tests/runner/saida.txt")
+MCP_FAIL=$(falhas "$BRIDGE/tests/mcp/saida.txt")
+STATUS_FAIL=$(falhas "$BRIDGE/tests/status/saida.txt")
+T3CLI_FAIL=$(falhas "$BRIDGE/tests/t3cli/saida.txt")
+EV_FAIL=$(falhas "$BRIDGE/tests/events/saida.txt")
+OUT_FAIL=$(falhas "$BRIDGE/tests/outbox/saida.txt")
+WS_FAIL=$(falhas "$BRIDGE/tests/ws_t3/saida.txt")
+AR_FAIL=$(falhas "$BRIDGE/tests/arbiter/saida.txt")
+TOTP_FAIL=$(falhas "$BRIDGE/tests/totp/saida.txt")
+INBOX_FAIL=$(falhas "$BRIDGE/tests/http_inbox/saida.txt")
+PROTO_FAIL=$(falhas "$BRIDGE/tests/protocol/saida.txt")
+HTTP_FAIL=$(falhas "$BRIDGE/tests/http_api/saida.txt")
+DOCS_FAIL=$(falhas "$BRIDGE/tests/docs/saida.txt")
 TOTAL=$(( $(agora) - INICIO ))
 
 echo "=== resumo ==="
@@ -234,7 +287,8 @@ else
   echo "token:   rc=$R_TOKEN checks=${TOK_CHECKS} conv_pulada=nao geral_ok=${TOK_OK} tempo=${T_TOKEN}s"
 fi
 echo "app:     rc=$R_APP checks=${APP_CHECKS} falhas=${APP_FALHAS} partes=${APP_PARTES}/10 geral_ok=${APP_OK} tempo=${T_APP}s"
-echo "mailbox: rc=$R_MB checks=${MB_CHECKS} (min=${MB_MIN}) geral_ok=${MB_OK} tempo=${T_MB}s"
+echo "command_folder: rc=$R_MB checks=${MB_CHECKS} (min=${MB_MIN}) geral_ok=${MB_OK} tempo=${T_MB}s"
+echo "protocol: rc=$R_PROTO checks=${PROTO_CHECKS} (min=95) geral_ok=${PROTO_OK} tempo=${T_PROTO}s"
 echo "runner:  rc=$R_RN checks=${RN_CHECKS} (min=${RN_MIN}) geral_ok=${RN_OK} tempo=${T_RN}s"
 echo "mcp:     rc=$R_MCP checks=${MCP_CHECKS} (min=73) geral_ok=${MCP_OK} tempo=${T_MCP}s"
 echo "status:  rc=$R_STATUS checks=${STATUS_CHECKS} (min=41) geral_ok=${STATUS_OK} tempo=${T_STATUS}s"
@@ -245,22 +299,27 @@ echo "ws_t3:   rc=$R_WS checks=${WS_CHECKS} (min=64) geral_ok=${WS_OK} tempo=${T
 echo "arbiter: rc=$R_AR checks=${AR_CHECKS} (min=87) geral_ok=${AR_OK} tempo=${T_AR}s"
 echo "totp:    rc=$R_TOTP checks=${TOTP_CHECKS} (min=50) geral_ok=${TOTP_OK} tempo=${T_TOTP}s"
 echo "http_inbox: rc=$R_INBOX checks=${INBOX_CHECKS} (min=47) geral_ok=${INBOX_OK} tempo=${T_INBOX}s"
+echo "http_api: rc=$R_HTTP checks=${HTTP_CHECKS} (min=130) geral_ok=${HTTP_OK} tempo=${T_HTTP}s"
+echo "docs:    rc=$R_DOCS checks=${DOCS_CHECKS} (min=30) geral_ok=${DOCS_OK} tempo=${T_DOCS}s"
 echo "tempo_total=${TOTAL}s"
-if [ "$R_STORE" = "0" ] && [ "$ST_PROVAS" = "17" ] && [ "$ST_OK" = "1" ] \
-   && [ "$R_CFG" = "0" ] && [ "$CFG_PARTES" = "7" ] && [ "$CFG_OK" = "1" ] \
-   && [ "$R_TOKEN" = "0" ] && [ "$TOK_OK" = "1" ] \
-   && [ "$R_APP" = "0" ] && [ "$APP_FALHAS" = "0" ] && [ "$APP_PARTES" = "10" ] && [ "$APP_OK" = "1" ] \
-   && [ "$R_MB" = "0" ] && [ "$MB_OK" = "1" ] && [ "$MB_CHECKS" -ge "$MB_MIN" ] \
-   && [ "$R_RN" = "0" ] && [ "$RN_OK" = "1" ] && [ "$RN_CHECKS" -ge "$RN_MIN" ] \
-   && [ "$R_MCP" = "0" ] && [ "$MCP_OK" = "1" ] && [ "$MCP_CHECKS" -ge 73 ] \
-   && [ "$R_STATUS" = "0" ] && [ "$STATUS_OK" = "1" ] && [ "$STATUS_CHECKS" -ge 41 ] \
-   && [ "$R_T3CLI" = "0" ] && [ "$T3CLI_OK" = "1" ] && [ "$T3CLI_CHECKS" -ge 20 ] \
-   && [ "$R_EV" = "0" ] && [ "$EV_OK" = "1" ] && [ "$EV_CHECKS" -ge 178 ] \
-   && [ "$R_OUT" = "0" ] && [ "$OUT_OK" = "1" ] && [ "$OUT_CHECKS" -ge 30 ] \
-   && [ "$R_WS" = "0" ] && [ "$WS_OK" = "1" ] && [ "$WS_CHECKS" -ge 64 ] \
-   && [ "$R_AR" = "0" ] && [ "$AR_OK" = "1" ] && [ "$AR_CHECKS" -ge 87 ] \
-   && [ "$R_TOTP" = "0" ] && [ "$TOTP_OK" = "1" ] && [ "$TOTP_CHECKS" -ge 50 ] \
-   && [ "$R_INBOX" = "0" ] && [ "$INBOX_OK" = "1" ] && [ "$INBOX_CHECKS" -ge 47 ]; then
+if [ "$R_STORE" = "0" ] && [ "$ST_PROVAS" = "17" ] && [ "$ST_OK" -ge 1 ] && [ "$ST_FAIL" = "0" ] \
+   && [ "$R_CFG" = "0" ] && [ "$CFG_PARTES" = "7" ] && [ "$CFG_OK" -ge 1 ] && [ "$CFG_FAIL" = "0" ] \
+   && [ "$R_TOKEN" = "0" ] && [ "$TOK_OK" -ge 1 ] && [ "$TOK_FAIL" = "0" ] \
+   && [ "$R_APP" = "0" ] && [ "$APP_FALHAS" = "0" ] && [ "$APP_FAIL" = "0" ] && [ "$APP_PARTES" = "10" ] && [ "$APP_OK" -ge 1 ] \
+   && [ "$R_MB" = "0" ] && [ "$MB_OK" -ge 1 ] && [ "$MB_FAIL" = "0" ] && [ "$MB_CHECKS" -ge "$MB_MIN" ] \
+   && [ "$R_PROTO" = "0" ] && [ "$PROTO_OK" -ge 1 ] && [ "$PROTO_FAIL" = "0" ] && [ "$PROTO_CHECKS" -ge 95 ] \
+   && [ "$R_RN" = "0" ] && [ "$RN_OK" -ge 1 ] && [ "$RN_FAIL" = "0" ] && [ "$RN_CHECKS" -ge "$RN_MIN" ] \
+   && [ "$R_MCP" = "0" ] && [ "$MCP_OK" -ge 1 ] && [ "$MCP_FAIL" = "0" ] && [ "$MCP_CHECKS" -ge 73 ] \
+   && [ "$R_STATUS" = "0" ] && [ "$STATUS_OK" -ge 1 ] && [ "$STATUS_FAIL" = "0" ] && [ "$STATUS_CHECKS" -ge 41 ] \
+   && [ "$R_T3CLI" = "0" ] && [ "$T3CLI_OK" -ge 1 ] && [ "$T3CLI_FAIL" = "0" ] && [ "$T3CLI_CHECKS" -ge 20 ] \
+   && [ "$R_EV" = "0" ] && [ "$EV_OK" -ge 1 ] && [ "$EV_FAIL" = "0" ] && [ "$EV_CHECKS" -ge 178 ] \
+   && [ "$R_OUT" = "0" ] && [ "$OUT_OK" -ge 1 ] && [ "$OUT_FAIL" = "0" ] && [ "$OUT_CHECKS" -ge 30 ] \
+   && [ "$R_WS" = "0" ] && [ "$WS_OK" -ge 1 ] && [ "$WS_FAIL" = "0" ] && [ "$WS_CHECKS" -ge 64 ] \
+   && [ "$R_AR" = "0" ] && [ "$AR_OK" -ge 1 ] && [ "$AR_FAIL" = "0" ] && [ "$AR_CHECKS" -ge 87 ] \
+   && [ "$R_TOTP" = "0" ] && [ "$TOTP_OK" -ge 1 ] && [ "$TOTP_FAIL" = "0" ] && [ "$TOTP_CHECKS" -ge 50 ] \
+   && [ "$R_INBOX" = "0" ] && [ "$INBOX_OK" -ge 1 ] && [ "$INBOX_FAIL" = "0" ] && [ "$INBOX_CHECKS" -ge 47 ] \
+   && [ "$R_HTTP" = "0" ] && [ "$HTTP_OK" -ge 1 ] && [ "$HTTP_FAIL" = "0" ] && [ "$HTTP_CHECKS" -ge 130 ] \
+   && [ "$R_DOCS" = "0" ] && [ "$DOCS_OK" -ge 1 ] && [ "$DOCS_FAIL" = "0" ] && [ "$DOCS_CHECKS" -ge 30 ]; then
   echo "RESULTADO GERAL: TODOS OS CHECKS PASSARAM"
   exit 0
 else

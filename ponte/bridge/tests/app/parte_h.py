@@ -162,7 +162,7 @@ def canais_config(urls, incluir_delta=False):
         {
             "id": "alpha", "enabled": True, "level": "important", "authenticator": True,
             "output": {"adapter": "webhook", "url": al, "auth": "bearer", "format": "canonical"},
-            "input": {"adapter": "mailbox", "path": "/nao/existe/mailbox-h"},
+            "input": {"adapter": "command_folder", "path": "/nao/existe/command_folder-h"},
         },
         {
             "id": "beta", "level": "all",
@@ -188,8 +188,8 @@ def criar_config_h(root, port, cli_path, canais=None, installation=None, interva
         "paths": {"t3_cli": cli_path},
         "intervals": intervals or {"reconcile_s": 60},
         "limits": {
-            "mailbox_request_bytes": 524288,
-            "mailbox_output_bytes": 200000,
+            "command_request_bytes": 524288,
+            "command_output_bytes": 200000,
             "webhook_body_bytes": 1048576,
             "request_timeout_s": 600,
         },

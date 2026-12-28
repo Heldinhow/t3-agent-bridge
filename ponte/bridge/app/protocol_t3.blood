@@ -1,0 +1,281 @@
+namespace app
+
+// t3.start e t3.send pelo protocolo JSON: reutilizam a validacao e o runner de
+// lib/t3cli (sem shell, mensagem so no stdin), sem --wait. O resultado e um
+// objeto JSON extraido da saida JSON da CLI, sempre com o id da thread; falhas
+// viram codigos estaveis em minusculas. A mensagem do usuario nunca entra em
+// log, registro ou mensagem de erro: stderr e truncado e a mensagem e apagada.
+
+const T3_STDERR_MAX: u64 = 300u64;
+
+fn t3_obj_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let i: u64 = 0u64
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            while i < n {
+                if keys.get(i) == key { return Option.Some(values.get(i).clone()) }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+fn t3_valid_thread_id(s: str) -> bool {
+    if s.len == 0u64 || s.len > 512u64 { return false }
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c < 32u8 || c == 127u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn t3_str_field(v: std.json.Value, key: str) -> Option<str> {
+    match t3_obj_field(v, key) {
+        Option.Some(x) => match x {
+            std.json.Value.Str { value } => {
+                if t3_valid_thread_id(value.clone()) { Option.Some(value) } else { Option.None }
+            },
+            _ => Option.None,
+        },
+        Option.None => Option.None,
+    }
+}
+
+fn t3_extract_thread_id(v: std.json.Value) -> Option<str> {
+    match t3_str_field(v.clone(), "threadId") {
+        Option.Some(x) => return Option.Some(x),
+        Option.None => (),
+    }
+    match t3_str_field(v.clone(), "thread_id") {
+        Option.Some(x) => return Option.Some(x),
+        Option.None => (),
+    }
+    match t3_str_field(v.clone(), "id") {
+        Option.Some(x) => return Option.Some(x),
+        Option.None => (),
+    }
+    match t3_obj_field(v, "thread") {
+        Option.Some(nested) => {
+            match t3_str_field(nested.clone(), "threadId") {
+                Option.Some(x) => return Option.Some(x),
+                Option.None => (),
+            }
+            match t3_str_field(nested.clone(), "thread_id") {
+                Option.Some(x) => return Option.Some(x),
+                Option.None => (),
+            }
+            match t3_str_field(nested, "id") {
+                Option.Some(x) => return Option.Some(x),
+                Option.None => (),
+            }
+            Option.None
+        },
+        Option.None => Option.None,
+    }
+}
+
+fn t3_parse_object(stdout: str) -> Option<std.json.Value> {
+    let trimmed: str = std.text.trim(stdout)
+    if trimmed.len == 0u64 { return Option.None }
+    let parsed: Result<std.json.Value, std.json.Bad> = try {
+        Result.Ok(std.json.Value.parse(trimmed)?)
+    } catch { e => Result.Err(e) };
+    match parsed {
+        Result.Ok(v) => match v {
+            std.json.Value.Object { .. } => Option.Some(v),
+            _ => Option.None,
+        },
+        Result.Err(_) => Option.None,
+    }
+}
+
+fn t3_truncate(s: str, limit: u64) -> str {
+    let out: str = ""
+    let n: u64 = 0u64
+    for c: u32 in s.chars() {
+        if n >= limit {
+            out.push("...")
+            break
+        }
+        std.text.push_scalar(mut out, c)
+        n += 1u64
+    }
+    out
+}
+
+// Remove a mensagem do usuario e limita o tamanho do trecho de stderr.
+fn t3_sanitize(text: str, user_msg: str, limit: u64) -> str {
+    let cleaned: str = if user_msg.len > 0u64 && std.text.contains(text.clone(), user_msg.clone()) {
+        std.text.replace(text, user_msg, "[redacted]".clone())
+    } else {
+        text
+    }
+    t3_truncate(std.text.trim(cleaned), limit)
+}
+
+fn t3_strip_prefix(s: str, prefix: str) -> str {
+    if std.text.starts_with(s.clone(), prefix.clone()) {
+        s[prefix.len..s.len].clone()
+    } else {
+        s
+    }
+}
+
+fn t3_timeout_ms(c: CommandContext) -> u64 {
+    let sec: u64 = c.config.limits.request_timeout_s
+    if sec == 0u64 { return t3cli.TIMEOUT_MS }
+    let ms: u64 = std.u64.saturating_mul(sec, 1000u64)
+    if ms == 0u64 || ms > t3cli.TIMEOUT_MS { t3cli.TIMEOUT_MS } else { ms }
+}
+
+fn t3_config(c: CommandContext) -> t3cli.Config {
+    t3cli.Config {
+        cli_path: c.config.t3_cli_path.clone(),
+        home: c.home.clone(),
+        t3_home: c.t3_home.clone(),
+        tmp: c.tmp.clone(),
+        cwd: c.tmp.clone(),
+        timeout_ms: t3cli.TIMEOUT_MS,
+        max_output_bytes: c.config.limits.command_output_bytes,
+    }
+}
+
+fn t3_failed_reply(code: str, message: str) -> protocol.Reply {
+    protocol.Reply.err(code.clone(), message.clone())
+}
+
+fn t3_success_json(id: str, sent: bool) -> str {
+    let o = std.json.object()
+    o.push("thread_id", std.json.Value.Str { value: id.clone() })
+    if sent { o.push("sent", std.json.Value.Bool { value: true }) }
+    o.finish().encode()
+}
+
+fn t3_bad_output() -> protocol.Reply {
+    protocol.Reply.err("t3cli_bad_output".clone(), "t3 CLI returned invalid JSON output".clone())
+}
+
+fn t3_reply_from_result(res: command_folder.CommandResult, cmd: protocol.Command, is_start: bool) -> protocol.Reply {
+    let user_msg: str = cmd.message.clone()
+    match res {
+        command_folder.CommandResult.Failed { error } => {
+            if std.text.starts_with(error.clone(), "T3CLI_REFUSED".clone()) {
+                let detail: str = t3_sanitize(t3_strip_prefix(error, "T3CLI_REFUSED:".clone()), user_msg, T3_STDERR_MAX)
+                if detail.len > 0u64 { return t3_failed_reply("t3cli_refused".clone(), detail) }
+                return t3_failed_reply("t3cli_refused".clone(), "t3 CLI refused".clone())
+            }
+            if std.text.starts_with(error.clone(), "T3CLI_NOT_FOUND".clone()) {
+                return t3_failed_reply("t3cli_not_found".clone(), "t3 CLI not found".clone())
+            }
+            if std.text.starts_with(error.clone(), "T3CLI_TIMEOUT".clone()) {
+                return t3_failed_reply("t3cli_timeout".clone(), "t3 CLI timeout".clone())
+            }
+            if std.text.starts_with(error.clone(), "T3CLI_CANCELLED".clone()) {
+                return t3_failed_reply("t3cli_cancelled".clone(), "t3 CLI cancelled".clone())
+            }
+            let detail: str = t3_sanitize(error, user_msg, T3_STDERR_MAX)
+            if detail.len > 0u64 { return t3_failed_reply("t3cli_refused".clone(), detail) }
+            t3_failed_reply("t3cli_refused".clone(), "t3 CLI refused".clone())
+        },
+        command_folder.CommandResult.Ran { ok, exit_code, stdout, stderr, truncated, error } => {
+            let _ = truncated
+            match error {
+                Option.Some(err_txt) => {
+                    if std.text.starts_with(err_txt.clone(), "T3CLI_TIMEOUT".clone()) {
+                        let base: str = t3_strip_prefix(err_txt, "T3CLI_TIMEOUT:".clone())
+                        let clean: str = t3_sanitize(base, user_msg.clone(), T3_STDERR_MAX)
+                        let excerpt: str = t3_sanitize(stderr, user_msg, T3_STDERR_MAX)
+                        let msg: str = if clean.len > 0u64 { "t3 CLI ${clean}" } else { "t3 CLI timeout".clone() }
+                        if excerpt.len > 0u64 { return t3_failed_reply("t3cli_timeout".clone(), "${msg}: ${excerpt}") }
+                        return t3_failed_reply("t3cli_timeout".clone(), msg)
+                    }
+                    if std.text.starts_with(err_txt.clone(), "T3CLI_CANCELLED".clone()) {
+                        return t3_failed_reply("t3cli_cancelled".clone(), "t3 CLI cancelled".clone())
+                    }
+                    if std.text.starts_with(err_txt.clone(), "T3CLI_NOT_FOUND".clone()) {
+                        return t3_failed_reply("t3cli_not_found".clone(), "t3 CLI not found".clone())
+                    }
+                    if std.text.starts_with(err_txt.clone(), "T3CLI_REFUSED".clone()) {
+                        let detail: str = t3_sanitize(t3_strip_prefix(err_txt, "T3CLI_REFUSED:".clone()), user_msg, T3_STDERR_MAX)
+                        if detail.len > 0u64 { return t3_failed_reply("t3cli_refused".clone(), detail) }
+                        return t3_failed_reply("t3cli_refused".clone(), "t3 CLI refused".clone())
+                    }
+                    let excerpt: str = t3_sanitize(stderr, user_msg, T3_STDERR_MAX)
+                    let clean: str = t3_sanitize(err_txt, user_msg.clone(), T3_STDERR_MAX)
+                    let base: str = if excerpt.len > 0u64 { "t3 CLI failed: ${excerpt}" } else { "t3 CLI failed" }
+                    if clean.len > 0u64 { return t3_failed_reply("t3cli_failed".clone(), "${base}: ${clean}") }
+                    t3_failed_reply("t3cli_failed".clone(), base)
+                },
+                Option.None => {
+                    if !ok {
+                        let code_txt: str = match exit_code {
+                            Option.Some(c) => "${c}",
+                            Option.None => "?".clone(),
+                        }
+                        let excerpt: str = t3_sanitize(stderr, user_msg, T3_STDERR_MAX)
+                        if excerpt.len > 0u64 {
+                            return t3_failed_reply("t3cli_failed".clone(), "t3 CLI failed (exit ${code_txt}): ${excerpt}")
+                        }
+                        return t3_failed_reply("t3cli_failed".clone(), "t3 CLI failed (exit ${code_txt})".clone())
+                    }
+                    let obj: std.json.Value = match t3_parse_object(stdout) {
+                        Option.Some(v) => v,
+                        Option.None => return t3_bad_output(),
+                    };
+                    let tid_opt: Option<str> = t3_extract_thread_id(obj)
+                    let tid: str = match tid_opt {
+                        Option.Some(v) => v,
+                        Option.None => {
+                            if is_start { return t3_bad_output() }
+                            cmd.thread.clone()
+                        },
+                    };
+                    protocol.Reply.ok(t3_success_json(tid, !is_start))
+                },
+            }
+        },
+    }
+}
+
+fn t3_require_home(c: CommandContext) -> Option<protocol.Reply> {
+    if c.home.len == 0u64 {
+        Option.Some(protocol.Reply.err("home_missing".clone(), "home directory not found; set HOME or USERPROFILE".clone()))
+    } else {
+        Option.None
+    }
+}
+
+pub fn protocol_t3_start(c: CommandContext, cmd: protocol.Command, stop: std.tasks.CancelToken) -> protocol.Reply
+    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks } {
+    let call: t3cli.Call = match t3cli.protocol_start_call(
+        cmd.project.clone(), cmd.message.clone(), cmd.title.clone(), cmd.worktree.clone(), cmd.branch.clone()) {
+        Result.Ok(v) => v,
+        Result.Err(reason) => return protocol.Reply.err("invalid_request".clone(), reason),
+    };
+    match t3_require_home(c.clone()) {
+        Option.Some(r) => return r,
+        Option.None => (),
+    }
+    let res: command_folder.CommandResult = t3cli.run_call(call, t3_timeout_ms(c.clone()), t3_config(c), stop)
+    t3_reply_from_result(res, cmd, true)
+}
+
+pub fn protocol_t3_send(c: CommandContext, cmd: protocol.Command, stop: std.tasks.CancelToken) -> protocol.Reply
+    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks } {
+    let call: t3cli.Call = match t3cli.protocol_send_call(cmd.thread.clone(), cmd.message.clone()) {
+        Result.Ok(v) => v,
+        Result.Err(reason) => return protocol.Reply.err("invalid_request".clone(), reason),
+    };
+    match t3_require_home(c.clone()) {
+        Option.Some(r) => return r,
+        Option.None => (),
+    }
+    let res: command_folder.CommandResult = t3cli.run_call(call, t3_timeout_ms(c.clone()), t3_config(c), stop)
+    t3_reply_from_result(res, cmd, false)
+}

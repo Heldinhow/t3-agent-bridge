@@ -1,0 +1,353 @@
+namespace app
+
+// t3.answer pelo protocolo JSON: resolve o ref entre pedidos abertos do canal,
+// recusa modo trocado (decisao em pergunta / texto em aprovacao), usa o arbitro
+// com a entrada de canal ja autenticado (sem code, TOTP preservado) e devolve
+// outcome/decision/ref. A identidade da resposta deriva de canal + id do comando.
+
+fn pa_channel_authenticator(c: CommandContext, channel: str) -> bool {
+    let i: u64 = 0u64
+    while i < c.config.channels.len() {
+        let ch: cfg.config.Channel = c.config.channels.get(i) ?? cfg.config.Channel {
+            id: "".clone(), enabled: false, level: "important".clone(), authenticator: true,
+            output: Option.None, input: Option.None,
+        }
+        if ch.id == channel { return ch.authenticator }
+        i += 1u64
+    }
+    true
+}
+
+fn pa_totp_secret_for(c: CommandContext, channel: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < c.totp_ids.len() && i < c.totp_secrets.len() {
+        let id_i: str = c.totp_ids.get(i) ?? "".clone()
+        if id_i == channel { return c.totp_secrets.get(i) ?? Option.None }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn pa_arb_opts(c: CommandContext) -> arbiter.ArbiterOptions {
+    arbiter.ArbiterOptions {
+        base: c.config.t3_address.clone(),
+        rules: c.rules.clone(),
+        locale: c.locale,
+        ws: ws_t3.WsOptions {},
+        test_gate_after_claim_ms: c.gate_claim_ms,
+        test_gate_after_send_ms: c.gate_send_ms,
+        test_gate_marker: c.gate_marker.clone(),
+    }
+}
+
+fn pa_answer_id(channel: str, id: str) -> str {
+    "cmd:${channel}:${id}"
+}
+
+fn pa_lower(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    let r: Option<str> = try {
+        Option.Some(out.into_str()?)
+    } catch { std.Malformed { .. } => Option.None };
+    match r { Option.Some(v) => v, Option.None => "error".clone() }
+}
+
+fn pa_error_code(res: arbiter.AnswerResult) -> str {
+    match res.code {
+        Option.Some(c) => {
+            if c == "TRANSPORT" { "transport_error".clone() }
+            else if c == "T3_PROTOCOL" { "t3_protocol_error".clone() }
+            else if c == "INVALID_BASE" { "invalid_t3_address".clone() }
+            else if c == "STORE_ERROR" { "store_error".clone() }
+            else { pa_lower(c) }
+        },
+        Option.None => {
+            if res.outcome == "already_decided" { "already_decided".clone() }
+            else if res.outcome == "duplicate" { "in_progress".clone() }
+            else if res.outcome == "expired" || res.outcome == "cancelled" { "request_not_found".clone() }
+            else if res.outcome == "transport" { "transport_error".clone() }
+            else { "request_failed".clone() }
+        },
+    }
+}
+
+fn pa_error_message(res: arbiter.AnswerResult) -> str {
+    match res.error {
+        Option.Some(m) => if m.len > 0u64 { m.clone() } else { "request refused".clone() },
+        Option.None => {
+            if res.outcome == "already_decided" { "request already decided".clone() }
+            else if res.outcome == "duplicate" { "answer already claimed; recovery pending".clone() }
+            else if res.outcome == "expired" { "request expired".clone() }
+            else if res.outcome == "cancelled" { "request cancelled".clone() }
+            else if res.outcome == "transport" { "transport failure".clone() }
+            else { "request refused".clone() }
+        },
+    }
+}
+
+fn pa_success_json(res: arbiter.AnswerResult, ref_id: str) -> str {
+    let o = std.json.object()
+    o.push("outcome", std.json.Value.Str { value: "confirmed".clone() })
+    o.push("decision", std.json.Value.Str { value: res.decision.clone() })
+    o.push("ref", std.json.Value.Str { value: ref_id.clone() })
+    o.finish().encode()
+}
+
+fn pa_reply_from_result(res: arbiter.AnswerResult, ref_id: str) -> protocol.Reply {
+    if res.outcome == "confirmed" {
+        return protocol.Reply.ok(pa_success_json(res, ref_id))
+    }
+    protocol.Reply.err(pa_error_code(res.clone()), pa_error_message(res))
+}
+
+enum PaRef {
+    Found { request_id: str, thread: str },
+    Refused { code: str, message: str },
+}
+
+fn pa_resolve_ref(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    channel: str, ref_id: str, now: i64,
+) -> PaRef needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<PaRef, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<PaRef, store.StoreError>>(db, |mut st: store.Store| -> Result<PaRef, store.StoreError> {
+        let r: Result<PaRef, store.StoreError> = try {
+            match store.resolve_open_ref(mut st, channel.clone(), ref_id.clone(), now)? {
+                store.OpenRefResult.Found { request_id } => {
+                    match store.request_info(mut st, request_id.clone())? {
+                        Option.Some(info) => Result.Ok(PaRef.Found { request_id: request_id, thread: info.thread }),
+                        Option.None => Result.Ok(PaRef.Refused { code: "ref_not_found".clone(), message: "ref does not match an open request".clone() }),
+                    }
+                },
+                store.OpenRefResult.NotFound => Result.Ok(PaRef.Refused { code: "ref_not_found".clone(), message: "ref does not match an open request".clone() }),
+                store.OpenRefResult.Ambiguous => Result.Ok(PaRef.Refused { code: "ref_ambiguous".clone(), message: "ref matches more than one open request".clone() }),
+            }
+        } catch { e => Result.Err(e) }
+        r
+    })
+    match res {
+        Result.Ok(v) => v,
+        Result.Err(e) => PaRef.Refused { code: store_failure_code(e), message: "store unavailable".clone() },
+    }
+}
+
+fn pa_find_runtime(p: ws_t3.ThreadProjection, id: str) -> Option<ws_t3.RuntimeRequest> {
+    let i: u64 = 0u64
+    while i < p.runtime_requests.len() {
+        let r: ws_t3.RuntimeRequest = p.runtime_requests.get(i) ?? ws_t3.RuntimeRequest {
+            id: "".clone(), kind: "".clone(), status: "".clone(), decision: Option.None,
+            capability_type: "".clone(), capability_reason: "".clone(), resolved_at: Option.None, answers: Vec.new(),
+        }
+        if r.id == id { return Option.Some(r) }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn protocol_answer_run(
+    ctx_s: view std.sync.Shared<std.sync.Mutex<CommandContext>>,
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    channel: str,
+    id: str,
+    cmd: protocol.Command,
+    stop: std.tasks.CancelToken,
+) -> protocol.Reply
+    needs {
+        std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random,
+        std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
+    } {
+    if stop.is_cancelled() {
+        return protocol.Reply.err("transport_error".clone(), "cancelled".clone())
+    }
+    let c: CommandContext = std.sync.Shared.with_mutex<CommandContext, CommandContext>(ctx_s, |mut x: CommandContext| -> CommandContext { x.clone() })
+    let now: i64 = now_ms()
+    let request_id: str = "".clone()
+    let thread_id: str = "".clone()
+    match pa_resolve_ref(db, channel.clone(), cmd.ref_id.clone(), now) {
+        PaRef.Found { request_id: rid, thread } => {
+            request_id = rid
+            thread_id = thread
+        },
+        PaRef.Refused { code, message } => return protocol.Reply.err(code, message),
+    }
+    let pr: Result<ws_t3.ThreadProjection, ws_t3.WsError> = provide { OperateTokenSource(db.share()) } {
+        ws_t3.projection(c.config.t3_address.clone(), thread_id.clone(), ws_t3.WsOptions {}, stop)
+    }
+    let proj: ws_t3.ThreadProjection = match pr {
+        Result.Ok(v) => v,
+        Result.Err(e) => {
+            let code: str = if e.code == "SERVER_REJECTED" { "request_not_found".clone() } else { ws_error_code(e.code.clone()) };
+            let msg: str = if code == "request_not_found" { "request not found in T3".clone() } else { e.detail.clone() };
+            return protocol.Reply.err(code, msg)
+        },
+    }
+    let rt: ws_t3.RuntimeRequest = match pa_find_runtime(proj, request_id.clone()) {
+        Option.Some(v) => v,
+        Option.None => return protocol.Reply.err("request_not_found".clone(), "request not found in T3".clone()),
+    }
+    let is_q: bool = ws_t3.projection_kind_is_question(rt.kind.clone())
+    let is_decision: bool = cmd.decision.len > 0u64
+    if is_decision && is_q {
+        return protocol.Reply.err("invalid_request".clone(), "decision is only valid for approval requests".clone())
+    }
+    if !is_decision && !is_q {
+        return protocol.Reply.err("invalid_request".clone(), "text is only valid for question requests".clone())
+    }
+    let answer_id: str = pa_answer_id(channel.clone(), id.clone())
+    let opts: arbiter.ArbiterOptions = pa_arb_opts(c.clone())
+    let res: arbiter.AnswerResult = provide { OperateTokenSource(db.share()) } {
+        if is_decision {
+            let response: str = if cmd.decision == "approve" { "approve".clone() } else { "deny".clone() }
+            let call: arbiter.ApprovalCall = arbiter.ApprovalCall {
+                channel: channel.clone(),
+                request_id: request_id.clone(),
+                response: response,
+                user_approved: true,
+                answer_id: answer_id.clone(),
+                code: Option.None,
+                ref_id: Option.None,
+                totp: cmd.totp.clone(),
+                totp_required: pa_channel_authenticator(c.clone(), channel.clone()),
+                totp_secret: pa_totp_secret_for(c.clone(), channel.clone()),
+            }
+            arbiter.answer_approval_authenticated(db, opts.clone(), call, stop)
+        } else {
+            let call: arbiter.QuestionCall = arbiter.QuestionCall {
+                channel: channel.clone(),
+                request_id: request_id.clone(),
+                text: cmd.text.clone(),
+                answer_id: answer_id.clone(),
+                user_approved: false,
+                code: Option.None,
+            }
+            arbiter.answer_question(db, opts.clone(), call, stop)
+        }
+    }
+    pa_reply_from_result(res, cmd.ref_id.clone())
+}
+
+fn pa_strip_answer(d: str) -> str {
+    if d.starts_with("answer:") || d == "answer" { "answer".clone() } else { d.clone() }
+}
+
+fn pa_outcome_from_info(info: store.RequestInfo, channel: str, desfecho: str) -> Option<protocol.Reply> {
+    if desfecho == "ja_decidido" {
+        return Option.Some(protocol.Reply.err("already_decided".clone(), "request already decided".clone()))
+    }
+    if desfecho == "expirado" {
+        return Option.Some(protocol.Reply.err("request_not_found".clone(), "request expired".clone()))
+    }
+    if info.estado == "confirmado" {
+        let d_opt: Option<str> = match info.decisao_final.clone() {
+            Option.Some(d) => Option.Some(d),
+            Option.None => info.decisao.clone(),
+        };
+        let decision: str = match d_opt {
+            Option.Some(d) => pa_strip_answer(d),
+            Option.None => "".clone(),
+        };
+        let o = std.json.object()
+        o.push("outcome", std.json.Value.Str { value: "confirmed".clone() })
+        o.push("decision", std.json.Value.Str { value: decision })
+        o.push("ref", std.json.Value.Str { value: store.ref_for(channel, info.id.clone()) })
+        Option.Some(protocol.Reply.ok(o.finish().encode()))
+    } else if info.estado == "ja_decidido" {
+        Option.Some(protocol.Reply.err("already_decided".clone(), "request already decided".clone()))
+    } else if info.estado == "expirado" {
+        Option.Some(protocol.Reply.err("request_not_found".clone(), "request expired".clone()))
+    } else if info.estado == "cancelado" {
+        Option.Some(protocol.Reply.err("request_not_found".clone(), "request cancelled".clone()))
+    } else if info.estado == "falhou" {
+        Option.Some(protocol.Reply.err("request_failed".clone(), "request failed".clone()))
+    } else {
+        Option.None
+    }
+}
+
+fn pa_info(db: view std.sync.Shared<std.sync.Mutex<store.Store>>, rid: str) -> Option<store.RequestInfo>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<Option<store.RequestInfo>, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<Option<store.RequestInfo>, store.StoreError>>(db, |mut st: store.Store| -> Result<Option<store.RequestInfo>, store.StoreError> {
+        let r: Result<Option<store.RequestInfo>, store.StoreError> = try {
+            Result.Ok(store.request_info(mut st, rid.clone())?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+    match res { Result.Ok(v) => v, Result.Err(_) => Option.None }
+}
+
+struct PaDup {
+    request_id: str,
+    desfecho: str,
+}
+
+fn pa_duplicate(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>, channel: str, answer_id: str,
+) -> Option<PaDup> needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<Option<store.ClaimResult>, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<Option<store.ClaimResult>, store.StoreError>>(db, |mut st: store.Store| -> Result<Option<store.ClaimResult>, store.StoreError> {
+        let r: Result<Option<store.ClaimResult>, store.StoreError> = try {
+            Result.Ok(store.lookup_duplicate_answer(mut st, channel.clone(), answer_id.clone())?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+    match res {
+        Result.Ok(Option.Some(c)) => match c {
+            store.ClaimResult.DuplicateAnswer { pedido, desfecho, .. } => Option.Some(PaDup { request_id: pedido, desfecho: desfecho }),
+            store.ClaimResult.AlreadyDecided { request_id, .. } => Option.Some(PaDup { request_id: request_id, desfecho: "ja_decidido".clone() }),
+            store.ClaimResult.Won { request_id, .. } => Option.Some(PaDup { request_id: request_id, desfecho: "vencedor".clone() }),
+            _ => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+// Depois de uma queda, repetir o mesmo comando: se o arbitro conhece a resposta
+// (answer_id gravado), devolve o desfecho real; se a requisicao ficou reivindicada,
+// aciona a recuperacao existente (mesmo commandId) e reavalia. Sem registro
+// devolve None para o diario gravar interrupted sem decidir de novo.
+pub fn protocol_answer_recover(
+    ctx_s: view std.sync.Shared<std.sync.Mutex<CommandContext>>,
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    channel: str,
+    id: str,
+    stop: std.tasks.CancelToken,
+) -> Option<protocol.Reply>
+    needs {
+        std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random,
+        std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
+    } {
+    let c: CommandContext = std.sync.Shared.with_mutex<CommandContext, CommandContext>(ctx_s, |mut x: CommandContext| -> CommandContext { x.clone() })
+    let answer_id: str = pa_answer_id(channel.clone(), id.clone())
+    let dup: PaDup = match pa_duplicate(db, channel.clone(), answer_id) {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    }
+    let rid: str = dup.request_id
+    let desfecho: str = dup.desfecho
+    let info_opt: Option<store.RequestInfo> = pa_info(db, rid.clone())
+    let info0: store.RequestInfo = match info_opt {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    }
+    let info: store.RequestInfo = info0
+    if info.estado == "reivindicado" {
+        let opts: arbiter.ArbiterOptions = pa_arb_opts(c)
+        provide { OperateTokenSource(db.share()) } {
+            let _ = arbiter.recover_unfinished(db, opts, stop)
+        }
+        match pa_info(db, rid.clone()) {
+            Option.Some(v) => return pa_outcome_from_info(v, channel, desfecho),
+            Option.None => return Option.None,
+        }
+    }
+    pa_outcome_from_info(info, channel, desfecho)
+}

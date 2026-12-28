@@ -1,0 +1,857 @@
+namespace app
+
+// Servidor HTTP local opcional (http_api): os mesmos comandos JSON do protocolo,
+// recebidos em POST /v1/commands em 127.0.0.1 e respondidos na mesma chamada.
+// Host/Origin/Bearer/Content-Type/tamanho sao recusados antes de ler o corpo;
+// comandos rodam em workers proprios e o registro duravel fica em <raiz>/journal.
+
+pub const HTTP_MAX_CONNS: u64 = 16u64
+pub const HTTP_MAX_COMMANDS: u64 = 4u64
+pub const HTTP_WORKERS: u64 = 4u64
+pub const HTTP_READ_IDLE_MS: u64 = 5000u64
+pub const HTTP_WRITE_MS: u64 = 5000u64
+pub const HTTP_DRAIN_MS: u64 = 1000u64
+pub const HTTP_SHUTDOWN_GRACE_MS: u64 = 300u64
+pub const HTTP_MIN_SECRET_LEN: u64 = 32u64
+
+@derive(std.Eq)
+pub struct HttpApiChannel {
+    pub id: str,
+    pub secret: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct HttpApiError {
+    pub code: str,
+    pub message: str,
+}
+
+fn http_err(code: str, message: str) -> HttpApiError {
+    HttpApiError { code: code.clone(), message: message.clone() }
+}
+
+fn ct_equal(a: str, b: str) -> bool {
+    let x: [u8] = a
+    let y: [u8] = b
+    std.crypto.ct_eq(x, y)
+}
+
+fn secret_reason(code: str) -> str {
+    if code == "secret_missing" { "ausente".clone() }
+    else if code == "secret_invalid" { "invalido".clone() }
+    else if code == "secret_too_large" { "grande demais".clone() }
+    else if code == "secret_unsafe" { "arquivo inseguro (permissao/dono/link)".clone() }
+    else { code.clone() }
+}
+
+// Le e valida os segredos dos canais ligados com http_api. Nunca mostra o valor.
+pub fn load_http_api_channels(root: str, config: cfg.config.Config) -> Result<Vec<HttpApiChannel>, HttpApiError>
+    needs { std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let out: Vec<HttpApiChannel> = Vec.new()
+    let i: u64 = 0u64
+    while i < config.channels.len() {
+        let ch: cfg.config.Channel = config.channels.get(i) ?? cfg.config.Channel {
+            id: "".clone(), enabled: false, level: "important".clone(), authenticator: true,
+            output: Option.None, input: Option.None,
+        }
+        i += 1u64
+        if !ch.enabled { continue }
+        let is_http: bool = match ch.input {
+            Option.Some(inp) => inp.adapter == "http_api",
+            Option.None => false,
+        }
+        if !is_http { continue }
+        let tok_res: Result<str, str> = http_inbox.read_token(root.clone(), ch.id.clone())
+        let tok: str = match tok_res {
+            Result.Ok(t) => t,
+            Result.Err(code) => {
+                return Result.Err(http_err("http_api_secret",
+                    "canal ${ch.id}: secrets/${ch.id}.input ${secret_reason(code.clone())}".clone()))
+            },
+        }
+        if tok.len < HTTP_MIN_SECRET_LEN {
+            return Result.Err(http_err("http_api_secret",
+                "canal ${ch.id}: secrets/${ch.id}.input curto (minimo 32 caracteres)".clone()))
+        }
+        let j: u64 = 0u64
+        while j < out.len() {
+            let prev: HttpApiChannel = out.get(j) ?? HttpApiChannel { id: "".clone(), secret: "".clone() }
+            if ct_equal(tok.clone(), prev.secret.clone()) {
+                return Result.Err(http_err("http_api_secret",
+                    "canal ${ch.id}: secrets/${ch.id}.input igual ao canal ${prev.id}".clone()))
+            }
+            j += 1u64
+        }
+        // O servico externo do http_inbox conhece o segredo desse canal: igual tambem impede.
+        // Segredo de http_inbox ausente ou invalido nao muda o comportamento da partida.
+        let k: u64 = 0u64
+        while k < config.channels.len() {
+            let other: cfg.config.Channel = config.channels.get(k) ?? cfg.config.Channel {
+                id: "".clone(), enabled: false, level: "important".clone(), authenticator: true,
+                output: Option.None, input: Option.None,
+            }
+            k += 1u64
+            if !other.enabled { continue }
+            let is_inbox: bool = match other.input {
+                Option.Some(inp) => inp.adapter == "http_inbox",
+                Option.None => false,
+            }
+            if !is_inbox { continue }
+            match http_inbox.read_token(root.clone(), other.id.clone()) {
+                Result.Ok(inbox_tok) => {
+                    if ct_equal(tok.clone(), inbox_tok) {
+                        return Result.Err(http_err("http_api_secret",
+                            "canal ${ch.id}: secrets/${ch.id}.input igual ao canal ${other.id}".clone()))
+                    }
+                },
+                Result.Err(_) => (),
+            }
+        }
+        out.push(HttpApiChannel { id: ch.id.clone(), secret: tok })
+    }
+    Result.Ok(out)
+}
+
+pub fn bind_http_api(port: u16) -> Result<std.os.Fd, str> needs { std.sys.Net } {
+    let r: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(http.listen_on(http.LOOPBACK, port)?)
+    } catch { e => Result.Err(e) }
+    match r {
+        Result.Ok(fd) => Result.Ok(fd),
+        Result.Err(_) => Result.Err("porta ${port} ocupada ou indisponivel em 127.0.0.1".clone()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// leitura dos cabecalhos crus e resposta JSON
+// ---------------------------------------------------------------------------
+
+struct HeaderScan {
+    host_count: u32,
+    host: str,
+    origin_count: u32,
+    auth_count: u32,
+    auth: str,
+    cl_count: u32,
+    ct_count: u32,
+    ct: str,
+}
+
+fn slice_str(s: str, from: u64, to: u64) -> str {
+    if from >= to || to > s.len { return "".clone() }
+    let b: [u8] = s
+    std.text.from_utf8_slice(b[from..to]) ?? "".clone()
+}
+
+fn trim_range(rx: [u8], from: u64, to: u64) -> (u64, u64) {
+    let v0: u64 = from
+    let v1: u64 = to
+    while v0 < v1 && (rx[v0] == 32u8 || rx[v0] == 9u8) { v0 += 1u64 }
+    while v1 > v0 && (rx[v1 - 1u64] == 32u8 || rx[v1 - 1u64] == 9u8) { v1 -= 1u64 }
+    (v0, v1)
+}
+
+fn bytes_str(rx: [u8], v0: u64, v1: u64) -> str {
+    if v0 >= v1 || v1 > rx.len { return "".clone() }
+    std.text.from_utf8_slice(rx[v0..v1]) ?? "".clone()
+}
+
+fn scan_headers(rx: [u8], head: http.RequestHead) -> HeaderScan {
+    let sc: HeaderScan = HeaderScan {
+        host_count: 0u32, host: "".clone(), origin_count: 0u32,
+        auth_count: 0u32, auth: "".clone(), cl_count: 0u32,
+        ct_count: 0u32, ct: "".clone(),
+    }
+    let start: u64 = head.headers.off.to_u64()
+    let end: u64 = start + head.headers.len.to_u64()
+    if end > rx.len || start > end { return sc }
+    let pos: u64 = start
+    while pos < end {
+        let cr: u64 = std.bytes.find_byte(rx, pos, end, 13u8)
+        if cr >= end { break }
+        let colon: u64 = std.bytes.find_byte(rx, pos, cr, 58u8)
+        if colon > pos && colon < cr {
+            let (v0, v1) = trim_range(rx, colon + 1u64, cr)
+            if std.bytes.eq_ignore_ascii_case(rx, pos, colon, "host") {
+                if sc.host_count == 0u32 { sc.host = bytes_str(rx, v0, v1) }
+                sc.host_count += 1u32
+            } else if std.bytes.eq_ignore_ascii_case(rx, pos, colon, "origin") {
+                sc.origin_count += 1u32
+            } else if std.bytes.eq_ignore_ascii_case(rx, pos, colon, "authorization") {
+                if sc.auth_count == 0u32 { sc.auth = bytes_str(rx, v0, v1) }
+                sc.auth_count += 1u32
+            } else if std.bytes.eq_ignore_ascii_case(rx, pos, colon, "content-length") {
+                sc.cl_count += 1u32
+            } else if std.bytes.eq_ignore_ascii_case(rx, pos, colon, "content-type") {
+                if sc.ct_count == 0u32 { sc.ct = bytes_str(rx, v0, v1) }
+                sc.ct_count += 1u32
+            }
+        }
+        pos = cr + 2u64
+    }
+    sc
+}
+
+fn bearer_value(auth: str) -> Option<str> {
+    let b: [u8] = auth
+    if b.len <= 7u64 { return Option.None }
+    let l: u64 = auth.len
+    if !std.bytes.eq_ignore_ascii_case(b, 0u64, 6u64, "bearer") || b[6u64] != 32u8 {
+        return Option.None
+    }
+    Option.Some(slice_str(auth, 7u64, l))
+}
+
+fn ct_allowed(ct: str) -> bool {
+    let b: [u8] = ct
+    let semi: u64 = std.bytes.find_byte(b, 0u64, b.len, 59u8)
+    let mt_end: u64 = if semi < b.len { semi } else { b.len }
+    let (m0, m1) = trim_range(b, 0u64, mt_end)
+    if !std.bytes.eq_ignore_ascii_case(b, m0, m1, "application/json") { return false }
+    if semi >= b.len { return true }
+    let (p0, p1) = trim_range(b, semi + 1u64, b.len)
+    if p0 >= p1 { return false }
+    let rest: str = bytes_str(b, p0, p1)
+    let eq: u64 = std.bytes.find_byte(b, p0, p1, 61u8)
+    if eq >= p1 { return false }
+    let (n0, n1) = trim_range(b, p0, eq)
+    let (v0, v1) = trim_range(b, eq + 1u64, p1)
+    if !std.bytes.eq_ignore_ascii_case(b, n0, n1, "charset") { return false }
+    let val: str = bytes_str(b, v0, v1)
+    let clean: str = if val.len >= 2u64 && val.starts_with("\"") && val.ends_with("\"") {
+        slice_str(val, 1u64, val.len - 1u64)
+    } else { val.clone() }
+    clean.eq_ignore_ascii_case("utf-8")
+}
+
+fn match_channel(channels: Vec<HttpApiChannel>, token: str) -> Option<str> {
+    let found: Option<str> = Option.None
+    let i: u64 = 0u64
+    while i < channels.len() {
+        let ch: HttpApiChannel = channels.get(i) ?? HttpApiChannel { id: "".clone(), secret: "".clone() }
+        let eq: bool = ct_equal(token.clone(), ch.secret.clone())
+        if eq && found is Option.None { found = Option.Some(ch.id.clone()) }
+        i += 1u64
+    }
+    found
+}
+
+fn gateway_error_body(code: str, message: str) -> str {
+    "{\"ok\":false,\"error\":{\"code\":\"${code}\",\"message\":\"${message}\"}}"
+}
+
+fn gateway_response(status: u16, code: str, message: str) -> http.Response {
+    http.Response.text(status, gateway_error_body(code, message)).with_content_type("application/json")
+}
+
+fn gateway_outcome(status: u16, code: str, message: str) -> http.Outcome {
+    http.Outcome.Reply(gateway_response(status, code, message))
+}
+
+fn json_ok_response(status: u16, body: str) -> http.Outcome {
+    http.Outcome.Reply(http.Response.text(status, body.clone()).with_content_type("application/json"))
+}
+
+fn json_get_obj(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0u64
+            while i < n {
+                if keys.get(i) == key { return Option.Some(values.get(i).clone()) }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+fn response_error_code(response: str) -> str {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(response)?)
+    } catch { std.json.Bad { .. } => Option.None }
+    match parsed {
+        Option.Some(v) => match json_get_obj(v, "error") {
+            Option.Some(ev) => match json_get_obj(ev, "code") {
+                Option.Some(std.json.Value.Str { value }) => value,
+                _ => "".clone(),
+            },
+            Option.None => "".clone(),
+        },
+        Option.None => "".clone(),
+    }
+}
+
+fn protocol_outcome_response(outcome: protocol.Outcome) -> http.Outcome {
+    let status: u16 = if !outcome.parsed {
+        400u16
+    } else if !outcome.ok {
+        let code: str = response_error_code(outcome.response.clone())
+        if code == "id_conflict" || code == "in_progress" { 409u16 } else { 200u16 }
+    } else { 200u16 };
+    json_ok_response(status, outcome.response)
+}
+
+fn execute_command(
+    channels: Vec<HttpApiChannel>, journal_root: str, lane: HttpLane,
+    stop_daemon: std.tasks.CancelToken, mut req: http.Request,
+) -> http.Outcome needs { protocol.Executor, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let scan: HeaderScan = scan_headers(req.rx.view_of(), req.head)
+    let ch_opt: Option<str> = match bearer_value(scan.auth.clone()) {
+        Option.Some(tok) => match_channel(channels, tok),
+        Option.None => Option.None,
+    }
+    let channel: str = match ch_opt {
+        Option.Some(c) => c,
+        Option.None => return gateway_outcome(401u16, "unauthorized", "missing or invalid bearer token"),
+    }
+    if stop_daemon.is_cancelled() || HttpLane.is_shutting(lane) {
+        return gateway_outcome(503u16, "shutting_down", "bridge is shutting down")
+    }
+    let raw: [u8] = req.body_bytes()
+    let out: protocol.Outcome = protocol.process(journal_root, channel, raw, "".clone(), stop_daemon)
+    protocol_outcome_response(out)
+}
+
+// ---------------------------------------------------------------------------
+// captura pre-corpo (Exchange.check_head)
+// ---------------------------------------------------------------------------
+
+fn check_request_head(
+    channels: Vec<HttpApiChannel>, port: u16, max_request_bytes: u64, shutting: bool, req: http.Request,
+) -> Option<http.Response> {
+    let scan: HeaderScan = scan_headers(req.rx.view_of(), req.head)
+    let expected1: str = "127.0.0.1:${port}"
+    let expected2: str = "localhost:${port}"
+    // 1) Host exatamente 127.0.0.1:<porta> ou localhost:<porta>
+    if scan.host_count == 0u32 || !(scan.host == expected1 || scan.host == expected2) {
+        return Option.Some(gateway_response(403u16, "forbidden_host", "host not allowed"))
+    }
+    if scan.host_count > 1u32 {
+        return Option.Some(gateway_response(400u16, "invalid_request", "duplicate Host header"))
+    }
+    // 2) qualquer Origin, mesmo null
+    if scan.origin_count > 0u32 {
+        return Option.Some(gateway_response(403u16, "forbidden_origin", "origin not allowed"))
+    }
+    // 3) caminho desconhecido
+    if req.match_status == 404u16 {
+        return Option.Some(gateway_response(404u16, "not_found", "unknown path"))
+    }
+    // 4) metodo diferente de POST, inclusive OPTIONS/HEAD
+    if req.match_status == 405u16 || !(req.head.method is http.Method.Post) {
+        return Option.Some(gateway_response(405u16, "method_not_allowed", "method not allowed"))
+    }
+    // cabecalhos duplicados
+    if scan.auth_count > 1u32 {
+        return Option.Some(gateway_response(400u16, "invalid_request", "duplicate Authorization header"))
+    }
+    if scan.cl_count > 1u32 {
+        return Option.Some(gateway_response(400u16, "invalid_request", "duplicate Content-Length header"))
+    }
+    // 5) Bearer ausente/errado: compara em tempo constante percorrendo todos os canais
+    if scan.auth_count != 1u32 {
+        return Option.Some(gateway_response(401u16, "unauthorized", "missing or invalid bearer token"))
+    }
+    let matched: bool = match bearer_value(scan.auth.clone()) {
+        Option.Some(tok) => match match_channel(channels, tok) {
+            Option.Some(_) => true,
+            Option.None => false,
+        },
+        Option.None => false,
+    }
+    if !matched {
+        return Option.Some(gateway_response(401u16, "unauthorized", "missing or invalid bearer token"))
+    }
+    // 6) Content-Type
+    if scan.ct_count != 1u32 || !ct_allowed(scan.ct.clone()) {
+        return Option.Some(gateway_response(415u16, "unsupported_media_type", "Content-Type must be application/json"))
+    }
+    // Transfer-Encoding chunked nao e aceito (tamanho precisa ser conhecido antes do corpo)
+    if req.head.chunked {
+        return Option.Some(gateway_response(400u16, "invalid_request", "chunked request body not supported"))
+    }
+    // 7) tamanho do corpo antes de ler
+    if req.head.content_length > max_request_bytes {
+        return Option.Some(gateway_response(413u16, "payload_too_large", "request body exceeds limit"))
+    }
+    if shutting {
+        return Option.Some(gateway_response(503u16, "shutting_down", "bridge is shutting down"))
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// worker lane propria: limita comandos simultaneos com 429 JSON e
+// 503 JSON no encerramento, sem bloquear o reactor do http.
+// ---------------------------------------------------------------------------
+
+priv linear struct HttpWorkItem {
+    priv meta: http.RequestMeta,
+    priv req: http.Request,
+    priv body: http.CompletedBody,
+}
+
+priv struct HttpLaneState {
+    priv reactor_id: Option<u64>,
+    priv wake: Option<http.OffloadWake>,
+    priv shutting: bool,
+    priv shutting_at: u64,
+    priv active: u64,
+    priv max_commands: u64,
+}
+
+priv struct HttpLaneInner {
+    priv max_resp: u64,
+    priv n_workers: u64,
+    priv work_ch: std.sync.Channel<HttpWorkItem>,
+    priv done_ch: std.sync.Channel<http.OffloadResult<http.Outcome>>,
+    priv state: std.sync.Mutex<HttpLaneState>,
+}
+
+pub struct HttpLane {
+    priv inner: std.sync.Shared<HttpLaneInner>,
+}
+
+pub fn HttpLane.share(lane: HttpLane) -> HttpLane {
+    HttpLane { inner: std.sync.Shared.share<HttpLaneInner>(lane.inner) }
+}
+
+pub fn HttpLane.release(move lane: HttpLane) {
+    let HttpLane { inner } = move lane
+    std.sync.Shared.release_with<HttpLaneInner>(move inner, |move inn: HttpLaneInner| {
+        let HttpLaneInner { max_resp: _, n_workers: _, work_ch, done_ch, state } = move inn
+        let st: HttpLaneState = std.sync.Mutex.into_inner<HttpLaneState>(move state)
+        let HttpLaneState { reactor_id: _, wake, shutting: _, shutting_at: _, active: _, max_commands: _ } = move st
+        match move wake {
+            Option.Some(w) => http.OffloadWake.release(move w),
+            Option.None => (),
+        }
+        work_ch.close_drain(|move item: HttpWorkItem| {
+            let HttpWorkItem { meta: _, req, body: _ } = move item
+            if req.rx.cap() > 0u64 { req.rx.zeroize() }
+        })
+        done_ch.close_drain(|move item: http.OffloadResult<http.Outcome>| {
+            let http.OffloadResult { conn: _, value: _ } = move item
+        })
+    })
+}
+
+fn http_lane_new(max_commands: u64, n_workers: u64) -> HttpLane {
+    let inner: HttpLaneInner = HttpLaneInner {
+        max_resp: http.DEFAULT_WORKER_MAX_RESPONSE_BYTES,
+        n_workers: n_workers,
+        work_ch: std.sync.Channel.unbounded<HttpWorkItem>(),
+        done_ch: std.sync.Channel.unbounded<http.OffloadResult<http.Outcome>>(),
+        state: std.sync.Mutex.new<HttpLaneState>(HttpLaneState {
+            reactor_id: Option.None, wake: Option.None, shutting: false,
+            shutting_at: 0u64, active: 0u64, max_commands: max_commands,
+        }),
+    }
+    HttpLane { inner: std.sync.Shared.new<HttpLaneInner>(move inner) }
+}
+
+
+fn http_lane_max_resp(lane: HttpLane) -> u64 {
+    std.sync.Shared.with<HttpLaneInner, u64>(lane.inner, |inn: HttpLaneInner| -> u64 { inn.max_resp })
+}
+
+fn http_lane_workers(lane: HttpLane) -> u64 {
+    std.sync.Shared.with<HttpLaneInner, u64>(lane.inner, |inn: HttpLaneInner| -> u64 { inn.n_workers })
+}
+
+fn http_lane_in_flight(lane: HttpLane) -> u64 {
+    std.sync.Shared.with<HttpLaneInner, u64>(lane.inner, |inn: HttpLaneInner| -> u64 {
+        std.sync.Mutex.with<HttpLaneState, u64>(inn.state, |mut st: HttpLaneState| -> u64 { st.active })
+    })
+}
+
+fn http_lane_is_shutting(lane: HttpLane) -> bool {
+    std.sync.Shared.with<HttpLaneInner, bool>(lane.inner, |inn: HttpLaneInner| -> bool {
+        std.sync.Mutex.with<HttpLaneState, bool>(inn.state, |mut st: HttpLaneState| -> bool { st.shutting })
+    })
+}
+
+fn http_lane_mark_shutting(lane: HttpLane) {
+    std.sync.Shared.with<HttpLaneInner, ()>(lane.inner, |inn: HttpLaneInner| -> () {
+        std.sync.Mutex.with<HttpLaneState, ()>(inn.state, |mut st: HttpLaneState| -> () { st.shutting = true })
+    })
+}
+
+fn http_lane_shutdown_ready(lane: HttpLane, now_ms: u64) -> bool {
+    std.sync.Shared.with<HttpLaneInner, bool>(lane.inner, |inn: HttpLaneInner| -> bool {
+        std.sync.Mutex.with<HttpLaneState, bool>(inn.state, |mut st: HttpLaneState| -> bool {
+            if !st.shutting {
+                st.shutting = true
+                st.shutting_at = now_ms
+                false
+            } else {
+                now_ms >= std.u64.saturating_add(st.shutting_at, HTTP_SHUTDOWN_GRACE_MS)
+            }
+        })
+    })
+}
+
+priv fn http_lane_claim_state(state: std.sync.Mutex<HttpLaneState>, reactor_id: u64, mut pending: Option<http.OffloadWake>) -> bool from {} {
+    std.sync.Mutex.with<HttpLaneState, bool>(state, |mut st: HttpLaneState| -> bool {
+        if st.reactor_id is Option.Some(_) { return false }
+        match std.mem.replace<Option<http.OffloadWake>>(mut pending, Option.None) {
+            Option.Some(w) => {
+                match std.mem.replace<Option<http.OffloadWake>>(mut st.wake, Option.Some(move w)) {
+                    Option.Some(old) => http.OffloadWake.release(move old),
+                    Option.None => (),
+                }
+                st.reactor_id = Option.Some(reactor_id)
+                true
+            },
+            Option.None => false,
+        }
+    })
+}
+
+fn http_lane_claim(lane: HttpLane, reactor_id: u64, move wake: http.OffloadWake) -> bool {
+    let pending: Option<http.OffloadWake> = Option.Some(move wake)
+    let ok: bool = std.sync.Shared.with<HttpLaneInner, bool>(lane.inner, |inn: HttpLaneInner| -> bool {
+        http_lane_claim_state(inn.state, reactor_id, mut pending)
+    })
+    match move pending {
+        Option.Some(w) => http.OffloadWake.release(move w),
+        Option.None => (),
+    }
+    ok
+}
+
+fn http_lane_release_reactor(lane: HttpLane, reactor_id: u64) {
+    let old: Option<http.OffloadWake> = std.sync.Shared.with<HttpLaneInner, Option<http.OffloadWake>>(lane.inner, |inn: HttpLaneInner| -> Option<http.OffloadWake> {
+        std.sync.Mutex.with<HttpLaneState, Option<http.OffloadWake>>(inn.state, |mut st: HttpLaneState| -> Option<http.OffloadWake> {
+            if st.reactor_id == Option.Some(reactor_id) {
+                st.reactor_id = Option.None
+                std.mem.replace<Option<http.OffloadWake>>(mut st.wake, Option.None)
+            } else {
+                Option.None
+            }
+        })
+    })
+    match move old {
+        Option.Some(w) => http.OffloadWake.release(move w),
+        Option.None => (),
+    }
+}
+
+enum LaneAdmit { Work, Shutting, Over, Closed }
+
+fn http_lane_admit(lane: HttpLane, reactor_id: u64) -> LaneAdmit {
+    std.sync.Shared.with<HttpLaneInner, LaneAdmit>(lane.inner, |inn: HttpLaneInner| -> LaneAdmit {
+        std.sync.Mutex.with<HttpLaneState, LaneAdmit>(inn.state, |mut st: HttpLaneState| -> LaneAdmit {
+            if st.reactor_id != Option.Some(reactor_id) { return LaneAdmit.Closed }
+            if st.shutting { return LaneAdmit.Shutting }
+            if st.active >= st.max_commands { return LaneAdmit.Over }
+            st.active += 1u64
+            LaneAdmit.Work
+        })
+    })
+}
+
+fn http_lane_rollback_active(lane: HttpLane) {
+    std.sync.Shared.with<HttpLaneInner, ()>(lane.inner, |inn: HttpLaneInner| -> () {
+        std.sync.Mutex.with<HttpLaneState, ()>(inn.state, |mut st: HttpLaneState| -> () {
+            if st.active > 0u64 { st.active -= 1u64 }
+        })
+    })
+}
+
+fn http_lane_signal_wake(lane: HttpLane) {
+    let w: Option<http.OffloadWake> = std.sync.Shared.with<HttpLaneInner, Option<http.OffloadWake>>(lane.inner, |inn: HttpLaneInner| -> Option<http.OffloadWake> {
+        std.sync.Mutex.with<HttpLaneState, Option<http.OffloadWake>>(inn.state, |mut st: HttpLaneState| -> Option<http.OffloadWake> {
+            match st.wake {
+                Option.Some(wk) => Option.Some(http.OffloadWake.share(wk)),
+                Option.None => Option.None,
+            }
+        })
+    })
+    match move w {
+        Option.Some(wk) => {
+            http.OffloadWake.signal(wk)
+            http.OffloadWake.release(move wk)
+        },
+        Option.None => (),
+    }
+}
+
+fn http_lane_complete(lane: HttpLane, conn: http.ConnId, outcome: http.Outcome) {
+    std.sync.Shared.with<HttpLaneInner, ()>(lane.inner, |inn: HttpLaneInner| -> () {
+        let item: http.OffloadResult<http.Outcome> = http.OffloadResult { conn: conn, value: outcome.clone() }
+        let _ = inn.done_ch.try_send(move item)
+    })
+    http_lane_signal_wake(lane)
+}
+
+fn http_lane_try_submit(
+    lane: HttpLane, reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta,
+    move req: http.Request, move body: http.CompletedBody,
+) -> Result<(), (http.Overloaded, http.Request)> {
+    let action: LaneAdmit = http_lane_admit(lane, reactor_id)
+    let over: http.Overloaded = http.Overloaded {
+        in_flight: http_lane_in_flight(lane),
+        max_in_flight: HTTP_MAX_COMMANDS,
+        retry_after_secs: Option.None,
+    }
+    match action {
+        LaneAdmit.Closed => {
+            return Result.Err((over.clone(), move req))
+        },
+        LaneAdmit.Shutting => {
+            http_lane_complete(lane, conn, gateway_outcome(503u16, "shutting_down", "bridge is shutting down"))
+            return Result.Ok(())
+        },
+        LaneAdmit.Over => {
+            http_lane_complete(lane, conn, gateway_outcome(429u16, "too_many_commands", "too many simultaneous commands"))
+            return Result.Ok(())
+        },
+        LaneAdmit.Work => (),
+    }
+    let saved_head: http.RequestHead = req.head
+    let pending_req: Option<http.Request> = Option.Some(move req)
+    let pending_body: Option<http.CompletedBody> = Option.Some(move body)
+    let sent_ok: bool = std.sync.Shared.with<HttpLaneInner, bool>(lane.inner, |inn: HttpLaneInner| -> bool {
+        let work_req: http.Request = match std.mem.replace<Option<http.Request>>(mut pending_req, Option.None) {
+            Option.Some(r) => r,
+            Option.None => return false,
+        }
+        let work_body: http.CompletedBody = match std.mem.replace<Option<http.CompletedBody>>(mut pending_body, Option.None) {
+            Option.Some(b) => b,
+            Option.None => {
+                pending_req = Option.Some(move work_req)
+                return false
+            },
+        }
+        let work: HttpWorkItem = HttpWorkItem { meta: meta, req: work_req, body: work_body }
+        match inn.work_ch.try_send(move work) {
+            Result.Ok(_) => true,
+            Result.Err(err) => {
+                let back: HttpWorkItem = match move err {
+                    std.sync.SendError.Full { item } => move item,
+                    std.sync.SendError.Closed { item } => move item,
+                }
+                let HttpWorkItem { meta: _, req: back_req, body: back_body } = move back
+                pending_req = Option.Some(move back_req)
+                pending_body = Option.Some(move back_body)
+                false
+            },
+        }
+    })
+    if !sent_ok {
+        http_lane_rollback_active(lane)
+        let back_req: http.Request = match move pending_req {
+            Option.Some(r) => move r,
+            Option.None => http.Request {
+                head: saved_head,
+                body_span: std.bytes.Span { off: 0u32, len: 0u32 },
+                rx: std.bytes.Bytes.new(),
+            },
+        }
+        return Result.Err((over.clone(), move back_req))
+    }
+    Result.Ok(())
+}
+
+fn http_lane_drain_into(lane: HttpLane, reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+    std.sync.Shared.with<HttpLaneInner, u64>(lane.inner, |inn: HttpLaneInner| -> u64 {
+        let owned: bool = std.sync.Mutex.with<HttpLaneState, bool>(inn.state, |mut st: HttpLaneState| -> bool {
+            st.reactor_id == Option.Some(reactor_id)
+        })
+        if !owned { return 0u64 }
+        inn.done_ch.drain(mut out)
+    })
+}
+
+fn http_lane_finish_work(lane: HttpLane, conn: http.ConnId, outcome: http.Outcome) {
+    std.sync.Shared.with<HttpLaneInner, ()>(lane.inner, |inn: HttpLaneInner| -> () {
+        std.sync.Mutex.with<HttpLaneState, ()>(inn.state, |mut st: HttpLaneState| -> () {
+            if st.active > 0u64 { st.active -= 1u64 }
+        })
+        let item: http.OffloadResult<http.Outcome> = http.OffloadResult { conn: conn, value: outcome.clone() }
+        let _ = inn.done_ch.try_send(move item)
+    })
+    http_lane_signal_wake(lane)
+}
+
+pub fn HttpLane.is_shutting(lane: HttpLane) -> bool { http_lane_is_shutting(lane) }
+pub fn HttpLane.mark_shutting(lane: HttpLane) { http_lane_mark_shutting(lane) }
+pub fn HttpLane.shutdown_ready(lane: HttpLane, now_ms: u64) -> bool { http_lane_shutdown_ready(lane, now_ms) }
+pub fn HttpLane.max_response_bytes(lane: HttpLane) -> u64 { http_lane_max_resp(lane) }
+pub fn HttpLane.in_flight(lane: HttpLane) -> u64 { http_lane_in_flight(lane) }
+pub fn HttpLane.workers(lane: HttpLane) -> u64 { http_lane_workers(lane) }
+
+fn http_lane_worker(
+    channels: Vec<HttpApiChannel>, journal_root: str, move lane: HttpLane,
+    stop_daemon: std.tasks.CancelToken, stop: std.tasks.CancelToken,
+) needs { protocol.Executor, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    defer HttpLane.release(move lane)
+    loop {
+        if stop.is_cancelled() { break }
+        let got: Result<HttpWorkItem, std.sync.RecvTimeoutError> = std.sync.Shared.with<HttpLaneInner, Result<HttpWorkItem, std.sync.RecvTimeoutError>>(
+            lane.inner,
+            |inn: HttpLaneInner| -> Result<HttpWorkItem, std.sync.RecvTimeoutError> {
+                inn.work_ch.recv_timeout(25_000_000u64)
+            },
+        )
+        match got {
+            Result.Ok(work) => {
+                let HttpWorkItem { meta, req, body } = move work
+                let _ = body
+                let conn: http.ConnId = meta.conn_id
+                let outcome: http.Outcome = execute_command(channels.clone(), journal_root.clone(), lane, stop_daemon, mut req)
+                if req.rx.cap() > 0u64 { req.rx.zeroize() }
+                http_lane_finish_work(lane, conn, outcome)
+            },
+            Result.Err(e) => match e {
+                std.sync.RecvTimeoutError.Timeout => continue,
+                std.sync.RecvTimeoutError.Closed => break,
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// camadas de servico
+// ---------------------------------------------------------------------------
+
+pub layer HttpApiExchange(
+    channels: Vec<HttpApiChannel>, port: u16, max_request_bytes: u64,
+    journal_root: str, move lane: HttpLane,
+): http.Exchange needs { protocol.Executor, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    defer HttpLane.release(move lane)
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(http.Method.Post, "/v1/commands", 1u32, http.BodyPlan.Worker {})?
+    }
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let shutting: bool = HttpLane.is_shutting(lane)
+        match check_request_head(channels.clone(), port, max_request_bytes, shutting, req) {
+            Option.Some(resp) => http.ExchangeHeadVerdict.Reply(move resp),
+            Option.None => http.ExchangeHeadVerdict.Proceed,
+        }
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let stop_now: std.tasks.CancelToken = src.token()
+        let out: http.Outcome = execute_command(channels.clone(), journal_root.clone(), lane, stop_now, mut req)
+        std.tasks.CancelSource.close(move src)
+        out
+    }
+}
+
+pub layer HttpApiTicker(stop: std.tasks.CancelToken, move lane: HttpLane): http.Ticker needs { std.tasks.Tasks } {
+    defer HttpLane.release(move lane)
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        if stop.is_cancelled() {
+            if HttpLane.shutdown_ready(lane, now_ms) {
+                http.TickAction.Stop
+            } else {
+                http.TickAction.Continue
+            }
+        } else {
+            http.TickAction.Continue
+        }
+    }
+}
+
+pub layer HttpWorkerLane(move lane: HttpLane): http.WorkerLane {
+    defer HttpLane.release(move lane)
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { false }
+    fn max_response_bytes() -> u64 { http_lane_max_resp(lane) }
+    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool {
+        http_lane_claim(lane, reactor_id, move wake)
+    }
+    fn release_reactor(reactor_id: u64) {
+        http_lane_release_reactor(lane, reactor_id)
+    }
+    fn try_submit(
+        reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta,
+        move req: http.Request, move body: http.CompletedBody,
+    ) -> Result<(), (http.Overloaded, http.Request)> {
+        http_lane_try_submit(lane, reactor_id, conn, meta, move req, move body)
+    }
+    fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        http_lane_drain_into(lane, reactor_id, mut out)
+    }
+    fn in_flight() -> u64 { http_lane_in_flight(lane) }
+}
+
+// ---------------------------------------------------------------------------
+// servidor
+// ---------------------------------------------------------------------------
+
+pub fn serve_http_api(
+    channels: Vec<HttpApiChannel>, journal_root: str, max_request_bytes: u64,
+    port: u16, move listener: std.os.Fd, stop: std.tasks.CancelToken,
+) -> ()
+    needs {
+        protocol.Executor, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll,
+        std.tasks.Tasks, std.sys.Stdio, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+    } {
+    defer std.sys.Net.close_quiet(move listener)
+    let lane: HttpLane = http_lane_new(HTTP_MAX_COMMANDS, HTTP_WORKERS)
+    let lane_ex: HttpLane = HttpLane.share(lane)
+    let lane_tk: HttpLane = HttpLane.share(lane)
+    let lane_layer: HttpLane = HttpLane.share(lane)
+    let worker_src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    provide {
+        HttpApiExchange(channels.clone(), port, max_request_bytes, journal_root.clone(), move lane_ex),
+        HttpApiTicker(stop, move lane_tk),
+        HttpWorkerLane(move lane_layer),
+        http.SseHub.None,
+        http.PipeLane.None,
+    } {
+        scope {
+            let shutdown_tok: std.tasks.CancelToken = std.tasks.scope_token()
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            let nw: u64 = http_lane_workers(lane)
+            let wi: u64 = 0u64
+            while wi < nw {
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let wl: HttpLane = HttpLane.share(lane)
+                    let ws: std.tasks.CancelSource = worker_src.share()
+                    defer std.tasks.CancelSource.close(move ws)
+                    let wtok: std.tasks.CancelToken = ws.token()
+                    http_lane_worker(channels.clone(), journal_root.clone(), move wl, stop, wtok)
+                }
+                tasks.push_linear(move t)
+                wi += 1u64
+            }
+            let options: http.ServeOptions = http.ServeOptions {
+                tick_ms: Option.Some(25u64),
+                drain_ms: HTTP_DRAIN_MS,
+                max_conns: HTTP_MAX_CONNS,
+                config: http.Config {
+                    max_body: max_request_bytes,
+                    max_chunked_wire: 0u64,
+                    idle_ms: HTTP_READ_IDLE_MS,
+                    read_progress_ms: 0u64,
+                    write_ms: HTTP_WRITE_MS,
+                    linger_ms: 500u64,
+                    linger_max_bytes: 1024u64,
+                    max_requests: 100u64,
+                    queue_at_cap: false,
+                },
+            }
+            let served: bool = try {
+                http.serve_exchange_on(listener, options)?;
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+                _ => false,
+            }
+            if !served {
+                std.sys.Stdio.write_out("RUN status=alert kind=http_api_serve reason=falhou\n") ?? ()
+            }
+            std.tasks.CancelSource.cancel(worker_src)
+            std.tasks.CancelToken.cancel(shutdown_tok)
+            for t in move tasks { let _ = std.tasks.Task.join_ok(move t) }
+        }
+    }
+    std.tasks.CancelSource.close(move worker_src)
+    HttpLane.release(move lane)
+}

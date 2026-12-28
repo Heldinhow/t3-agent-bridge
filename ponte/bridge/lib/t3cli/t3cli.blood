@@ -66,7 +66,7 @@ fn has_nul(s: str) -> bool {
 }
 
 // Imprimivel: bytes de controle ASCII (incluindo NUL) recusados; UTF-8 valido
-// com bytes >= 0x80 passa, como no porte da mailbox comparado com o original.
+// com bytes >= 0x80 passa, como no porte da command_folder comparado com o original.
 fn printable(s: str) -> bool {
     let b: [u8] = s
     let i: u64 = 0u64
@@ -305,8 +305,102 @@ pub fn build_call(args: Vec<str>) -> Result<Call, str> {
     Result.Err(USAGE.clone())
 }
 
-// Classificacao pura do argv antigo completo da mailbox.
-pub fn classify_argv(argv: Vec<str>) -> mailbox.Classification {
+// Validacao do project no protocolo JSON: aceita id, nome ou caminho absoluto do
+// sistema (drive do Windows com / ou \, ou caminho POSIX com /), recusando UNC,
+// caminho relativo e valor que comeca com '-'. Regra de caminho "/..." do argv
+// antigo continua em match_absolute_path, sem mudar.
+fn match_protocol_project(s: str) -> bool {
+    if s.len == 0u64 || has_nul(s) || trimmed_empty(s) || !printable(s) { return false }
+    if s == "." || s == ".." { return false }
+    let trimmed: str = std.text.trim(s.clone())
+    if trimmed.len != s.len { return false }
+    let b: [u8] = s
+    if b[0] == 45u8 { return false }
+    if b.len >= 2u64 && b[0] == 92u8 && b[1] == 92u8 { return false }
+    if b.len >= 2u64 && b[0] == 47u8 && b[1] == 47u8 { return false }
+    if b[0] == 92u8 { return false }
+    if win_abs_path(s) {
+        if char_count(s) > MAX_PATH_CHARS { return false }
+        return !win_bad_chars(s)
+    }
+    // letra + ':' sem barra e caminho relativo de unidade no Windows
+    if b.len == 2u64 && b[1] == 58u8 { return false }
+    if b.len >= 2u64 && b[1] == 58u8 && b[0] >= 65u8 && b[0] <= 90u8 { return false }
+    if b[0] == 47u8 { return char_count(s) <= MAX_PATH_CHARS }
+    if s.contains("/") || s.contains("\\") { return false }
+    if match_identifier(s) { return true }
+    char_count(s) <= MAX_TITLE_CHARS
+}
+
+fn protocol_start(project: str, message: str, title: Option<str>, worktree: Option<str>, branch: Option<str>) -> Result<Call, str> {
+    if !match_protocol_project(project.clone()) {
+        return Result.Err("project must be an id, a name or an absolute path".clone())
+    }
+    match message_err(message.clone()) {
+        Option.Some(e) => return Result.Err(e),
+        Option.None => (),
+    }
+    let argv_out: Vec<str> = Vec.new()
+    argv_out.push("thread".clone())
+    argv_out.push("start".clone())
+    argv_out.push(project.clone())
+    argv_out.push("-".clone())
+    match title {
+        Option.Some(t) => {
+            if !title_ok(t.clone()) { return Result.Err("invalid title".clone()) }
+            argv_out.push("--title".clone())
+            argv_out.push(t.clone())
+        },
+        Option.None => (),
+    }
+    let has_worktree: bool = false
+    match worktree {
+        Option.Some(w) => {
+            if !match_git_ref(w.clone()) { return Result.Err("invalid git ref".clone()) }
+            argv_out.push("--worktree".clone())
+            argv_out.push(w.clone())
+            has_worktree = true
+        },
+        Option.None => (),
+    }
+    match branch {
+        Option.Some(br) => {
+            if !match_git_ref(br.clone()) { return Result.Err("invalid git ref".clone()) }
+            if !has_worktree { return Result.Err("--branch needs --worktree".clone()) }
+            argv_out.push("--branch".clone())
+            argv_out.push(br.clone())
+        },
+        Option.None => (),
+    }
+    argv_out.push("--json".clone())
+    Result.Ok(Call { command: "start".clone(), argv: argv_out, stdin: Option.Some(message.clone()), wait: false })
+}
+
+fn protocol_send(thread: str, message: str) -> Result<Call, str> {
+    if !match_identifier(thread.clone()) { return Result.Err("invalid thread id".clone()) }
+    match message_err(message.clone()) {
+        Option.Some(e) => return Result.Err(e),
+        Option.None => (),
+    }
+    let argv_out: Vec<str> = Vec.new()
+    argv_out.push("thread".clone())
+    argv_out.push("send".clone())
+    argv_out.push(thread.clone())
+    argv_out.push("-".clone())
+    argv_out.push("--json".clone())
+    Result.Ok(Call { command: "send".clone(), argv: argv_out, stdin: Option.Some(message.clone()), wait: false })
+}
+
+pub fn protocol_start_call(project: str, message: str, title: Option<str>, worktree: Option<str>, branch: Option<str>) -> Result<Call, str> {
+    protocol_start(project, message, title, worktree, branch)
+}
+
+pub fn protocol_send_call(thread: str, message: str) -> Result<Call, str> {
+    protocol_send(thread, message)
+}
+
+// Classificacao pura do argv antigo completo da command_folder.
+pub fn classify_argv(argv: Vec<str>) -> command_folder.Classification {
     if argv.len() >= 2u64 && argv[0] == "python3" && argv[1] == "hellt3w.py" {
         let args: Vec<str> = Vec.new()
         let i: u64 = 2u64
@@ -317,14 +411,14 @@ pub fn classify_argv(argv: Vec<str>) -> mailbox.Classification {
         match build_call(args) {
             .Ok(call) => {
                 if call.wait {
-                    return mailbox.Classification.Waiting { forced_timeout_ms: Option.None }
+                    return command_folder.Classification.Waiting { forced_timeout_ms: Option.None }
                 }
-                return mailbox.Classification.Quick { forced_timeout_ms: Option.None }
+                return command_folder.Classification.Quick { forced_timeout_ms: Option.None }
             },
-            .Err(reason) => return mailbox.Classification.Refused { reason: reason },
+            .Err(reason) => return command_folder.Classification.Refused { reason: reason },
         }
     }
-    mailbox.Classification.Refused { reason: "command not on the allowlist".clone() }
+    command_folder.Classification.Refused { reason: "command not on the allowlist".clone() }
 }
 
 // ---------------------------------------------------------------------
@@ -416,10 +510,10 @@ pub fn environment(cfg: Config) -> Vec<str> {
     env
 }
 
-pub fn run_call(call: Call, timeout_ms: u64, cfg: Config) -> mailbox.CommandResult
-    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys } {
+pub fn run_call(call: Call, timeout_ms: u64, cfg: Config, stop: std.tasks.CancelToken) -> command_folder.CommandResult
+    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks } {
     match validate_program(cfg.cli_path.clone()) {
-        .Err(reason) => return mailbox.CommandResult.Failed { error: "T3CLI_REFUSED: ${reason}" },
+        .Err(reason) => return command_folder.CommandResult.Failed { error: "T3CLI_REFUSED: ${reason}" },
         .Ok(_) => (),
     }
     let limit_ms: u64 = if cfg.timeout_ms == 0u64 { TIMEOUT_MS } else { cfg.timeout_ms }
@@ -446,15 +540,45 @@ pub fn run_call(call: Call, timeout_ms: u64, cfg: Config) -> mailbox.CommandResu
         max_output_bytes: cfg.max_output_bytes,
         kill_grace_ms: 3_000u64,
     }
-    let r: runner.RunResult = runner.run(spec)
+    let r: runner.RunResult = if stop.is_cancelled() {
+        runner.RunResult {
+            ok: false, exit_code: Option.None, stdout: "", stderr: "",
+            truncated: false, failure: Option.Some(runner.RunFailure.Cancelled),
+        }
+    } else {
+        scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token()
+            let watcher: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let running: bool = true
+                while running {
+                    if stop.is_cancelled() {
+                        tok.cancel()
+                        running = false
+                    } else {
+                        let slept: bool = try {
+                            std.tasks.sleep(std.time.millis(20i64))?;
+                            true
+                        } catch {
+                            std.tasks.Cancelled { .. } => false,
+                        };
+                        if !slept { running = false }
+                    }
+                }
+            }
+            let res: runner.RunResult = runner.run(spec)
+            tok.cancel()
+            let _ = std.tasks.Task.join_ok(move watcher)
+            res
+        }
+    };
     match r.failure {
         Option.Some(f) => match f {
-            runner.RunFailure.Spawn { reason } => mailbox.CommandResult.Failed {
+            runner.RunFailure.Spawn { reason } => command_folder.CommandResult.Failed {
                 error: "T3CLI_NOT_FOUND: ${reason}",
             },
             runner.RunFailure.Timeout { timeout_ms } => {
                 let msg: str = runner.error_message(r.clone()) ?? "timeout"
-                mailbox.CommandResult.Ran {
+                command_folder.CommandResult.Ran {
                     ok: false,
                     exit_code: r.exit_code,
                     stdout: r.stdout.clone(),
@@ -463,7 +587,7 @@ pub fn run_call(call: Call, timeout_ms: u64, cfg: Config) -> mailbox.CommandResu
                     error: Option.Some("T3CLI_TIMEOUT: ${msg}"),
                 }
             },
-            runner.RunFailure.Cancelled => mailbox.CommandResult.Ran {
+            runner.RunFailure.Cancelled => command_folder.CommandResult.Ran {
                 ok: false,
                 exit_code: r.exit_code,
                 stdout: r.stdout.clone(),
@@ -477,7 +601,7 @@ pub fn run_call(call: Call, timeout_ms: u64, cfg: Config) -> mailbox.CommandResu
                 Option.Some(0i64) => true,
                 _ => false,
             }
-            mailbox.CommandResult.Ran {
+            command_folder.CommandResult.Ran {
                 ok: ok,
                 exit_code: r.exit_code,
                 stdout: r.stdout.clone(),
@@ -489,10 +613,10 @@ pub fn run_call(call: Call, timeout_ms: u64, cfg: Config) -> mailbox.CommandResu
     }
 }
 
-pub fn run_argv(argv: Vec<str>, timeout_ms: u64, cfg: Config) -> mailbox.CommandResult
-    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys } {
+pub fn run_argv(argv: Vec<str>, timeout_ms: u64, cfg: Config, stop: std.tasks.CancelToken) -> command_folder.CommandResult
+    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks } {
     if argv.len() < 2u64 || argv[0] != "python3" || argv[1] != "hellt3w.py" {
-        return mailbox.CommandResult.Failed { error: "command not on the allowlist".clone() }
+        return command_folder.CommandResult.Failed { error: "command not on the allowlist".clone() }
     }
     let args: Vec<str> = Vec.new()
     let i: u64 = 2u64
@@ -501,7 +625,7 @@ pub fn run_argv(argv: Vec<str>, timeout_ms: u64, cfg: Config) -> mailbox.Command
         i += 1u64
     }
     match build_call(args) {
-        .Err(reason) => mailbox.CommandResult.Failed { error: reason },
-        .Ok(call) => run_call(call, timeout_ms, cfg),
+        .Err(reason) => command_folder.CommandResult.Failed { error: reason },
+        .Ok(call) => run_call(call, timeout_ms, cfg, stop),
     }
 }

@@ -198,25 +198,25 @@ pub fn health_json(base: str, opts: mcp.ClientOptions, stop: std.tasks.CancelTok
     }
 }
 
-// Classificacao pura do padrao antigo da mailbox: ["python3","hellt3r.py", <cmd>].
-pub fn classify_argv(argv: Vec<str>) -> mailbox.Classification {
+// Classificacao pura do padrao antigo da command_folder: ["python3","hellt3r.py", <cmd>].
+pub fn classify_argv(argv: Vec<str>) -> command_folder.Classification {
     if argv.len() == 3u64 && argv[0] == "python3" && argv[1] == "hellt3r.py" {
         let cmd: str = argv[2].clone()
         if cmd == "schema" || cmd == "health" || cmd == "status" {
-            return mailbox.Classification.Quick { forced_timeout_ms: Option.None }
+            return command_folder.Classification.Quick { forced_timeout_ms: Option.None }
         }
     }
-    mailbox.Classification.Refused { reason: "command not on the allowlist".clone() }
+    command_folder.Classification.Refused { reason: "command not on the allowlist".clone() }
 }
 
-// Traduz o comando antigo (schema|health|status) para o resultado da mailbox.
+// Traduz o comando antigo (schema|health|status) para o resultado da command_folder.
 // schema: removido com motivo, exit 2 e sem tocar o MCP.
 // status/health: sucesso em stdout JSON com exit 0; falha em stdout JSON de erro
 // com ok=false e exit 3 (token) ou 4 (MCP/conexao).
-pub fn run_command(subcommand: str, base: str, opts: mcp.ClientOptions, stop: std.tasks.CancelToken) -> mailbox.CommandResult
+pub fn run_command(subcommand: str, base: str, opts: mcp.ClientOptions, stop: std.tasks.CancelToken) -> command_folder.CommandResult
     needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     if subcommand == "schema" {
-        return mailbox.CommandResult.Ran {
+        return command_folder.CommandResult.Ran {
             ok: false,
             exit_code: Option.Some(2i64),
             stdout: schema_removed_json(),
@@ -228,7 +228,7 @@ pub fn run_command(subcommand: str, base: str, opts: mcp.ClientOptions, stop: st
     let is_status: bool = subcommand == "status"
     let is_health: bool = subcommand == "health"
     if !is_status && !is_health {
-        return mailbox.CommandResult.Failed { error: "unknown reader command".clone() }
+        return command_folder.CommandResult.Failed { error: "unknown reader command".clone() }
     }
     let res: Result<str, StatusError> = if is_status {
         status_json(base, opts, stop)
@@ -236,7 +236,7 @@ pub fn run_command(subcommand: str, base: str, opts: mcp.ClientOptions, stop: st
         health_json(base, opts, stop)
     }
     match res {
-        .Ok(text) => mailbox.CommandResult.Ran {
+        .Ok(text) => command_folder.CommandResult.Ran {
             ok: true,
             exit_code: Option.Some(0i64),
             stdout: text,
@@ -244,7 +244,7 @@ pub fn run_command(subcommand: str, base: str, opts: mcp.ClientOptions, stop: st
             truncated: false,
             error: Option.None,
         },
-        .Err(e) => mailbox.CommandResult.Ran {
+        .Err(e) => command_folder.CommandResult.Ran {
             ok: false,
             exit_code: Option.Some(exit_code(e.clone())),
             stdout: StatusError.json(e.clone()),
@@ -256,10 +256,10 @@ pub fn run_command(subcommand: str, base: str, opts: mcp.ClientOptions, stop: st
 }
 
 // Executa o argv completo antigo. Classificacao invalida vira Failed com motivo.
-pub fn run_argv(argv: Vec<str>, base: str, opts: mcp.ClientOptions, stop: std.tasks.CancelToken) -> mailbox.CommandResult
+pub fn run_argv(argv: Vec<str>, base: str, opts: mcp.ClientOptions, stop: std.tasks.CancelToken) -> command_folder.CommandResult
     needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     match classify_argv(argv.clone()) {
-        mailbox.Classification.Refused { reason } => mailbox.CommandResult.Failed { error: reason },
+        command_folder.Classification.Refused { reason } => command_folder.CommandResult.Failed { error: reason },
         _ => run_command(argv[2].clone(), base, opts, stop),
     }
 }

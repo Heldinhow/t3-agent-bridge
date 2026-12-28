@@ -158,6 +158,8 @@ def main():
         montar_eventos(hub)
         p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
         atraso = rnd.uniform(0.001, 0.260)
+        if k >= KILLS - 5:
+            atraso = rnd.uniform(2.0, 3.0)  # garante quedas depois de drenar em maquina lenta
         time.sleep(atraso)
         c.matar_pid_bruto(p)
         con = sqlite3.connect(db, timeout=10.0)

@@ -94,7 +94,7 @@ mkdir -p "$WORK"
   SEM=()
   if [ "${SEM_T3:-0}" = "1" ]; then SEM=(--sem-t3); fi
   "$PY" "$W/testes/provas.py" --bin "$(cygpath -m "$EXE" 2>/dev/null || echo "$EXE")" --work "$TMPARG" \
-      --t3iso "$T3ISO" --t3-app "$T3APP" "${SEM[@]}" 2>&1
+      --t3iso "$T3ISO" --t3-app "$T3APP" ${SEM[@]+"${SEM[@]}"} 2>&1
   ST=$?
   echo ""
   echo "=== FIM $(date '+%Y-%m-%d %H:%M:%S') status=$ST ==="

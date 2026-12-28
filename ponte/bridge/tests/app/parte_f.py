@@ -67,8 +67,8 @@ def main():
     os.chmod(os.path.join(root, "config.json"), 0o600)
     c.rodar([base, "start"] + args, log_dir=logs, rotulo="f-config-invalida")
     with open(os.path.join(root, "config.json"), "w") as f:
-        f.write('{"t3":{"address":"http://127.0.0.1:1"},"paths":{"mailbox":"%s","t3_cli":"%s"}}'
-                % (os.path.join(w, "mailbox"), cli))
+        f.write('{"t3":{"address":"http://127.0.0.1:1"},"paths":{"command_folder":"%s","t3_cli":"%s"}}'
+                % (os.path.join(w, "command_folder"), cli))
     os.chmod(os.path.join(root, "config.json"), 0o600)
     c.rodar([base, "start"] + args, log_dir=logs, rotulo="f-config-curta")
 

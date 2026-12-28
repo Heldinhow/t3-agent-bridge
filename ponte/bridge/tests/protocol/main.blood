@@ -1,0 +1,274 @@
+namespace protocol_prova
+
+@derive(std.Eq)
+struct FakeCfg {
+    pub answer: bool,
+    pub start: bool,
+    pub send: bool,
+    pub status_result: str,
+    pub pending_result: str,
+    pub marker: str,
+    pub hold_ms: u64,
+    pub reply_result: str,
+    pub reply_code: str,
+}
+
+fn out_line(s: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out("${s}\n") ?? ()
+}
+
+fn arg_val(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag { return Option.Some(args[i + 1u64].clone()) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn has_flag(args: Vec<str>, flag: str) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == flag { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn arg_u64(args: Vec<str>, flag: str, def: u64) -> u64 {
+    match arg_val(args.clone(), flag) {
+        Option.Some(v) => std.num.parse_u64(v) ?? def,
+        Option.None => def,
+    }
+}
+
+fn marker_write(path: str) needs { std.sys.Fs } {
+    if path.len == 0u64 { return () }
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), std.sys.OpenHow.Append, 384u32)?)
+    } catch { e => Result.Err(e) };
+    match fd_res {
+        Result.Ok(fd) => {
+            let b: [u8] = "x\n"
+            let wr: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(fd, b)?; Result.Ok(()) } catch { e => Result.Err(e) };
+            let _ = wr
+            std.sys.Fs.close_quiet(move fd)
+        },
+        Result.Err(_) => (),
+    }
+}
+
+fn fake_action(cfg: FakeCfg) -> protocol.Reply needs { std.sys.Fs, std.sys.Clock } {
+    marker_write(cfg.marker.clone())
+    if cfg.hold_ms > 0u64 {
+        std.time.sleep(std.time.millis(cfg.hold_ms.to_i64()))
+    }
+    if cfg.reply_code.len > 0u64 {
+        return protocol.Reply.err(cfg.reply_code.clone(), "fake error".clone())
+    }
+    let result: str = if cfg.reply_result.len > 0u64 { cfg.reply_result.clone() } else { "{\"answered\":true}".clone() }
+    protocol.Reply.ok(result)
+}
+
+layer FakeExec(cfg: FakeCfg): protocol.Executor needs { std.sys.Fs, std.sys.Clock } {
+    fn implemented(kind: str) -> bool {
+        if kind == "t3.status" || kind == "t3.pending" { return true }
+        if kind == "t3.answer" { return cfg.answer }
+        if kind == "t3.start" { return cfg.start }
+        if kind == "t3.send" { return cfg.send }
+        false
+    }
+    fn status(channel: str, id: str, _stop: std.tasks.CancelToken) -> protocol.Reply {
+        let _ = channel
+        let _ = id
+        let r: str = if cfg.status_result.len > 0u64 { cfg.status_result.clone() } else { "{\"source\":\"fake\"}".clone() }
+        protocol.Reply.ok(r)
+    }
+    fn pending(channel: str, id: str, _stop: std.tasks.CancelToken) -> protocol.Reply {
+        let _ = channel
+        let _ = id
+        let r: str = if cfg.pending_result.len > 0u64 { cfg.pending_result.clone() } else { "[]".clone() }
+        protocol.Reply.ok(r)
+    }
+    fn answer(channel: str, id: str, cmd: protocol.Command, _stop: std.tasks.CancelToken) -> protocol.Reply {
+        let _ = channel
+        let _ = id
+        let _ = cmd
+        fake_action(cfg)
+    }
+    fn start(channel: str, id: str, cmd: protocol.Command, _stop: std.tasks.CancelToken) -> protocol.Reply {
+        let _ = channel
+        let _ = id
+        let _ = cmd
+        fake_action(cfg)
+    }
+    fn send(channel: str, id: str, cmd: protocol.Command, _stop: std.tasks.CancelToken) -> protocol.Reply {
+        let _ = channel
+        let _ = id
+        let _ = cmd
+        fake_action(cfg)
+    }
+    fn recover_effect(_channel: str, _id: str, _kind: str, _stop: std.tasks.CancelToken) -> Option<protocol.Reply> {
+        Option.None
+    }
+}
+
+fn cmd_prepare_dir(path: str) -> u8
+    needs { std.sys.Stdio, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let r: Result<str, cfg.secure_fs.SecureError> = try {
+        Result.Ok(cfg.secure_fs.prepare_root(path.clone())?)
+    } catch { e => Result.Err(e) };
+    match r {
+        Result.Ok(v) => { out_line("OK:${v}"); 0u8 },
+        Result.Err(e) => { out_line("ERR ${e.code}"); 1u8 },
+    }
+}
+
+fn cmd_prepare_journal(args: Vec<str>) -> u8
+    needs {
+        std.sys.Stdio, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys,
+        cfg.secure_fs.WinSecSys, std.Unsafe
+    } {
+    if args.len() == 0u64 { out_line("ERR usage"); return 2u8 }
+    let base: str = args[0].clone()
+    let chans: Vec<str> = Vec.new()
+    let i: u64 = 1u64
+    while i < args.len() {
+        chans.push(args[i].clone())
+        i += 1u64
+    }
+    let r: Result<(), protocol.JournalError> = protocol.prepare_journal(base, chans)
+    match r {
+        Result.Ok(_) => { out_line("OK"); 0u8 },
+        Result.Err(e) => { out_line("ERR ${e.code}"); 1u8 },
+    }
+}
+
+fn cmd_cleanup_journal(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    if args.len() < 2u64 { out_line("ERR usage"); return 2u8 }
+    let base: str = args[0].clone()
+    let days: u64 = std.num.parse_u64(args[1].clone()) ?? 30u64
+    let n: u64 = protocol.cleanup_journal(base, days)
+    out_line("REMOVED ${n}")
+    0u8
+}
+
+fn cmd_handle(args: Vec<str>) -> u8
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks
+    } {
+    if args.len() < 4u64 { out_line("ERR usage"); return 2u8 }
+    let journal_root: str = args[0].clone()
+    let channel: str = args[1].clone()
+    let fallback: str = args[2].clone()
+    let expected: bool = args[3] == "expected"
+    let raw_idx: u64 = if expected { 4u64 } else { 3u64 }
+    if raw_idx >= args.len() { out_line("ERR usage"); return 2u8 }
+    let raw_file: str = args[raw_idx].clone()
+    let raw_res: Result<Vec<u8>, std.sys.IoError> = try { Result.Ok(std.sys.Fs.read(raw_file)?) } catch { e => Result.Err(e) };
+    let raw_vec: Vec<u8> = match raw_res {
+        Result.Ok(v) => v,
+        Result.Err(_) => { out_line("ERR raw"); return 2u8 },
+    };
+    let raw: [u8] = raw_vec
+    let cfg: FakeCfg = FakeCfg {
+        answer: has_flag(args.clone(), "--answer"),
+        start: has_flag(args.clone(), "--start"),
+        send: has_flag(args.clone(), "--send"),
+        status_result: arg_val(args.clone(), "--status-result") ?? "",
+        pending_result: arg_val(args.clone(), "--pending-result") ?? "",
+        marker: arg_val(args.clone(), "--marker") ?? "",
+        hold_ms: arg_u64(args.clone(), "--hold-ms", 0u64),
+        reply_result: arg_val(args.clone(), "--reply-result") ?? "",
+        reply_code: arg_val(args.clone(), "--reply-code") ?? "",
+    };
+    let stop_src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let stop: std.tasks.CancelToken = stop_src.token()
+    let outcome: protocol.Outcome = provide { FakeExec(cfg) } {
+        if expected {
+            protocol.process_expected(journal_root.clone(), channel.clone(), raw, fallback.clone(), stop)
+        } else {
+            protocol.process(journal_root.clone(), channel.clone(), raw, fallback.clone(), stop)
+        }
+    };
+    std.tasks.CancelSource.close(move stop_src);
+    out_line("RESPONSE ${outcome.response}");
+    let parsed_txt: str = if outcome.parsed { "1" } else { "0" }
+    let ok_txt: str = if outcome.ok { "1" } else { "0" }
+    out_line("META ${outcome.id} ${outcome.kind} ${outcome.hash} ${ok_txt} ${parsed_txt}");
+    0u8
+}
+
+fn cmd_write_secret(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    if args.len() < 3u64 { out_line("ERROR uso=write-secret root rel src"); return 2u8 }
+    let root: str = args[0].clone()
+    let rel: str = args[1].clone()
+    let src: str = args[2].clone()
+    let txt_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(src)?) } catch { std.sys.IoError { .. } => Option.None, std.Malformed { .. } => Option.None }
+    let txt: str = match txt_opt { Option.Some(v) => v, Option.None => { out_line("REFUSED code=src"); return 1u8 } }
+    let r: Result<(), cfg.secure_fs.SecureError> = try { cfg.secure_fs.write_secret(root, rel, txt)?; Result.Ok(()) } catch { e => Result.Err(e) }
+    match r {
+        .Ok(_) => { out_line("OK"); 0u8 },
+        .Err(e) => { out_line("REFUSED code=${e.code}"); 1u8 },
+    }
+}
+
+fn cmd_parse_meta(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() < 1u64 { out_line("ERR usage"); return 2u8 }
+    let raw_res: Result<Vec<u8>, std.sys.IoError> = try { Result.Ok(std.sys.Fs.read(args[0].clone())?) } catch { e => Result.Err(e) };
+    let raw_vec: Vec<u8> = match raw_res {
+        Result.Ok(v) => v,
+        Result.Err(_) => { out_line("ERR raw"); return 2u8 },
+    };
+    let raw: [u8] = raw_vec
+    match protocol.parse(raw) {
+        Result.Ok(cmd) => {
+            out_line("META ${cmd.id} ${cmd.kind} ${cmd.hash}")
+            0u8
+        },
+        Result.Err(f) => {
+            out_line("ERR ${f.code} ${f.message}")
+            1u8
+        },
+    }
+}
+
+fn dispatch(args: Vec<str>) -> u8
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc,
+        cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks
+    } {
+    if args.len() == 0u64 { out_line("ERR usage"); return 2u8 }
+    let cmd: str = args[0].clone()
+    let rest: Vec<str> = Vec.new()
+    let i: u64 = 1u64
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i += 1u64
+    }
+    if cmd == "prepare-dir" {
+        if rest.len() < 1u64 { out_line("ERR usage"); return 2u8 }
+        return cmd_prepare_dir(rest[0].clone())
+    }
+    if cmd == "write-secret" { return cmd_write_secret(rest) }
+    if cmd == "parse-meta" { return cmd_parse_meta(rest) }
+    if cmd == "prepare-journal" { return cmd_prepare_journal(rest) }
+    if cmd == "cleanup-journal" { return cmd_cleanup_journal(rest) }
+    if cmd == "handle" { return cmd_handle(rest) }
+    out_line("ERR unknown")
+    2u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            std.os.Libc,
+            cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys,
+            std.tasks.PoolTasks
+        } {
+            dispatch(std.os.args())
+        }
+    }
+}

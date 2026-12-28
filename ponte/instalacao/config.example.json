@@ -4,28 +4,30 @@
     "name": "ponte-blood",
     "locale": "pt-BR"
   },
+  "http_api": {
+    "port": 8173
+  },
   "t3": {
     "address": "http://127.0.0.1:4891"
   },
   "channels": [
     {
-      "id": "muse",
+      "id": "agent",
       "enabled": true,
       "level": "important",
-      "authenticator": false,
+      "authenticator": true,
       "output": {
         "adapter": "webhook",
-        "url": "https://webhook.example.invalid/muse",
+        "url": "https://webhook.example.invalid/agent",
         "auth": "bearer",
-        "format": "muse"
+        "format": "canonical"
       },
       "input": {
-        "adapter": "mailbox",
-        "path": "/var/lib/ponte-blood/mailbox-muse"
+        "adapter": "http_api"
       }
     },
     {
-      "id": "max",
+      "id": "inbox",
       "enabled": true,
       "level": "important",
       "authenticator": true,
@@ -37,20 +39,24 @@
       },
       "input": {
         "adapter": "http_inbox",
-        "url": "https://inbox.example.invalid/max-inbox",
+        "url": "https://inbox.example.invalid/inbox",
         "max_poll_s": 2
       }
     },
     {
-      "id": "desligado",
+      "id": "folder",
       "enabled": false,
       "level": "requests",
       "authenticator": true,
       "output": {
         "adapter": "webhook",
-        "url": "https://webhook.example.invalid/outro",
+        "url": "https://webhook.example.invalid/folder",
         "auth": "bearer",
         "format": "canonical"
+      },
+      "input": {
+        "adapter": "command_folder",
+        "path": "/var/lib/ponte-blood/commands-folder"
       }
     }
   ],
@@ -61,8 +67,8 @@
     "reconcile_s": 60
   },
   "limits": {
-    "mailbox_request_bytes": 524288,
-    "mailbox_output_bytes": 200000,
+    "command_request_bytes": 524288,
+    "command_output_bytes": 200000,
     "webhook_body_bytes": 1048576,
     "request_timeout_s": 600
   }

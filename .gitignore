@@ -9,9 +9,9 @@ node_modules/
 # never commit real configuration, state or secrets
 config.json
 secrets/
-mailbox/
-!/ponte/bridge/lib/mailbox/
-!/ponte/bridge/tests/mailbox/
+commands/
+!/ponte/bridge/lib/command_folder/
+!/ponte/bridge/tests/command_folder/
 *.sqlite
 *.sqlite-*
 *.output

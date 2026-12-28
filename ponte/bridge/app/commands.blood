@@ -1,6 +1,6 @@
 namespace app
 
-// Handler real dos comandos antigos da mailbox (bridge-ping, hellt3r.py,
+// Handler real dos comandos antigos do command_folder (bridge-ping, hellt3r.py,
 // hellt3a.py pending/answer/issue-token/renew, hellt3w.py). O canal e parametro
 // para answer; nada imprime segredo/token e erros sao texto nosso.
 
@@ -149,8 +149,8 @@ fn err_json(code: str, message: str) -> str {
     o.finish().encode()
 }
 
-fn ran_err(code: str, message: str, exit_code: i64) -> mailbox.CommandResult {
-    mailbox.CommandResult.Ran {
+fn ran_err(code: str, message: str, exit_code: i64) -> command_folder.CommandResult {
+    command_folder.CommandResult.Ran {
         ok: false,
         exit_code: Option.Some(exit_code),
         stdout: "".clone(),
@@ -160,8 +160,8 @@ fn ran_err(code: str, message: str, exit_code: i64) -> mailbox.CommandResult {
     }
 }
 
-fn ran_ok(move stdout: str) -> mailbox.CommandResult {
-    mailbox.CommandResult.Ran {
+fn ran_ok(move stdout: str) -> command_folder.CommandResult {
+    command_folder.CommandResult.Ran {
         ok: true,
         exit_code: Option.Some(0i64),
         stdout: stdout,
@@ -237,7 +237,7 @@ fn token_state_name(st: TokenState) -> str {
     }
 }
 
-fn require_operate(db: view std.sync.Shared<std.sync.Mutex<store.Store>>, ctx: CommandContext) -> Option<mailbox.CommandResult>
+fn require_operate(db: view std.sync.Shared<std.sync.Mutex<store.Store>>, ctx: CommandContext) -> Option<command_folder.CommandResult>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     match operate_token_state(db) {
         TokenState.Present => Option.None,
@@ -343,12 +343,12 @@ fn parse_answer_ok(rest: Vec<str>) -> Option<str> {
     Option.None
 }
 
-pub fn classify(argv: Vec<str>) -> mailbox.Classification {
+pub fn classify(argv: Vec<str>) -> command_folder.Classification {
     if argv.len() == 1u64 && argv[0] == "bridge-ping" {
-        return mailbox.Classification.Quick { forced_timeout_ms: Option.None }
+        return command_folder.Classification.Quick { forced_timeout_ms: Option.None }
     }
     if argv.len() < 2u64 || argv[0] != "python3" {
-        return mailbox.Classification.Refused { reason: "command not on the allowlist".clone() }
+        return command_folder.Classification.Refused { reason: "command not on the allowlist".clone() }
     }
     let tool: str = argv[1].clone()
     if tool == "hellt3r.py" {
@@ -360,13 +360,13 @@ pub fn classify(argv: Vec<str>) -> mailbox.Classification {
         }
         let ok: bool = rest.len() == 1u64 && (rest[0] == "schema" || rest[0] == "health" || rest[0] == "status")
         if ok {
-            return mailbox.Classification.Quick { forced_timeout_ms: Option.None }
+            return command_folder.Classification.Quick { forced_timeout_ms: Option.None }
         }
-        return mailbox.Classification.Refused { reason: "hellt3r.py arguments not allowed".clone() }
+        return command_folder.Classification.Refused { reason: "hellt3r.py arguments not allowed".clone() }
     }
     if tool == "hellt3a.py" {
         if argv.len() < 3u64 {
-            return mailbox.Classification.Refused { reason: "hellt3a.py arguments not allowed".clone() }
+            return command_folder.Classification.Refused { reason: "hellt3a.py arguments not allowed".clone() }
         }
         let command: str = argv[2].clone()
         let rest: Vec<str> = Vec.new()
@@ -377,8 +377,8 @@ pub fn classify(argv: Vec<str>) -> mailbox.Classification {
         }
         if command == "answer" {
             match parse_answer_ok(rest) {
-                Option.Some(reason) => return mailbox.Classification.Refused { reason: reason },
-                Option.None => return mailbox.Classification.Quick { forced_timeout_ms: Option.None },
+                Option.Some(reason) => return command_folder.Classification.Refused { reason: reason },
+                Option.None => return command_folder.Classification.Quick { forced_timeout_ms: Option.None },
             }
         }
         let is_ok: bool = rest.len() == 0u64 && (command == "issue-token" || command == "pending" || command == "renew")
@@ -388,21 +388,21 @@ pub fn classify(argv: Vec<str>) -> mailbox.Classification {
             } else {
                 Option.None
             }
-            return mailbox.Classification.Quick { forced_timeout_ms: forced }
+            return command_folder.Classification.Quick { forced_timeout_ms: forced }
         }
-        return mailbox.Classification.Refused { reason: "hellt3a.py arguments not allowed".clone() }
+        return command_folder.Classification.Refused { reason: "hellt3a.py arguments not allowed".clone() }
     }
     if tool == "hellt3w.py" {
         return t3cli.classify_argv(argv)
     }
-    mailbox.Classification.Refused { reason: "command not on the allowlist".clone() }
+    command_folder.Classification.Refused { reason: "command not on the allowlist".clone() }
 }
 
 // ---------------------------------------------------------------------------
 // formatacao de pending/answer
 // ---------------------------------------------------------------------------
 
-fn choice_json(c: ws_t3.Choice) -> std.json.Value {
+pub fn choice_json(c: ws_t3.Choice) -> std.json.Value {
     let o = std.json.object()
     o.push("answer", std.json.Value.Str { value: c.answer.clone() })
     if c.label.len > 0u64 { o.push("label", std.json.Value.Str { value: c.label.clone() }) }
@@ -411,7 +411,7 @@ fn choice_json(c: ws_t3.Choice) -> std.json.Value {
     o.finish()
 }
 
-fn choices_json(list: Vec<ws_t3.Choice>) -> std.json.Value {
+pub fn choices_json(list: Vec<ws_t3.Choice>) -> std.json.Value {
     let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
     let i: u64 = 0u64
     while i < list.len() {
@@ -422,7 +422,7 @@ fn choices_json(list: Vec<ws_t3.Choice>) -> std.json.Value {
     std.json.Value.List { items: move out }
 }
 
-fn questions_json(list: Vec<ws_t3.Question>) -> std.json.Value {
+pub fn questions_json(list: Vec<ws_t3.Question>) -> std.json.Value {
     let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
     let i: u64 = 0u64
     while i < list.len() {
@@ -441,7 +441,7 @@ fn questions_json(list: Vec<ws_t3.Question>) -> std.json.Value {
     std.json.Value.List { items: move out }
 }
 
-fn pending_item_json(p: ws_t3.PendingRequest) -> std.json.Value {
+pub fn pending_item_json_refs(p: ws_t3.PendingRequest, ref_id: Option<str>) -> std.json.Value {
     let o = std.json.object()
     o.push("request_id", std.json.Value.Str { value: p.request_id.clone() })
     o.push("thread_id", std.json.Value.Str { value: p.thread_id.clone() })
@@ -455,7 +455,15 @@ fn pending_item_json(p: ws_t3.PendingRequest) -> std.json.Value {
     if p.choices.len() > 0u64 { o.push("choices", choices_json(p.choices.clone())) }
     if p.questions.len() > 0u64 { o.push("questions", questions_json(p.questions.clone())) }
     if p.unanswerable_reason.len > 0u64 { o.push("unanswerable_reason", std.json.Value.Str { value: p.unanswerable_reason.clone() }) }
+    match ref_id {
+        Option.Some(v) => o.push("ref", std.json.Value.Str { value: v.clone() }),
+        Option.None => (),
+    }
     o.finish()
+}
+
+fn pending_item_json(p: ws_t3.PendingRequest) -> std.json.Value {
+    pending_item_json_refs(p, Option.None)
 }
 
 fn pending_json(list: Vec<ws_t3.PendingRequest>) -> str {
@@ -487,7 +495,7 @@ fn answer_success_json(res: arbiter.AnswerResult, user_approved: bool) -> str {
     o.finish().encode()
 }
 
-fn answer_error_result(res: arbiter.AnswerResult, user_approved: bool) -> mailbox.CommandResult {
+fn answer_error_result(res: arbiter.AnswerResult, user_approved: bool) -> command_folder.CommandResult {
     let _ = user_approved
     let code: str = match res.code {
         .Some(c) => c.clone(),
@@ -527,7 +535,7 @@ fn answer_error_result(res: arbiter.AnswerResult, user_approved: bool) -> mailbo
         .Some(v) => o.push("winner_decision", std.json.Value.Str { value: v }),
         .None => o.push("winner_decision", std.json.Value.Null),
     }
-    mailbox.CommandResult.Ran {
+    command_folder.CommandResult.Ran {
         ok: false,
         exit_code: Option.Some(exit_for_code(code.clone())),
         stdout: "".clone(),
@@ -614,7 +622,7 @@ pub fn run(
     argv: Vec<str>,
     timeout_ms: u64,
     stop: std.tasks.CancelToken,
-) -> mailbox.CommandResult
+) -> command_folder.CommandResult
     needs {
         std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll,
         std.sys.Random, std.sys.Process, std.sys.ProcSys, std.sys.TlsRoots,
@@ -624,7 +632,7 @@ pub fn run(
         return ran_ok("{\"pong\":true}".clone())
     }
     if argv.len() < 3u64 || argv[0] != "python3" {
-        return mailbox.CommandResult.Failed { error: "command not on the allowlist".clone() }
+        return command_folder.CommandResult.Failed { error: "command not on the allowlist".clone() }
     }
     let tool: str = argv[1].clone()
     let command: str = argv[2].clone()
@@ -636,7 +644,7 @@ pub fn run(
     }
     if tool == "hellt3a.py" {
         if command == "pending" {
-            if argv.len() != 3u64 { return mailbox.CommandResult.Failed { error: "hellt3a.py arguments not allowed".clone() } }
+            if argv.len() != 3u64 { return command_folder.CommandResult.Failed { error: "hellt3a.py arguments not allowed".clone() } }
             match require_operate(db, ctx.clone()) {
                 Option.Some(err_res) => return err_res,
                 Option.None => (),
@@ -708,7 +716,7 @@ pub fn run(
             return answer_error_result(res, user_approved)
         }
         if command == "issue-token" {
-            if argv.len() != 3u64 { return mailbox.CommandResult.Failed { error: "hellt3a.py arguments not allowed".clone() } }
+            if argv.len() != 3u64 { return command_folder.CommandResult.Failed { error: "hellt3a.py arguments not allowed".clone() } }
             let cfg_cli: token.ConfigCli = cli_cfg(ctx.clone())
             let r: Result<token.Registro, token.ErroToken> = try {
                 Result.Ok(token.issue_operate(cfg_cli, ctx.config.t3_address.clone())?)
@@ -735,7 +743,7 @@ pub fn run(
             }
         }
         if command == "renew" {
-            if argv.len() != 3u64 { return mailbox.CommandResult.Failed { error: "hellt3a.py arguments not allowed".clone() } }
+            if argv.len() != 3u64 { return command_folder.CommandResult.Failed { error: "hellt3a.py arguments not allowed".clone() } }
             let cfg_cli: token.ConfigCli = cli_cfg(ctx.clone())
             let r: Result<token.ResultadoRenovacao, token.ErroToken> = try {
                 let rr: Result<token.ResultadoRenovacao, token.ErroToken> = provide { SharedTokens(db.share()), StoreStorage } {
@@ -762,7 +770,7 @@ pub fn run(
             o.push("revocation", std.json.Value.Str { value: token.Revogacao.nome(rr.revogacao) })
             return ran_ok(o.finish().encode())
         }
-        return mailbox.CommandResult.Failed { error: "hellt3a.py arguments not allowed".clone() }
+        return command_folder.CommandResult.Failed { error: "hellt3a.py arguments not allowed".clone() }
     }
     if tool == "hellt3w.py" {
         let cfg_cli: t3cli.Config = t3cli.Config {
@@ -772,14 +780,14 @@ pub fn run(
             tmp: ctx.tmp.clone(),
             cwd: ctx.tmp.clone(),
             timeout_ms: t3cli.TIMEOUT_MS,
-            max_output_bytes: ctx.config.limits.mailbox_output_bytes,
+            max_output_bytes: ctx.config.limits.command_output_bytes,
         }
-        return t3cli.run_argv(argv.clone(), timeout_ms, cfg_cli)
+        return t3cli.run_argv(argv.clone(), timeout_ms, cfg_cli, stop)
     }
-    mailbox.CommandResult.Failed { error: "command not on the allowlist".clone() }
+    command_folder.CommandResult.Failed { error: "command not on the allowlist".clone() }
 }
 
-fn issue_error(code: str, tipo: str, detalhe: str) -> mailbox.CommandResult {
+fn issue_error(code: str, tipo: str, detalhe: str) -> command_folder.CommandResult {
     let msg: str = "${tipo}: ${detalhe}"
     ran_err(code.clone(), msg, exit_for_code(code))
 }

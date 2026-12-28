@@ -1,5 +1,5 @@
 #!/bin/bash
-# Instala o Blood 0.0.23 fixado (conferindo SHA-256) e compila os 11 programas neste sistema.
+# Instala o Blood 0.0.23 fixado (conferindo SHA-256) e compila os programas neste sistema.
 # Uso: build.sh <pasta de resultados>. Sai com 1 se algum programa não compilar.
 set -uo pipefail
 OUT="$1"; mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
@@ -25,6 +25,11 @@ export BLOOD_PKG_OFFICIAL_REPO="$(nativo "$BASE/blood-repo")" BLOOD_PKG_CACHE="$
 cd "$RAIZ/ponte/bridge" || exit 1
 { blood --version; uname -a; blood pkg lock && blood check; } > "$OUT/check.log" 2>&1 || { cat "$OUT/check.log"; exit 1; }
 FALHAS=0; : > "$OUT/resumo.txt"
+# A ponte recusa pasta aberta a outros usuarios; no CI as pastas de prova nascem abertas.
+umask 077
+if [ -n "$EXT" ] && [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+  MSYS_NO_PATHCONV=1 icacls "$(cygpath -w "$PWD/tests")" /inheritance:r /grant:r "$(whoami):(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" > "$OUT/icacls.log" 2>&1 || exit 1
+fi
 while read -r M D; do
   blood build --release "$M" -o "$D$EXT" > "$OUT/$M.log" 2>&1 < /dev/null; R=$?
   [ $R = 0 ] || FALHAS=$((FALHAS+1))
@@ -35,7 +40,8 @@ appteste.main tests/app/app_teste
 store.teste.main tests/store/teste
 cfgprovar.main tests/cfg/cfgprovar
 prova.main tests/token/prova
-mailbox_prova.main tests/mailbox/mailbox_prova
+command_folder_prova.main tests/command_folder/command_folder_prova
+protocol_prova.main tests/protocol/protocol_prova
 runner_prova.main tests/runner/runner_prova
 mcp_prova.main tests/mcp/mcp_prova
 events_prova.main tests/events/events_prova
@@ -48,8 +54,9 @@ ws_t3_prova.main tests/ws_t3/ws_t3_prova
 arbiter_prova.main tests/arbiter/arbiter_prova
 totp_prova.main tests/totp/totp_prova
 http_inbox_prova.main tests/http_inbox/http_inbox_prova
+http_api_prova.main tests/http_api/http_api_prova
 L
-# Provas que não dependem de T3 instalado (só binários e Python): cfg, store, mailbox, runner,
+# Provas que não dependem de T3 instalado (só binários e Python): cfg, store, command_folder, runner,
 # status, t3cli, outbox, events, ws_t3 e arbiter (SEM_T3=1 pula a parte que sobe T3 isolado).
 # token, mcp e app ficam fora porque sobem T3 isolado.
 # Os resumos têm formatos diferentes.
@@ -57,8 +64,8 @@ prova_resumo() {
   case "$1" in
     store) grep -a -m1 '^=== RESUMO GERAL' "$2" | sed 's/^=== //; s/ ===$//' ;;
     cfg) grep -a -m1 -E '^=== (TODAS AS PARTES OK|ALGUMA PARTE FALHOU)' "$2" | sed 's/^=== //; s/ ===$//' ;;
-    runner|mailbox) grep -a -m1 -E '^RESUMO (GERAL |)' "$2" ;;
-    events|status|t3cli|outbox|ws_t3|arbiter|totp|http_inbox) grep -a -m1 -E '^RESULTADO GERAL:' "$2" ;;
+    runner|command_folder) grep -a -m1 -E '^RESUMO (GERAL |)' "$2" ;;
+    events|status|t3cli|outbox|ws_t3|arbiter|totp|http_inbox|protocol|http_api|docs) grep -a -m1 -E '^RESULTADO GERAL:' "$2" ;;
   esac
 }
 if [ "$(uname -s)" = Linux ] && sudo -n true 2>/dev/null; then
@@ -67,14 +74,17 @@ if [ "$(uname -s)" = Linux ] && sudo -n true 2>/dev/null; then
   sudo mount -t tmpfs -o "size=8m,mode=0700,uid=$(id -u),gid=$(id -g)" tmpfs "$PONTE_VOLUME_PEQUENO" || unset PONTE_VOLUME_PEQUENO
 fi
 export PONTE_PING_P95_MS=2000  # maquina virtual compartilhada; nas maquinas reais vale 1000
-for PAR in "runner runner_prova.main" "cfg cfgprovar.main" "store store.teste.main" "mailbox mailbox_prova.main" "status status_prova.main" "t3cli t3cli_prova.main" "events events_prova.main" "outbox outbox_prova.main" "ws_t3 ws_t3_prova.main" "arbiter arbiter_prova.main" "totp totp_prova.main" "http_inbox http_inbox_prova.main"; do
+for PAR in "runner runner_prova.main" "cfg cfgprovar.main" "store store.teste.main" "command_folder command_folder_prova.main" "protocol protocol_prova.main" "status status_prova.main" "t3cli t3cli_prova.main" "events events_prova.main" "outbox outbox_prova.main" "ws_t3 ws_t3_prova.main" "arbiter arbiter_prova.main" "totp totp_prova.main" "http_inbox http_inbox_prova.main" "http_api http_api_prova.main"; do
   set -- $PAR; S="$1"; M="$2"
   if grep -q "^${M} rc=0" "$OUT/resumo.txt"; then
     if [ "$S" = "events" ] || [ "$S" = "ws_t3" ] || [ "$S" = "arbiter" ]; then
       SEM_T3=1 PRONTO=1 bash "tests/$S/provar.sh" > "$OUT/prova-$S.log" 2>&1 < /dev/null; R=$?
-      cat "tests/$S/saida.txt" >> "$OUT/prova-$S.log"
     else
       PRONTO=1 bash "tests/$S/provar.sh" > "$OUT/prova-$S.log" 2>&1 < /dev/null; R=$?
+    fi
+    # Algumas suites so escrevem em saida.txt; junta ao log para a falha aparecer no CI.
+    if [ -f "tests/$S/saida.txt" ] && ! grep -aqE '^(RESULTADO GERAL|=== RESUMO GERAL|=== TODAS AS PARTES|=== ALGUMA PARTE|RESUMO )' "$OUT/prova-$S.log"; then
+      cat "tests/$S/saida.txt" >> "$OUT/prova-$S.log"
     fi
     [ $R = 0 ] || FALHAS=$((FALHAS+1))
     RESUMO=$(prova_resumo "$S" "$OUT/prova-$S.log")
@@ -84,4 +94,10 @@ for PAR in "runner runner_prova.main" "cfg cfgprovar.main" "store store.teste.ma
     echo "prova $S PULADA: $M nao compilou" | tee -a "$OUT/resumo.txt"
   fi
 done
+echo "=== docs (blocos JSON, links, paridade EN/PT e exemplos curl/PowerShell) ==="
+PRONTO=1 bash "tests/docs/provar.sh" > "$OUT/prova-docs.log" 2>&1 < /dev/null; R=$?
+cat "tests/docs/saida.txt" >> "$OUT/prova-docs.log" 2>/dev/null || true
+[ $R = 0 ] || FALHAS=$((FALHAS+1))
+echo "prova docs rc=$R $(grep -a -m1 -E '^RESULTADO GERAL:' tests/docs/saida.txt 2>/dev/null)" | tee -a "$OUT/resumo.txt"
+grep -a -E 'CHECK FALHOU|RESULTADO GERAL: HA FALHAS' "$OUT/prova-docs.log" | head -40 | tee -a "$OUT/resumo.txt" || true
 echo "falhas=$FALHAS" | tee -a "$OUT/resumo.txt"; [ $FALHAS = 0 ]

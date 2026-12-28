@@ -384,7 +384,7 @@ def parte_execucao(binario, work, c):
                 and base64.b64decode(rec.get("stdin_b64", "")) == b"",
                 f"argv={(rec or {}).get('argv')} stdin={(rec or {}).get('stdin_b64')} res={str(res)[:120]}")
 
-    # 4. saida grande: trunca no limite da mailbox e marca truncated
+    # 4. saida grande: trunca no limite da command_folder e marca truncated
     escrever_cfg(cfg_path, rec_path, 0, "", "e", big_stdout=300000)
     res, _ = rodar_run(fake, ["python3", "hellt3w.py", "show", "t1"], max_output=1000)
     c.check("exec.limite_saida", res.get("ok") is True and res.get("exit_code") == 0

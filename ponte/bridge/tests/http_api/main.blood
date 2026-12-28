@@ -1,0 +1,185 @@
+namespace http_api_prova
+
+// Ajudante da prova de http_api: cria pastas/segredos privados e le/exibe a config.
+fn out_line(s: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out("${s}\n") ?? ()
+}
+
+fn arg(a: Vec<str>, i: u64, d: str) -> str {
+    if a.len() > i { a[i].clone() } else { d.clone() }
+}
+
+fn cmd_prepare_dir(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let p: str = arg(args, 0u64, "")
+    let r: Result<str, cfg.secure_fs.SecureError> = try { Result.Ok(cfg.secure_fs.prepare_root(p)?) } catch { e => Result.Err(e) }
+    match r {
+        .Ok(v) => { out_line("OK:${v}"); 0u8 },
+        .Err(e) => { out_line("ERR ${e.code}"); 1u8 },
+    }
+}
+
+fn cmd_write_secret(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    if args.len() < 3u64 { out_line("ERROR uso=write-secret root rel src"); return 2u8 }
+    let root: str = args[0].clone()
+    let rel: str = args[1].clone()
+    let src: str = args[2].clone()
+    let txt_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(src)?) } catch { std.sys.IoError { .. } => Option.None, std.Malformed { .. } => Option.None }
+    let txt: str = match txt_opt { Option.Some(v) => v, Option.None => { out_line("REFUSED code=src"); return 1u8 } }
+    let r: Result<(), cfg.secure_fs.SecureError> = try { cfg.secure_fs.write_secret(root, rel, txt)?; Result.Ok(()) } catch { e => Result.Err(e) }
+    match r {
+        .Ok(_) => { out_line("OK"); 0u8 },
+        .Err(e) => { out_line("REFUSED code=${e.code}"); 1u8 },
+    }
+}
+
+fn cmd_config_load(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let root: str = arg(args, 0u64, "/tmp")
+    let r: Result<cfg.config.Config, cfg.config.ConfigError> = try {
+        Result.Ok(cfg.config.load_config(root)?)
+    } catch { e => Result.Err(e) }
+    match r {
+        .Ok(_) => { out_line("OK"); 0u8 },
+        .Err(e) => { out_line("ERR ${e.message()}"); 1u8 },
+    }
+}
+
+fn cmd_config_display(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let root: str = arg(args, 0u64, "/tmp")
+    let r: Result<cfg.config.Config, cfg.config.ConfigError> = try {
+        Result.Ok(cfg.config.load_config(root)?)
+    } catch { e => Result.Err(e) }
+    match r {
+        .Ok(c) => { out_line("${cfg.config.display(c)}"); 0u8 },
+        .Err(e) => { out_line("ERR ${e.message()}"); 1u8 },
+    }
+}
+
+fn cfg_get(text: str, key: str) -> Option<str> {
+    let prefix: str = "${key}="
+    for line in std.text.split(text, "\n") {
+        let l: str = line.trim()
+        if l.starts_with(prefix.clone()) {
+            return Option.Some(l[prefix.len..l.len].clone())
+        }
+    }
+    Option.None
+}
+
+fn cfg_u64(text: str, key: str, fallback: u64) -> u64 {
+    match cfg_get(text, key) {
+        Option.Some(v) => std.num.parse_u64(v) ?? fallback,
+        Option.None => fallback,
+    }
+}
+
+fn cfg_bytes(text: str, key: str) -> Vec<u8> {
+    match cfg_get(text, key) {
+        Option.Some(v) => {
+            let dec: Option<Vec<u8>> = try {
+                Option.Some(std.enc.base64_decode_vec(v, std.enc.Base64.Standard)?)
+            } catch { std.Malformed { .. } => Option.None }
+            match dec { Option.Some(b) => b, Option.None => Vec.new() }
+        },
+        Option.None => Vec.new(),
+    }
+}
+
+fn fake_cfg_path(exe: str) -> str {
+    if std.text.ends_with(exe.clone(), ".exe".clone()) || std.text.ends_with(exe, ".EXE".clone()) {
+        let base: str = exe[0u64..exe.len - 4u64].clone()
+        return "${base}.cfg"
+    }
+    "${exe}.cfg"
+}
+
+fn fake_cli(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let self_path: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "".clone() }
+    if self_path.len == 0u64 { return 90u8 }
+    let cfg: str = try { std.sys.Fs.read_text(fake_cfg_path(self_path))? } catch { _ => "".clone() }
+    let mode: str = cfg_get(cfg.clone(), "mode".clone()) ?? "".clone()
+    let marker: str = cfg_get(cfg, "marker".clone()) ?? "".clone()
+    let input: std.bytes.Bytes = try {
+        std.sys.Stdio.read_all_bytes(2_000_000u64)?
+    } catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+    let pid: u64 = std.sys.Process.pid().to_u64()
+    let raw_ns: i64 = std.time.wall_ns()
+    let ns: u64 = if raw_ns < 0i64 { 0u64 } else { raw_ns.to_u64() }
+    let root = std.json.object()
+    let av: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let ai: u64 = 0u64
+    while ai < args.len() {
+        av.push(std.json.Value.Str { value: args[ai].clone() })
+        ai += 1u64
+    }
+    root.push("argv", std.json.Value.List { items: move av })
+    let ev: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let vars: Vec<(str, str)> = std.sys.Env.vars()
+    let vi: u64 = 0u64
+    while vi < vars.len() {
+        let pair: (str, str) = vars[vi]
+        ev.push(std.json.Value.Str { value: "${pair.0}=${pair.1}" })
+        vi += 1u64
+    }
+    root.push("env", std.json.Value.List { items: move ev })
+    root.push("stdin_b64", std.json.Value.Str { value: std.enc.base64_str(input.view_of(), std.enc.Base64.Standard) })
+    root.push("pid", std.json.Value.from_u64(pid))
+    root.push("time", std.json.Value.from_u64(ns))
+    if marker.len > 0u64 {
+        let rec_path: str = "${marker}/chamada-${pid}-${ns}.json"
+        let _ = try { std.sys.write_text(rec_path, root.finish().encode())?; () } catch { std.sys.IoError { .. } => () }
+    }
+    let mode_text: str = try { std.sys.Fs.read_text(mode)? } catch { _ => "".clone() }
+    let sleep_ms: u64 = cfg_u64(mode_text.clone(), "sleep_ms".clone(), 0u64)
+    let code: u64 = cfg_u64(mode_text.clone(), "exit".clone(), 0u64)
+    let stdout_bytes: Vec<u8> = cfg_bytes(mode_text.clone(), "stdout_b64".clone())
+    let stderr_bytes: Vec<u8> = cfg_bytes(mode_text, "stderr_b64".clone())
+    if sleep_ms > 0u64 {
+        std.time.sleep(std.time.millis(sleep_ms.to_i64()))
+    }
+    if stdout_bytes.len() > 0u64 {
+        let _ = try { std.sys.Stdio.write_out(stdout_bytes.view_of())?; () } catch { std.sys.IoError { .. } => () }
+    }
+    if stderr_bytes.len() > 0u64 {
+        let _ = try { std.sys.Stdio.write_err_bytes(stderr_bytes.view_of())?; () } catch { std.sys.IoError { .. } => () }
+    }
+    (code % 256u64).to_u8()
+}
+
+fn dispatch(args: Vec<str>) -> u8
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc,
+        cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+    } {
+    if args.len() == 0u64 { out_line("ERR usage"); return 2u8 }
+    let cmd: str = args[0].clone()
+    let rest: Vec<str> = Vec.new()
+    let i: u64 = 1u64
+    while i < args.len() { rest.push(args[i].clone()); i += 1u64 }
+    if cmd == "prepare-dir" { return cmd_prepare_dir(rest) }
+    if cmd == "write-secret" { return cmd_write_secret(rest) }
+    if cmd == "config-load" { return cmd_config_load(rest) }
+    if cmd == "config-display" { return cmd_config_display(rest) }
+    out_line("ERR unknown")
+    2u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            std.os.Libc,
+            cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys
+        } {
+            let args: Vec<str> = std.os.args()
+            if args.len() > 0u64 && (args[0] == "thread" || args[0] == "project" || args[0] == "auth") {
+                return fake_cli(args)
+            }
+            dispatch(args)
+        }
+    }
+}
