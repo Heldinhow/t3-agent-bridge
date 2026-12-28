@@ -47,3 +47,11 @@ _Avoid_: token, request id
 **Code**:
 The single-use proof, sent with a notice, that an answer from the HTTP inbox comes from someone who received that notice.
 _Avoid_: TOTP code, reference
+
+**T3 CLI**:
+The `t3` program the bridge runs to start threads, send messages and issue operation tokens.
+_Avoid_: T3 executable (that is the desktop app the launcher points to)
+
+**Launcher**:
+The `t3.cmd` file the T3 Code desktop app writes on Windows to say how its T3 CLI is started. The bridge reads it and never runs it.
+_Avoid_: shim, wrapper, batch script
