@@ -503,7 +503,7 @@ fn cmd_status_limites() -> u8 needs { std.sys.Stdio } fails { ErroProva } {
     0u8
 }
 
-fn cmd_sessions(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { ErroProva } {
+fn cmd_sessions(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { ErroProva } {
     let cfg: token.ConfigCli = cfg_cli(args)
     let res: Result<Vec<str>, token.ErroToken> = try {
         Result.Ok(token.sessoes_operate(cfg)?)
@@ -616,7 +616,7 @@ fn cmd_orphans(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
     }
 }
 
-fn cmd_medir_lista(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { ErroProva } {
+fn cmd_medir_lista(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { ErroProva } {
     let cfg: token.ConfigCli = cfg_cli(args)
     let n: u64 = u64_arg(args, "--iteracoes", 1u64)
     let i: u64 = 0u64

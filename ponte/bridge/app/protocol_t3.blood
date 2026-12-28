@@ -252,7 +252,7 @@ fn t3_require_home(c: CommandContext) -> Option<protocol.Reply> {
 }
 
 pub fn protocol_t3_start(c: CommandContext, cmd: protocol.Command, stop: std.tasks.CancelToken) -> protocol.Reply
-    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks } {
+    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Fs } {
     let call: t3cli.Call = match t3cli.protocol_start_call(
         cmd.project.clone(), cmd.message.clone(), cmd.title.clone(), cmd.worktree.clone(), cmd.branch.clone()) {
         Result.Ok(v) => v,
@@ -267,7 +267,7 @@ pub fn protocol_t3_start(c: CommandContext, cmd: protocol.Command, stop: std.tas
 }
 
 pub fn protocol_t3_send(c: CommandContext, cmd: protocol.Command, stop: std.tasks.CancelToken) -> protocol.Reply
-    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks } {
+    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Fs } {
     let call: t3cli.Call = match t3cli.protocol_send_call(cmd.thread.clone(), cmd.message.clone()) {
         Result.Ok(v) => v,
         Result.Err(reason) => return protocol.Reply.err("invalid_request".clone(), reason),

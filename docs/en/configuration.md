@@ -13,7 +13,7 @@
 | `http_api` | no | — | Only `port` (required integer 1024–65535). Required when any enabled channel has `input.adapter: "http_api"`. One port per bridge; opens only if an enabled channel uses `http_api`. |
 | `t3` | yes | — | Only `address`, which must be `http://127.0.0.1:<port>` or `http://localhost:<port>` (plain HTTP, explicit port, no userinfo, no path/query/fragment except an optional `/`). |
 | `channels` | yes | — | Array of up to **16** channels; ids must be unique. May be empty. |
-| `paths` | yes | — | Only `t3_cli`, required absolute path (POSIX starts with `/`; Windows drive-absolute `X:\...` or `X:/...` with no other `:`), no control/NUL, max 4096 chars. On Windows the runtime accepts only native `.exe`/`.com` files; `.cmd`/`.bat` are refused. |
+| `paths` | yes | — | Only `t3_cli`, required absolute path (POSIX starts with `/`; Windows drive-absolute `X:\...` or `X:/...` with no other `:`), no control/NUL, max 4096 chars. On Windows use the default T3 Code `t3.cmd` launcher (native `.exe`/`.com` files also work); other `.cmd` files and any `.bat` are refused, and if T3 Code changes the launcher format the bridge shows a clear error until it is updated. |
 | `intervals` | no | `{"reconcile_s":60}` | Only `reconcile_s`, integer 5–3600: MCP reconciliation interval. |
 | `limits` | no | see below | Only the four limit fields below. |
 
@@ -182,4 +182,4 @@ Minimal `http_api` channel with a canonical webhook output and TOTP:
 }
 ```
 
-Keep the example paths (`/var/lib/...`, `/usr/local/bin/t3`) only as templates: on Windows use drive-absolute paths such as `C:/ponte/commands/folder` and `C:/Program Files/T3/t3.exe`, and on macOS use an absolute path under your user or `/usr/local`.
+Keep the example paths (`/var/lib/...`, `/usr/local/bin/t3`) only as templates: on Windows use drive-absolute paths such as `C:/ponte/commands/folder` and `C:/Users/<YOU>/.t3/bin/t3.cmd`, and on macOS use an absolute path under your user or `/usr/local`.

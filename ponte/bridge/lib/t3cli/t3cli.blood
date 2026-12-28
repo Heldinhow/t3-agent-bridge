@@ -468,7 +468,7 @@ pub fn validate_program(path: str) -> Result<(), str> {
         if !win_abs_path(path) { return Result.Err("program must be an absolute Windows path".clone()) }
         if win_bad_chars(path) { return Result.Err("program path contains invalid characters".clone()) }
         if ends_with_ci(path, ".cmd") || ends_with_ci(path, ".bat") {
-            return Result.Err("batch scripts (.bat/.cmd) are not allowed; configure a native .exe wrapper".clone())
+            return Result.Err("batch scripts (.bat/.cmd) are never run".clone())
         }
         if !(ends_with_ci(path, ".exe") || ends_with_ci(path, ".com")) {
             return Result.Err("program must be a native .exe or .com file".clone())
@@ -511,8 +511,18 @@ pub fn environment(cfg: Config) -> Vec<str> {
 }
 
 pub fn run_call(call: Call, timeout_ms: u64, cfg: Config, stop: std.tasks.CancelToken) -> command_folder.CommandResult
-    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks } {
-    match validate_program(cfg.cli_path.clone()) {
+    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Fs } {
+    let target: launcher.Target = match launcher.resolve(cfg.cli_path.clone()) {
+        .Ok(t) => t,
+        .Err(e) => {
+            let failed: command_folder.CommandResult = match e {
+                launcher.ResolveError.NotFound { detail } => command_folder.CommandResult.Failed { error: "T3CLI_NOT_FOUND: ${detail}" },
+                launcher.ResolveError.Refused { detail } => command_folder.CommandResult.Failed { error: "T3CLI_REFUSED: ${detail}" },
+            };
+            return failed
+        },
+    }
+    match validate_program(target.program.clone()) {
         .Err(reason) => return command_folder.CommandResult.Failed { error: "T3CLI_REFUSED: ${reason}" },
         .Ok(_) => (),
     }
@@ -524,15 +534,15 @@ pub fn run_call(call: Call, timeout_ms: u64, cfg: Config, stop: std.tasks.Cancel
     } else {
         limit_ms
     }
-    let env: Vec<str> = environment(cfg.clone())
+    let env: Vec<str> = launcher.environment(target, environment(cfg.clone()))
     let cwd: str = if cfg.cwd.len > 0u64 { cfg.cwd.clone() } else { cfg.tmp.clone() }
     let stdin_bytes: Option<Vec<u8>> = match call.stdin.clone() {
         Option.Some(msg) => Option.Some(std.bytes.of_str(msg)),
         Option.None => Option.None,
     }
     let spec: runner.RunSpec = runner.RunSpec {
-        program: cfg.cli_path.clone(),
-        args: call.argv.clone(),
+        program: target.program.clone(),
+        args: launcher.arguments(target, call.argv.clone()),
         env: env,
         cwd: cwd,
         stdin: stdin_bytes,
@@ -614,7 +624,7 @@ pub fn run_call(call: Call, timeout_ms: u64, cfg: Config, stop: std.tasks.Cancel
 }
 
 pub fn run_argv(argv: Vec<str>, timeout_ms: u64, cfg: Config, stop: std.tasks.CancelToken) -> command_folder.CommandResult
-    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks } {
+    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Fs } {
     if argv.len() < 2u64 || argv[0] != "python3" || argv[1] != "hellt3w.py" {
         return command_folder.CommandResult.Failed { error: "command not on the allowlist".clone() }
     }

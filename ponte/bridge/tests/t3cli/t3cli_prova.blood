@@ -188,6 +188,45 @@ fn cmd_validate(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     0u8
 }
 
+fn cmd_resolve(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let path: str = str_arg(args, "--cli", "")
+    let root = std.json.object()
+    match launcher.resolve(path) {
+        .Ok(t) => {
+            root.push("ok", std.json.Value.Bool { value: true })
+            root.push("program", std.json.Value.Str { value: t.program })
+            let pa: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let i: u64 = 0u64
+            while i < t.prefix_args.len() {
+                pa.push(std.json.Value.Str { value: t.prefix_args.get(i) ?? "".clone() })
+                i += 1u64
+            }
+            root.push("prefix_args", std.json.Value.List { items: move pa })
+            let ev: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let j: u64 = 0u64
+            while j < t.env.len() {
+                ev.push(std.json.Value.Str { value: t.env.get(j) ?? "".clone() })
+                j += 1u64
+            }
+            root.push("env", std.json.Value.List { items: move ev })
+        },
+        .Err(e) => match e {
+            launcher.ResolveError.NotFound { detail } => {
+                root.push("ok", std.json.Value.Bool { value: false })
+                root.push("kind", std.json.Value.Str { value: "not_found".clone() })
+                root.push("detail", std.json.Value.Str { value: detail })
+            },
+            launcher.ResolveError.Refused { detail } => {
+                root.push("ok", std.json.Value.Bool { value: false })
+                root.push("kind", std.json.Value.Str { value: "refused".clone() })
+                root.push("detail", std.json.Value.Str { value: detail })
+            },
+        },
+    }
+    out(root.finish().encode())
+    0u8
+}
+
 fn cmd_consts() -> u8 needs { std.sys.Stdio } {
     out("TIMEOUT_MS=${t3cli.TIMEOUT_MS} MAX_MESSAGE=${t3cli.MAX_MESSAGE_CHARS} MAX_TITLE=${t3cli.MAX_TITLE_CHARS} MAX_PATH=${t3cli.MAX_PATH_CHARS}")
     0u8
@@ -220,7 +259,7 @@ fn flags_before(args: Vec<str>) -> Vec<str> {
 }
 
 fn cmd_run(args: Vec<str>) -> u8
-    needs { std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks } {
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, std.sys.Fs } {
     let flags: Vec<str> = flags_before(args.clone())
     let raw: Vec<str> = raw_after(args)
     let cfg: t3cli.Config = t3cli.Config {
@@ -382,6 +421,7 @@ fn dispatch(args: Vec<str>) -> u8
     if cmd == "classify-argv" { return cmd_classify_argv(rest) }
     if cmd == "validate" { return cmd_validate(rest) }
     if cmd == "consts" { return cmd_consts() }
+    if cmd == "resolve" { return cmd_resolve(rest) }
     if cmd == "run" { return cmd_run(rest) }
     out("ERROR kind=usage detail=unknown_command")
     2u8

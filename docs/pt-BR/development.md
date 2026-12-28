@@ -7,14 +7,14 @@ A ponte é escrita em **Blood** 0.0.23. A toolchain fixada e o fonte dela são b
 ## Estrutura do repositório
 
 - `ponte/bridge/app/` — CLI/daemon de produção: `main.blood`, `commands.blood`, `lifecycle.blood`, `daemon.blood`, `adapter.blood`, `observe.blood`, `http_api.blood`, `protocol_answer.blood`, `protocol_t3.blood`, `protocol_backend.blood`.
-- `ponte/bridge/lib/` — bibliotecas: `store`, `cfg`, `protocol`, `command_folder`, `http_inbox`, `http_out`, `outbox`, `events`, `ws_t3`, `arbiter`, `totp`, `token`, `mcp`, `runner`, `status`, `t3cli`.
+- `ponte/bridge/lib/` — bibliotecas: `store`, `cfg`, `protocol`, `command_folder`, `http_inbox`, `http_out`, `outbox`, `events`, `ws_t3`, `arbiter`, `totp`, `token`, `mcp`, `runner`, `status`, `launcher`, `t3cli`.
 - `ponte/bridge/tests/<módulo>/` — programas de teste, scripts e relatórios; `tests/docs` confere a documentação. Cada suíte escreve `saida.txt` (ignorado).
 - `ponte/bridge/test.sh` — compila todos os alvos e roda todas as suítes em sequência.
 - `ponte/ci/build.sh` — subconjunto de build/teste do CI que não precisa do T3 Code instalado; exige `RUNNER_TEMP` definido.
 - `ponte/instalacao/` — config de exemplo, instaladores macOS/Windows, modelo de plist e notas de instalação.
 - `ponte/env.sh`, `ponte/env-win.sh`, `ponte/preparar-unix.sh`, `ponte/preparar-windows.sh` — preparação da toolchain fixada do Blood.
 - `docs/en/` e `docs/pt-BR/` — documentação do usuário (esta árvore).
-- `.github/workflows/bridge.yml` — CI: Linux nos pushes; Windows/macOS em tags `gate-*`.
+- `.github/workflows/bridge.yml` — CI: Linux, Windows e macOS em pull requests e na `main`.
 
 ## Compilar e testar
 
@@ -51,6 +51,6 @@ Rode sozinho com `PRONTO=1 bash tests/docs/provar.sh` depois de compilar os ajud
 
 - Mantenha comportamento de protocolo em `lib/protocol` e comportamento de transporte em `app/http_api.blood` / `lib/command_folder`; tipo novo de comando ganha um arquivo de handler próprio em `app/` e é ligado no executor do protocolo.
 - Nunca registre em log, imprima ou grave em diário segredos, Bearer, códigos TOTP ou corpos crus de comando; o hash do diário de `t3.answer` exclui o campo TOTP.
-- Checagens de permissão e dono de arquivo são obrigatórias em toda leitura/escrita (`lib/cfg/secure_fs`); os testes cobrem POSIX e ACL do Windows.
+- Checagens de permissão e dono de arquivo são obrigatórias em toda leitura/escrita dos arquivos da própria ponte (`lib/cfg/secure_fs`); os testes cobrem POSIX e ACL do Windows. O lançador do T3 Code não é um deles: pertence ao T3 Code e só é aceito pelo conteúdo exato (ADR 0002).
 - Não acrescente caminhos pessoais, hosts reais, usuários ou segredos em docs nem testes; use `example.invalid` e placeholders.
 - Mantenha `docs/en` e `docs/pt-BR` equivalentes em estrutura de seções e exemplos; rode o teste de docs depois de mudar qualquer uma das árvores.

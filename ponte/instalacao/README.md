@@ -14,8 +14,12 @@ automaticamente pelas provas.
   3. `folder`, desligado, entrada `command_folder` (para agente que só grava
      arquivos; caminho absoluto privado).
   Troque endereços, portas, caminhos, ids, formatos e nomes. No Windows,
-  `paths.t3_cli` precisa ser um executável nativo absoluto (`.exe`/`.com`);
-  `.cmd`/`.bat` são recusados. Caminhos de `command_folder` também precisam ser
+  `paths.t3_cli` usa o lançador padrão `t3.cmd` do T3 Code (lido, nunca
+  executado), por exemplo `C:/Users/<YOU>/.t3/bin/t3.cmd`; arquivos nativos
+  absolutos (`.exe`/`.com`) também funcionam. Outros `.cmd` e todo `.bat` são
+  recusados, e se o T3 Code mudar o formato do lançador aparece erro claro até
+  atualizar a ponte. Caminhos de
+  `command_folder` também precisam ser
   absolutos no sistema operacional (ex.: `<RAIZ>/commands/<id>` no macOS ou
   `<RAIZ>\commands\<id>` no Windows, ambos criados pelo instalador).
   O `http_api` só escuta em `127.0.0.1` e recusa outro `Host`; não há opção de

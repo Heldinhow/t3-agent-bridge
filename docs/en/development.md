@@ -7,14 +7,14 @@ The bridge is written in **Blood** 0.0.23. The pinned toolchain and its source a
 ## Repository layout
 
 - `ponte/bridge/app/` — production CLI/daemon: `main.blood`, `commands.blood`, `lifecycle.blood`, `daemon.blood`, `adapter.blood`, `observe.blood`, `http_api.blood`, `protocol_answer.blood`, `protocol_t3.blood`, `protocol_backend.blood`.
-- `ponte/bridge/lib/` — libraries: `store`, `cfg`, `protocol`, `command_folder`, `http_inbox`, `http_out`, `outbox`, `events`, `ws_t3`, `arbiter`, `totp`, `token`, `mcp`, `runner`, `status`, `t3cli`.
+- `ponte/bridge/lib/` — libraries: `store`, `cfg`, `protocol`, `command_folder`, `http_inbox`, `http_out`, `outbox`, `events`, `ws_t3`, `arbiter`, `totp`, `token`, `mcp`, `runner`, `status`, `launcher`, `t3cli`.
 - `ponte/bridge/tests/<module>/` — test programs, scripts and reports; `tests/docs` checks documentation. Each suite writes `saida.txt` (ignored).
 - `ponte/bridge/test.sh` — compiles all targets and runs all suites sequentially.
 - `ponte/ci/build.sh` — CI build/test subset that does not need T3 Code installed; requires `RUNNER_TEMP` defined.
 - `ponte/instalacao/` — example config, macOS/Windows installers, plist template and installation notes.
 - `ponte/env.sh`, `ponte/env-win.sh`, `ponte/preparar-unix.sh`, `ponte/preparar-windows.sh` — pinned Blood toolchain setup.
 - `docs/en/` and `docs/pt-BR/` — user documentation (this tree).
-- `.github/workflows/bridge.yml` — CI: Linux on pushes; Windows/macOS on `gate-*` tags.
+- `.github/workflows/bridge.yml` — CI: Linux, Windows and macOS on pull requests and on `main`.
 
 ## Build and test
 
@@ -51,6 +51,6 @@ Run it alone with `PRONTO=1 bash tests/docs/provar.sh` after building the helper
 
 - Keep protocol behavior in `lib/protocol` and transport behavior in `app/http_api.blood` / `lib/command_folder`; new command types get their own handler file under `app/` and are wired in the protocol executor.
 - Never log, print or journal secrets, Bearer tokens, TOTP codes or raw command bodies; `t3.answer` journal hashes exclude the TOTP field.
-- File permissions and ownership checks are mandatory on every read/write (`lib/cfg/secure_fs`); tests cover POSIX and Windows ACL behavior.
+- File permissions and ownership checks are mandatory on every read/write of the bridge's own files (`lib/cfg/secure_fs`); tests cover POSIX and Windows ACL behavior. The T3 Code launcher is not one of them: it belongs to T3 Code and is trusted by its exact content (ADR 0002).
 - Do not add personal paths, real hosts, users or secrets to docs or tests; use `example.invalid` and placeholders.
 - Keep `docs/en` and `docs/pt-BR` equivalent in section structure and examples; run the docs test after changing either tree.

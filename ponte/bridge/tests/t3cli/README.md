@@ -33,7 +33,7 @@ de argv antigo aceito pelo command_folder.
   max_output_bytes = 200000 }`.
 - `t3cli.validate_program(path) -> Result<(), str>` (puro, conforme o sistema):
   Windows exige caminho absoluto com unidade e `.exe`/`.com`; `.cmd`/`.bat` são
-  recusados com mensagem explícita ("configure a native .exe wrapper"). POSIX
+  recusados com mensagem explícita ("batch scripts (.bat/.cmd) are never run"). POSIX
   exige caminho absoluto começando em `/`.
 - `t3cli.environment(cfg) -> Vec<str>`: mesmo ambiente mínimo de
   `token.env_minimo` (Windows: `HOME/USERPROFILE/APPDATA/LOCALAPPDATA/TEMP/TMP/
@@ -41,15 +41,20 @@ de argv antigo aceito pelo command_folder.
   XDG_CACHE_HOME`; POSIX: `HOME/T3CODE_HOME/PATH=/usr/bin:/bin/TMPDIR/LANG=C`).
   Nada do ambiente do usuário é herdado.
 - `t3cli.run_call(call, timeout_ms, cfg, stop) -> command_folder.CommandResult`
-  (`needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks }`):
-  executa por caminho absoluto, sem shell, via `runner.run`; `stdin` recebe só
-  a mensagem de `start/send` (devnull nos demais); `cwd` é `cfg.cwd` ou `cfg.tmp`;
-  prazo efetivo é `min(timeout_ms, cfg.timeout_ms)` (0 usa `cfg.timeout_ms`,
-  padrão 560 s); saída limitada por `max_output_bytes` (drena o excesso e marca
-  `truncated`); exit code da CLI repassado. Sucesso/violação de exit -> `Ran`;
-  timeout -> `Ran { ok:false, error:"T3CLI_TIMEOUT: timeout after ...s" }`;
-  falha ao iniciar -> `Failed { error:"T3CLI_NOT_FOUND: ..." }`; caminho
-  inválido/.cmd -> `Failed { error:"T3CLI_REFUSED: ..." }`.
+  (`needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Fs }`):
+  resolve o caminho por `lib/launcher` (no Windows o `t3.cmd` padrão do T3 Code é
+  lido e o executável nativo indicado é iniciado direto, com o script de entrada
+  primeiro e `T3CODE_CLI_PATH`, `ELECTRON_RUN_AS_NODE=1` e
+  `T3CODE_DESKTOP_CLI_LAUNCHER=1` no ambiente; `.bat` e outros `.cmd` são
+  recusados; nativos e POSIX passam como estão), executa por caminho absoluto,
+  sem shell, via `runner.run`; `stdin` recebe só a mensagem de `start/send`
+  (devnull nos demais); `cwd` é `cfg.cwd` ou `cfg.tmp`; prazo efetivo é
+  `min(timeout_ms, cfg.timeout_ms)` (0 usa `cfg.timeout_ms`, padrão 560 s); saída
+  limitada por `max_output_bytes` (drena o excesso e marca `truncated`); exit
+  code da CLI repassado. Sucesso/violação de exit -> `Ran`; timeout ->
+  `Ran { ok:false, error:"T3CLI_TIMEOUT: timeout after ...s" }`; launcher ausente
+  ou executável ausente -> `Failed { error:"T3CLI_NOT_FOUND: ..." }`; caminho
+  inválido, `.bat` ou launcher adulterado -> `Failed { error:"T3CLI_REFUSED: ..." }`.
 - `t3cli.run_argv(argv, timeout_ms, cfg, stop) -> command_folder.CommandResult`: aceita o
   argv antigo completo `["python3","hellt3w.py", ...]` e chama `run_call`.
 
@@ -62,8 +67,8 @@ de argv antigo aceito pelo command_folder.
   interno antigo (560 s) e o prazo externo da command_folder.
 - A regra de caminho absoluto de `project`/`add-project` é a do spec (começa em
   `/`), a mesma da ponte original no macOS; caminhos Windows com unidade não são
-  aceitos nesses dois campos. O executável `paths.t3_cli`, ao contrário, segue o
-  formato absoluto nativo de cada sistema.
+  aceitos nesses dois campos. O caminho `paths.t3_cli`, ao contrário, segue o
+  formato absoluto de cada sistema; no Windows pode ser o `t3.cmd` do T3 Code.
 
 ## Prova
 
@@ -76,5 +81,6 @@ PRONTO=0 bash tests/t3cli/provar.sh
 A prova roda 100 vetores puros de `build_call`/`classify` (26 válidos, 74
 recusados) e executa um CLI falso nativo (o próprio binário de prova copiado com
 `.cfg`) para conferir argv, stdin, ambiente mínimo, cwd, saída limitada, timeout,
-repasse de exit code/stdout/stderr, executável ausente/relativo e a recusa de
-`.cmd`/`.bat` no Windows. Saída literal em `saida.txt`.
+repasse de exit code/stdout/stderr, executável ausente/relativo. No Windows, também
+confere quais `t3.cmd` são aceitos e a recusa de adulterados, de outros `.cmd` e de
+todo `.bat`. Saída literal em `saida.txt`.

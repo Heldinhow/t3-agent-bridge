@@ -4,6 +4,7 @@ Package {
     src: "."
     ffi: Ffi { symbols: [] }
     deps: [
+        Dep { name: "launcher", source: .Path { path: "../launcher" }, caps: [.Fs] }
         Dep { name: "runner", source: .Path { path: "../runner" }, caps: [.Process, .Clock, .Fs], allow_ffi: true }
         Dep { name: "command_folder", source: .Path { path: "../command_folder" }, caps: [.Fs, .Clock, .Process, .Stdio, .Scheduler], allow_ffi: true }
     ]

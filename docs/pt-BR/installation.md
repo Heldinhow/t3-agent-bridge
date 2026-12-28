@@ -7,7 +7,7 @@ Este guia instala a ponte na mesma máquina onde o T3 Code roda, cria os arquivo
 ## Requisitos
 
 - **T3 Code** rodando localmente e alcançável em loopback (`http://127.0.0.1:<porta>` ou `http://localhost:<porta>`), com MCP `/mcp` (descoberta OAuth/PKCE e a extensão de eventos) e o WebSocket interno (`/ws?orchestrationProtocol=2`). A ponte nunca abre o banco do T3.
-- **CLI do T3** em um caminho nativo absoluto. No Windows precisa ser `.exe` ou `.com`; `.cmd`/`.bat` são recusados, então o shim padrão `t3.cmd` não funciona nos recursos que usam a CLI (veja [operações](operations.md#limitações-conhecidas)).
+- **CLI do T3** em um caminho absoluto. No Windows use o `t3.cmd` padrão (veja [configuração](configuration.md)).
 - **Ferramentas de build** (não precisam existir com um binário pronto): `bash`, `git`, `curl`, `tar`, `sha256sum` ou `shasum`. Os scripts de preparação baixam o Blood 0.0.23, conferem o SHA-256 e clonam o commit fixado do fonte do Blood em pastas ignoradas; o Blood não está neste repositório.
 - **Runtime**: `curl` em `/usr/bin/curl` no macOS/Linux ou `C:/Windows/System32/curl.exe` no Windows para webhooks e `http_inbox`.
 - **Python 3** apenas para as suítes de teste.
@@ -207,11 +207,9 @@ Dois tokens ficam em `ponte.sqlite`:
 
 `verify-stored` confere os dois tokens ao vivo contra o T3 e imprime `VERIFY mcp=Accepted operate=Accepted operate_ws=ok` no sucesso; senão sai diferente de zero com `verify_failed`. O daemon precisa de um token `mcp-read` não vencido (senão sai com `mcp_token_missing`). Um `t3-operate` ausente/vencido não derruba o daemon: ele registra `RUN status=alert kind=operate_token reason=missing|expired`, avisos continuam saindo, e comandos que precisam de operação falham com `no_token` (ou `NO_TOKEN` no caminho argv antigo).
 
-No Windows com só `t3.cmd`, `issue-operate` e `renew-operate` falham com `ERROR kind=token_error detail=spawn: caminho da CLI invalido ou nao absoluto`; não há wrapper neste repositório nem CLI para importar token emitido fora. Avisos por webhook e `login-mcp` continuam funcionando; sem token de operação, aprovações, respostas, `t3.pending` e `verify-stored` pela ponte não funcionam.
-
 ## Checklist da primeira partida
 
-1. `config.json` está privado e válido; `paths.t3_cli` é um executável nativo absoluto.
+1. `config.json` está privado e válido; `paths.t3_cli` é um caminho absoluto da CLI do T3.
 2. Todo canal ligado tem os segredos necessários: `<id>.output` para webhook, `<id>.input` para `http_api`/`http_inbox` (32+ caracteres e único para `http_api`), `<id>.totp` quando `authenticator` é true.
 3. `ponte create <raiz>` rodou uma vez.
 4. `verify-stored <raiz>` imprimiu tudo aceito/ok com o serviço parado.

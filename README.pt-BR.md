@@ -77,7 +77,7 @@ O `ponte run` executa os streams de eventos, o reconciliador, os workers de outb
 
 ## Instalação resumida
 
-Requisitos: T3 Code rodando localmente, um executável nativo da CLI do T3 para emitir tokens e para `t3.start`/`t3.send`, `curl`, `git`, `bash` e Python 3 apenas para rodar as suítes de teste. O Blood 0.0.23 é baixado e verificado pelos scripts de preparação; ele não está neste repositório.
+Requisitos: T3 Code rodando localmente, a CLI do T3 (no Windows, o `t3.cmd` padrão), `curl`, `git`, `bash` e Python 3 apenas para rodar as suítes de teste. O Blood 0.0.23 é baixado e verificado pelos scripts de preparação; ele não está neste repositório.
 
 Clone e compile (passo a passo completo em [instalação](docs/pt-BR/installation.md)):
 
@@ -173,7 +173,6 @@ Referência completa de comandos, exemplos curl/PowerShell, status HTTP e todos 
 
 ## Principais limitações
 
-- **Windows com o shim `t3.cmd`**: `t3.start`, `t3.send`, `issue-operate` e `renew-operate` não funcionam; `.cmd`/`.bat` são recusados e é preciso uma CLI do T3 nativa `.exe`/`.com`. Sem token de operação, aprovações, respostas e `t3.pending` pela ponte falham (`no_token`). Avisos por webhook e `login-mcp` continuam funcionando.
 - **HTTP API é só local**: `127.0.0.1`/`localhost` com conferência exata de Host. Proxy reverso ou túnel que muda o Host recebe 403; acesso remoto não foi validado e não é suportado.
 - **Pausa de canal persiste**: falha permanente de webhook/segredo/formato pausa o canal em `ponte.sqlite`; não há comando de CLI para retomar e reiniciar não limpa.
 - **HTTP inbox só consulta depois de um aviso entregue** para um pedido aberto, então o canal precisa de saída webhook funcionando; aceita só `approve`/`deny`, nunca resposta livre.

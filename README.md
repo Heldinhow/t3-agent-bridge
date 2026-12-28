@@ -77,7 +77,7 @@ flowchart LR
 
 ## Installation in short
 
-Requirements: T3 Code running locally, a native T3 CLI executable for token issuance and `t3.start`/`t3.send`, `curl`, `git`, `bash`, and Python 3 only for running the test suites. Blood 0.0.23 is downloaded and verified by the prepare scripts; it is not in this repository.
+Requirements: T3 Code running locally, the T3 CLI (on Windows, the default `t3.cmd`), `curl`, `git`, `bash`, and Python 3 only for running the test suites. Blood 0.0.23 is downloaded and verified by the prepare scripts; it is not in this repository.
 
 Clone and build (see [installation](docs/en/installation.md) for full steps):
 
@@ -173,7 +173,6 @@ Full command reference, curl/PowerShell examples, HTTP statuses and every `error
 
 ## Main limitations
 
-- **Windows with the `t3.cmd` shim**: `t3.start`, `t3.send`, `issue-operate` and `renew-operate` do not work; `.cmd`/`.bat` are refused and a native `.exe`/`.com` T3 CLI is required. Without an operation token, bridge-side approvals, answers and `t3.pending` fail (`no_token`). Webhook notices and `login-mcp` still work.
 - **HTTP API is local only**: `127.0.0.1`/`localhost` with exact Host check. Reverse proxies or tunnels that change Host receive 403; remote access was not validated and is not supported.
 - **Persistent channel pause**: permanent webhook/secret/format failures pause the channel in `ponte.sqlite`; there is no CLI command to resume it, and restarts do not clear it.
 - **HTTP inbox only polls after a delivered notice** for an open request, so the channel needs a working webhook output; it accepts only `approve`/`deny`, never free-text answers.
