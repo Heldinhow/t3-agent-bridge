@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Provas do modulo http_api: config, segredos, HTTP hostil, comandos e concorrencia."""
 import argparse
+import base64
 import hashlib
 import hmac
 import importlib.util
@@ -8,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import shlex
 import signal
 import socket
 import sqlite3
@@ -271,7 +273,7 @@ def inserir_token(db, nome, valor, issuer, escopo):
                 os.chmod(q, 0o600)
 
 
-def preparar_ambiente(nome, port_t3, http_port, canais_fn, segredos, http_api=True, mcp_tok=None, op_tok=None, limits=None):
+def preparar_ambiente(nome, port_t3, http_port, canais_fn, segredos, http_api=True, mcp_tok=None, op_tok=None, limits=None, cli_path=None):
     w = os.path.join(WORK, nome)
     shutil.rmtree(w, ignore_errors=True)
     os.makedirs(w, exist_ok=True)
@@ -281,7 +283,7 @@ def preparar_ambiente(nome, port_t3, http_port, canais_fn, segredos, http_api=Tr
     for d in (root, home, tmp):
         prep_dir(d)
     prep_dir(os.path.join(root, "secrets"))
-    cli = plain(os.path.join(w, "cli-nao-usado"))
+    cli = cli_path or plain(os.path.join(w, "cli-nao-usado"))
     canais = canais_fn(root) if callable(canais_fn) else canais_fn
     cfg = config_base(port=port_t3, cli_path=cli, channels=canais,
                       http_api=({"port": http_port} if http_api else "omit"), limits=limits)
@@ -302,14 +304,19 @@ def preparar_ambiente(nome, port_t3, http_port, canais_fn, segredos, http_api=Tr
             "port": http_port, "t3port": port_t3}
 
 
-def iniciar_daemon(sc, log_path=None, extra=()):
+def iniciar_daemon(sc, log_path=None, extra=(), sem_paths=False, env=None):
     lp = log_path or sc["log"]
     f = open(lp, "w", encoding="utf-8")
-    args = [APP, "run", plain(sc["root"]), "--home", plain(sc["home"]),
-            "--t3-home", plain(sc["home"]), "--tmp", plain(sc["tmp"]), "--name", "http-api-test"]
+    if sem_paths:
+        args = [APP, "run", plain(sc["root"])]
+    else:
+        args = [APP, "run", plain(sc["root"]), "--home", plain(sc["home"]),
+                "--t3-home", plain(sc["home"]), "--tmp", plain(sc["tmp"]), "--name", "http-api-test"]
     if extra:
         args += list(extra)
     kw = dict(stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    if env is not None:
+        kw["env"] = env
     if WIN:
         kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
@@ -916,7 +923,7 @@ def erro_protocolo(c, label, resp, status, code=None):
 
 class Env:
     def __init__(self, nome, canais_fn, segredos, http_port=None, http_api=True,
-                 t3_class=FakeT3Base, mcp_threads=None, limits=None):
+                 t3_class=FakeT3Base, mcp_threads=None, limits=None, cli_path=None):
         self.nome = nome
         self.mcp_tok = "mcp-" + hashlib.sha256((nome + "m").encode()).hexdigest()[:24]
         self.op_tok = "op-" + hashlib.sha256((nome + "o").encode()).hexdigest()[:24]
@@ -929,7 +936,7 @@ class Env:
         self.mux = PortMux(self.mcp.port, self.t3.port)
         self.sc = preparar_ambiente(nome, self.mux.port, self.http_port, canais_fn, segredos,
                                     http_api=http_api, mcp_tok=self.mcp_tok, op_tok=self.op_tok,
-                                    limits=limits)
+                                    limits=limits, cli_path=cli_path)
         self.p = None
         self.resp_posturas = []
 
@@ -1858,6 +1865,565 @@ def parte_queda(c):
         env.close()
 
 
+
+# ---------------------------------------------------------------- CLI T3 falsa e threads
+
+def criar_fake_t3cli(nome):
+    w = os.path.join(WORK, "fakecli-" + nome)
+    os.makedirs(w, exist_ok=True)
+    marker = os.path.join(w, "chamadas")
+    os.makedirs(marker, exist_ok=True)
+    mode = os.path.join(w, "modo.txt")
+    modo_cli(mode)
+    wrapper = os.path.join(w, "fakecli.exe" if WIN else "fakecli")
+    shutil.copyfile(BIN, wrapper)
+    if not WIN:
+        os.chmod(wrapper, 0o755)
+    cfg = (wrapper[:-4] if WIN else wrapper) + ".cfg"
+    with open(cfg, "w", encoding="utf-8", newline="\n") as f:
+        f.write("mode=%s\n" % plain(mode))
+        f.write("marker=%s\n" % plain(marker))
+    return plain(wrapper), mode, marker
+
+
+def modo_cli(mode, exit=0, stdout="", stderr="", sleep_ms=0, **kw):
+    _ = kw
+    sb = stdout.encode("utf-8") if isinstance(stdout, str) else stdout
+    eb = stderr.encode("utf-8") if isinstance(stderr, str) else stderr
+    with open(mode, "w", encoding="utf-8", newline="\n") as f:
+        f.write("exit=%d\n" % int(exit))
+        f.write("sleep_ms=%d\n" % int(sleep_ms))
+        f.write("stdout_b64=%s\n" % base64.b64encode(sb).decode("ascii"))
+        f.write("stderr_b64=%s\n" % base64.b64encode(eb).decode("ascii"))
+
+
+def chamadas_cli(marker):
+    if not os.path.isdir(marker):
+        return []
+    out = []
+    for fn in sorted(os.listdir(marker)):
+        if not (fn.startswith("chamada-") and fn.endswith(".json")):
+            continue
+        try:
+            rec = json.load(open(os.path.join(marker, fn), encoding="utf-8"))
+            if "stdin" not in rec and "stdin_b64" in rec:
+                rec["stdin"] = base64.b64decode(rec["stdin_b64"]).decode("utf-8", "replace")
+            out.append(rec)
+        except Exception:
+            pass
+    out.sort(key=lambda r: (r.get("time", 0), r.get("pid", 0)))
+    return out
+
+
+def env_esperado_min(home, t3home, tmp):
+    if WIN:
+        d = {"HOME": home, "USERPROFILE": home, "APPDATA": home + "/AppData/Roaming",
+             "LOCALAPPDATA": home + "/AppData/Local", "TEMP": tmp, "TMP": tmp,
+             "T3CODE_HOME": t3home, "SystemRoot": "C:\\Windows", "windir": "C:\\Windows",
+             "SystemDrive": "C:", "OS": "Windows_NT", "ComSpec": "C:\\Windows\\System32\\cmd.exe",
+             "PATHEXT": ".COM;.EXE;.BAT;.CMD", "PATH": "C:\\Windows\\System32;C:\\Windows",
+             "XDG_CACHE_HOME": tmp + "/cache"}
+    else:
+        d = {"HOME": home, "T3CODE_HOME": t3home, "PATH": "/usr/bin:/bin", "TMPDIR": tmp, "LANG": "C"}
+    return {k.lower(): v for k, v in d.items()}
+
+
+def env_de_registro(rec):
+    env = rec.get("env") or {}
+    if isinstance(env, dict):
+        return {str(k).lower(): v for k, v in env.items()}
+    out = {}
+    for item in env:
+        if isinstance(item, str) and "=" in item:
+            k, v = item.split("=", 1)
+            out[k.lower()] = v
+    return out
+
+
+def com_thread_id(j, want):
+    if not isinstance(j, dict) or j.get("ok") is not True:
+        return False
+    r = j.get("result")
+    return isinstance(r, dict) and (r.get("thread_id") == want or r.get("threadId") == want)
+
+
+def parte_threads(c):
+    fake, mode, marker = criar_fake_t3cli("threads")
+    th_secret = "t" * 36 + "TH1"
+    SECRETS.append(th_secret)
+
+    def canais(root):
+        prep_dir(os.path.join(root, "cmds"))
+        prep_dir(os.path.join(root, "cmds", "th_folder"))
+        return [
+            {"id": "th_http", "enabled": True, "level": "important", "authenticator": False,
+             "input": {"adapter": "http_api"}},
+            {"id": "th_folder", "enabled": True, "level": "important", "authenticator": False,
+             "input": {"adapter": "command_folder", "path": plain(os.path.join(root, "cmds", "th_folder"))}},
+        ]
+
+    limits = {"command_request_bytes": 524288, "command_output_bytes": 200000,
+              "webhook_body_bytes": 1048576, "request_timeout_s": 1}
+    env = Env("threads", canais, {"secrets/th_http.input": th_secret}, limits=limits, cli_path=fake)
+    esperados = env_esperado_min(plain(env.sc["home"]), plain(env.sc["home"]), plain(env.sc["tmp"]))
+    root = env.sc["root"]
+    respostas = []
+    marcadores = []
+    try:
+        ok, txt = env.start()
+        c.check("threads.daemon_sobe", ok, txt[-300:])
+        if not ok:
+            return
+        port = env.http_port
+
+        def http(obj, timeout=20):
+            return req_json(port, th_secret, obj, timeout=timeout)
+
+        def folder(rid, raw):
+            return pedido_folder(root, "th_folder", rid, raw)
+
+        # 1. t3.start HTTP: argv, stdin, ambiente minimo e resultado JSON com id
+        msg_h = "MSG-SECRETA-HTTP-7a1"
+        marcadores.append(msg_h)
+        modo_cli(mode, stdout=json.dumps({"threadId": "thr-h1", "ignored": True}))
+        body_h = {"id": "st-h1", "type": "t3.start", "project": "proj-1", "message": msg_h,
+                  "title": "Meu Titulo", "worktree": "main", "branch": "feature/x"}
+        r = http(body_h)
+        respostas.append(r.text())
+        j = r.json()
+        recs = chamadas_cli(marker)
+        c.check("threads.http_start_ok_result_id",
+                r.status == 200 and com_thread_id(j, "thr-h1"), f"status={r.status} body={r.text()[:220]}")
+        c.check("threads.http_start_argv_stdin",
+                len(recs) == 1
+                and recs[0].get("argv") == ["thread", "start", "proj-1", "-", "--title", "Meu Titulo",
+                                            "--worktree", "main", "--branch", "feature/x", "--json"]
+                and recs[0].get("stdin") == msg_h and "--wait" not in recs[0].get("argv", []),
+                str(recs[:1])[:300])
+        c.check("threads.http_start_ambiente_minimo",
+                len(recs) == 1 and env_de_registro(recs[0]) == esperados,
+                f"env={sorted(env_de_registro(recs[0]).keys()) if recs else []} esperado={sorted(esperados.keys())}")
+        jrec_path = os.path.join(root, "journal", "th_http", "st-h1.json")
+        jrec_txt = ler(jrec_path)
+        c.check("threads.http_start_journal_sem_mensagem",
+                os.path.exists(jrec_path) and msg_h not in jrec_txt and "thr-h1" in jrec_txt
+                and '"state":"done"' in jrec_txt, jrec_txt[:200])
+
+        # 2. t3.start pela pasta, com caminho absoluto do sistema
+        msg_f = "MSG-SECRETA-FOLDER-8b2"
+        marcadores.append(msg_f)
+        proj_abs = "C:\\work\\proj" if WIN else "/tmp/proj"
+        modo_cli(mode, stdout=json.dumps({"threadId": "thr-f1"}))
+        raw_f = json.dumps({"id": "st-f1", "type": "t3.start", "project": proj_abs, "message": msg_f},
+                           ensure_ascii=False)
+        rf = folder("st-f1", raw_f)
+        respostas.append(json.dumps(rf, ensure_ascii=False))
+        recs = chamadas_cli(marker)
+        c.check("threads.folder_start_ok_result_id",
+                com_thread_id(rf, "thr-f1"), str(rf)[:220])
+        c.check("threads.folder_start_argv_stdin",
+                len(recs) == 2 and recs[1].get("argv") == ["thread", "start", proj_abs, "-", "--json"]
+                and recs[1].get("stdin") == msg_f, str(recs[1:2])[:240])
+        jrec_f = os.path.join(root, "journal", "th_folder", "st-f1.json")
+        c.check("threads.folder_start_journal_sem_mensagem",
+                os.path.exists(jrec_f) and msg_f not in ler(jrec_f), ler(jrec_f)[:160])
+
+        # 3. t3.send pelos dois transportes
+        msg_sh = "MSG-SECRETA-SEND-H-9c3"
+        msg_sf = "MSG-SECRETA-SEND-F-9d4"
+        marcadores.extend([msg_sh, msg_sf])
+        modo_cli(mode, stdout=json.dumps({"threadId": "thread-h1"}))
+        r = http({"id": "sd-h1", "type": "t3.send", "thread": "thread-h1", "message": msg_sh})
+        respostas.append(r.text())
+        j = r.json()
+        recs = chamadas_cli(marker)
+        c.check("threads.http_send_ok",
+                r.status == 200 and com_thread_id(j, "thread-h1")
+                and len(recs) == 3
+                and recs[2].get("argv") == ["thread", "send", "thread-h1", "-", "--json"]
+                and recs[2].get("stdin") == msg_sh, f"body={r.text()[:180]} rec={str(recs[2:3])[:200]}")
+        modo_cli(mode, stdout=json.dumps({}))
+        rf = folder("sd-f1", json.dumps({"id": "sd-f1", "type": "t3.send", "thread": "thread-f1", "message": msg_sf}))
+        respostas.append(json.dumps(rf, ensure_ascii=False))
+        recs = chamadas_cli(marker)
+        c.check("threads.folder_send_ok_fallback_id",
+                com_thread_id(rf, "thread-f1") and len(recs) == 4
+                and recs[3].get("argv") == ["thread", "send", "thread-f1", "-", "--json"]
+                and recs[3].get("stdin") == msg_sf, f"rf={str(rf)[:180]} rec={str(recs[3:4])[:200]}")
+
+        # 4. repeticao devolve resultado gravado sem executar de novo
+        r2 = http(body_h)
+        respostas.append(r2.text())
+        c.check("threads.http_replay_sem_executar",
+                r2.status == 200 and com_thread_id(r2.json(), "thr-h1")
+                and len(chamadas_cli(marker)) == 4, r2.text()[:180])
+        out_f = os.path.join(root, "cmds", "th_folder", "outbox", "st-f1.json")
+        try:
+            os.remove(out_f)
+        except OSError:
+            pass
+        rf2 = folder("st-f1", raw_f)
+        c.check("threads.folder_replay_sem_executar",
+                com_thread_id(rf2, "thr-f1") and len(chamadas_cli(marker)) == 4, str(rf2)[:180])
+
+        # 5. mesmo id com conteudo diferente = id_conflict
+        conf = dict(body_h)
+        conf["message"] = "outra mensagem"
+        rc = http(conf)
+        c.check("threads.http_id_conflict",
+                rc.status == 409 and rc.json().get("error", {}).get("code") == "id_conflict"
+                and len(chamadas_cli(marker)) == 4, f"status={rc.status} body={rc.text()[:180]}")
+        try:
+            os.remove(out_f)
+        except OSError:
+            pass
+        raw_conf = json.dumps({"id": "st-f1", "type": "t3.start", "project": proj_abs, "message": "outra"})
+        rf_conf = folder("st-f1", raw_conf)
+        c.check("threads.folder_id_conflict",
+                isinstance(rf_conf, dict) and rf_conf.get("error", {}).get("code") == "id_conflict"
+                and len(chamadas_cli(marker)) == 4, str(rf_conf)[:180])
+
+        # 6. valores hostis recusados sem chamar a CLI
+        hostis = [
+            ("start_proj_dash", {"type": "t3.start", "project": "-p", "message": "m"}),
+            ("start_proj_rel", {"type": "t3.start", "project": "p/1", "message": "m"}),
+            ("start_proj_rel_bs", {"type": "t3.start", "project": "..\\x", "message": "m"}),
+            ("start_proj_unc_bs", {"type": "t3.start", "project": "\\\\srv\\share", "message": "m"}),
+            ("start_proj_unc_slash", {"type": "t3.start", "project": "//srv/share", "message": "m"}),
+            ("start_proj_rootrel", {"type": "t3.start", "project": "\\x", "message": "m"}),
+            ("start_proj_drive_rel", {"type": "t3.start", "project": "C:rel", "message": "m"}),
+            ("start_title_empty", {"type": "t3.start", "project": "p1", "message": "m", "title": ""}),
+            ("start_title_dash", {"type": "t3.start", "project": "p1", "message": "m", "title": "-x"}),
+            ("start_title_ctl", {"type": "t3.start", "project": "p1", "message": "m", "title": "a\nb"}),
+            ("start_worktree_bad", {"type": "t3.start", "project": "p1", "message": "m", "worktree": "a..b"}),
+            ("start_branch_no_wt", {"type": "t3.start", "project": "p1", "message": "m", "branch": "br"}),
+            ("start_msg_long", {"type": "t3.start", "project": "p1", "message": "m" * 20001}),
+            ("send_thread_bad", {"type": "t3.send", "thread": "../x", "message": "m"}),
+            ("send_thread_dash", {"type": "t3.send", "thread": "-x", "message": "m"}),
+            ("send_msg_long", {"type": "t3.send", "thread": "t1", "message": "m" * 20001}),
+        ]
+        erros_hostis = []
+        for idx, (label, obj) in enumerate(hostis):
+            obj2 = dict(obj)
+            obj2["id"] = "h-%d" % idx
+            rr = http(obj2)
+            jj = rr.json() if rr.status == 200 else None
+            if not (rr.status == 200 and isinstance(jj, dict) and jj.get("ok") is False
+                    and jj.get("error", {}).get("code") == "invalid_request"):
+                erros_hostis.append(f"{label}:{rr.status}:{rr.text()[:100]}")
+        c.check("threads.hostis_recusados_sem_cli",
+                len(erros_hostis) == 0 and len(chamadas_cli(marker)) == 4, str(erros_hostis[:3]))
+        rw = http({"id": "h-wait", "type": "t3.start", "project": "p1", "message": "m", "wait": True})
+        c.check("threads.wait_campo_recusado",
+                rw.status == 400 and rw.json().get("error", {}).get("code") == "invalid_request"
+                and len(chamadas_cli(marker)) == 4, f"status={rw.status} body={rw.text()[:160]}")
+        re = http({"id": "h-vazia", "type": "t3.start", "project": "p1", "message": ""})
+        c.check("threads.mensagem_vazia_recusada",
+                re.status == 400 and re.json().get("error", {}).get("code") == "invalid_request"
+                and len(chamadas_cli(marker)) == 4, f"status={re.status} body={re.text()[:160]}")
+        rf_host = folder("h-folder", json.dumps({"id": "h-folder", "type": "t3.start",
+                                                  "project": "p/1", "message": "m"}))
+        c.check("threads.hostil_pasta_recusado_sem_cli",
+                isinstance(rf_host, dict) and rf_host.get("error", {}).get("code") == "invalid_request"
+                and len(chamadas_cli(marker)) == 4, str(rf_host)[:160])
+
+        # 7. falhas da CLI viram codigos estaveis
+        modo_cli(mode, exit=0, stdout="isto nao e json", stderr="")
+        r = http({"id": "e-bad", "type": "t3.start", "project": "p1", "message": "m-bad"})
+        c.check("threads.erro_bad_output",
+                r.status == 200 and r.json().get("error", {}).get("code") == "t3cli_bad_output",
+                r.text()[:180])
+        modo_cli(mode, exit=0, stdout="{\"foo\":1}", stderr="")
+        r = http({"id": "e-noid", "type": "t3.start", "project": "p1", "message": "m-noid"})
+        c.check("threads.erro_bad_output_sem_id",
+                r.status == 200 and r.json().get("error", {}).get("code") == "t3cli_bad_output",
+                r.text()[:180])
+
+        msg_err = "MSG-NAO-VAZA-ERRO-9z9"
+        marcadores.append(msg_err)
+        modo_cli(mode, exit=7, stdout="", stderr=msg_err + " " + ("x" * 5000))
+        r = http({"id": "e-fail", "type": "t3.start", "project": "p1", "message": msg_err})
+        respostas.append(r.text())
+        j = r.json()
+        emsg = j.get("error", {}).get("message", "")
+        rec_fail = ler(os.path.join(root, "journal", "th_http", "e-fail.json"))
+        c.check("threads.erro_failed_stderr_truncado_sem_segredo",
+                r.status == 200 and j.get("ok") is False
+                and j.get("error", {}).get("code") == "t3cli_failed"
+                and 0 < len(emsg) < 800 and msg_err not in emsg and msg_err not in rec_fail
+                and msg_err not in ler(env.sc["log"]),
+                f"msg_len={len(emsg)} msg={emsg[:120]!r} rec={rec_fail[:120]}")
+
+        n_antes = len(chamadas_cli(marker))
+        modo_cli(mode, exit=0, stdout=json.dumps({"threadId": "late"}), stderr="", sleep_ms=5000)
+        t0 = time.time()
+        r = http({"id": "e-timeout", "type": "t3.start", "project": "p1", "message": "m-timeout"}, timeout=20)
+        dt_to = time.time() - t0
+        j = r.json()
+        c.check("threads.erro_timeout",
+                r.status == 200 and j.get("ok") is False
+                and j.get("error", {}).get("code") == "t3cli_timeout" and dt_to < 8.0
+                and len(chamadas_cli(marker)) == n_antes + 1,
+                f"dt={dt_to:.2f} body={r.text()[:180]}")
+        r = http({"id": "e-timeout", "type": "t3.start", "project": "p1", "message": "m-timeout"}, timeout=20)
+        c.check("threads.timeout_replay_sem_reexecutar",
+                r.json().get("error", {}).get("code") == "t3cli_timeout"
+                and len(chamadas_cli(marker)) == n_antes + 1, r.text()[:160])
+
+        # 8. mensagens fora de log, registro, auditoria e respostas
+        blob = b""
+        for dp, _, fns in os.walk(root):
+            for fn in fns:
+                try:
+                    blob += open(os.path.join(dp, fn), "rb").read()
+                except OSError:
+                    pass
+        blob += ler(env.sc["log"]).encode()
+        blob += ("\n".join(respostas)).encode()
+        vazou = [m for m in marcadores if m.encode() in blob]
+        c.check("threads.mensagens_fora_de_log_registro_auditoria", len(vazou) == 0, str(vazou))
+    finally:
+        rc, dt = env.stop()
+        c.check("threads.parada_limpa", rc == 0 and dt < 5.0, f"rc={rc} dt={dt:.2f}")
+        env.close()
+
+    # 9. CLI ausente e .cmd no Windows
+    def canais_nf(root):
+        return [{"id": "nf_http", "enabled": True, "level": "important", "authenticator": False,
+                 "input": {"adapter": "http_api"}}]
+    nf_secret = "n" * 36 + "NF1"
+    SECRETS.append(nf_secret)
+    env_nf = Env("threads-nf", canais_nf, {"secrets/nf_http.input": nf_secret},
+                 cli_path=plain(os.path.join(WORK, "threads-nf", "nao-existe" + (".exe" if WIN else ""))))
+    try:
+        ok_nf, txt_nf = env_nf.start()
+        c.check("threads.cli_ausente_sobe", ok_nf, txt_nf[-200:])
+        if ok_nf:
+            r = req_json(env_nf.http_port, nf_secret,
+                         {"id": "nf-1", "type": "t3.start", "project": "p1", "message": "m"})
+            c.check("threads.erro_cli_not_found",
+                    r.status == 200 and r.json().get("error", {}).get("code") == "t3cli_not_found",
+                    r.text()[:180])
+    finally:
+        env_nf.stop()
+        env_nf.close()
+
+    if WIN:
+        cmd_dir = os.path.join(WORK, "threads-cmd")
+        os.makedirs(cmd_dir, exist_ok=True)
+        cmd_path = os.path.join(cmd_dir, "t3.cmd")
+        with open(cmd_path, "w", encoding="utf-8") as f:
+            f.write("@echo off\r\n")
+        cmd_secret = "c" * 36 + "CD1"
+        SECRETS.append(cmd_secret)
+        env_cmd = Env("threads-cmd", canais_nf, {"secrets/nf_http.input": cmd_secret}, cli_path=plain(cmd_path))
+        try:
+            ok_cmd, txt_cmd = env_cmd.start()
+            c.check("threads.cli_cmd_sobe", ok_cmd, txt_cmd[-200:])
+            if ok_cmd:
+                r = req_json(env_cmd.http_port, cmd_secret,
+                             {"id": "cmd-1", "type": "t3.start", "project": "p1", "message": "m"})
+                c.check("threads.erro_cli_refused_cmd",
+                        r.status == 200 and r.json().get("error", {}).get("code") == "t3cli_refused",
+                        r.text()[:180])
+        finally:
+            env_cmd.stop()
+            env_cmd.close()
+
+    # 10. queda no meio: interrupted sem repetir
+    fake_c, mode_c, marker_c = criar_fake_t3cli("threads-crash")
+    crash_secret = "k" * 36 + "CR1"
+    SECRETS.append(crash_secret)
+
+    def canais_crash(root):
+        return [{"id": "cr_http", "enabled": True, "level": "important", "authenticator": False,
+                 "input": {"adapter": "http_api"}}]
+    env_c = Env("threads-crash", canais_crash, {"secrets/cr_http.input": crash_secret},
+                limits=limits, cli_path=fake_c)
+    p = None
+    try:
+        ok_c, txt_c = env_c.start()
+        c.check("threads.queda_sobe", ok_c, txt_c[-200:])
+        if ok_c:
+            msg_c = "MSG-QUEDA-NAO-REPETIR-5e5"
+            marcadores.append(msg_c)
+            modo_cli(mode_c, exit=0, stdout=json.dumps({"threadId": "thr-crash"}), stderr="", sleep_ms=5000)
+            body_c = {"id": "crash-1", "type": "t3.start", "project": "p1", "message": msg_c}
+            box = {}
+
+            def go():
+                try:
+                    box["r"] = req_json(env_c.http_port, crash_secret, body_c, timeout=25)
+                except Exception as e:
+                    box["r"] = e
+            t = threading.Thread(target=go)
+            t.start()
+            iniciou = wait_until(lambda: len(chamadas_cli(marker_c)) >= 1, 10.0, 0.05)
+            c.check("threads.queda_cli_rodando", bool(iniciou), "")
+            env_c.p.kill()
+            try:
+                env_c.p.wait(timeout=5)
+            except Exception:
+                pass
+            try:
+                env_c.p._log.close()
+            except Exception:
+                pass
+            env_c.p = None
+            t.join(timeout=5)
+            jrec = json.loads(open(os.path.join(env_c.sc["root"], "journal", "cr_http", "crash-1.json"),
+                                   encoding="utf-8").read())
+            c.check("threads.queda_registro_accepted",
+                    jrec.get("state") == "accepted" and msg_c not in json.dumps(jrec), str(jrec)[:180])
+            env_c.sc["log"] = os.path.join(env_c.sc["w"], "daemon-2.log")
+            env_c.p = iniciar_daemon(env_c.sc)
+            ok_r = bool(esperar_run_ok(env_c.sc, ["http_api=1"]))
+            c.check("threads.queda_reinicia", ok_r, ler(env_c.sc["log"])[-200:])
+            if ok_r:
+                r = req_json(env_c.http_port, crash_secret, body_c, timeout=20)
+                c.check("threads.queda_interrupted_sem_repetir",
+                        r.status == 200 and r.json().get("error", {}).get("code") == "interrupted"
+                        and len(chamadas_cli(marker_c)) == 1, f"{r.text()[:160]} n={len(chamadas_cli(marker_c))}")
+                r2 = req_json(env_c.http_port, crash_secret, body_c, timeout=20)
+                c.check("threads.queda_replay_devolve_interrupted",
+                        r2.json().get("error", {}).get("code") == "interrupted"
+                        and len(chamadas_cli(marker_c)) == 1, r2.text()[:160])
+                conf_c = dict(body_c)
+                conf_c["message"] = "outra"
+                r3 = req_json(env_c.http_port, crash_secret, conf_c, timeout=20)
+                c.check("threads.queda_id_conflict",
+                        r3.json().get("error", {}).get("code") == "id_conflict", r3.text()[:160])
+                rec_final = ler(os.path.join(env_c.sc["root"], "journal", "cr_http", "crash-1.json"))
+                c.check("threads.queda_registro_final_sem_mensagem",
+                        '"state":"done"' in rec_final and '"code":"interrupted"' in rec_final
+                        and msg_c not in rec_final, rec_final[:200])
+        rc_c, dt_c = env_c.stop()
+        c.check("threads.queda_parada_limpa", rc_c == 0 and dt_c < 5.0, f"rc={rc_c} dt={dt_c:.2f}")
+    finally:
+        if env_c.p is not None:
+            matar_daemon(env_c.p)
+        env_c.close()
+        if not WIN:
+            for rec in chamadas_cli(marker_c):
+                pid = rec.get("pid")
+                if pid and pid > 0:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+
+
+def parte_paths(c):
+    ac = _carregar("http_api_app_comum_paths", os.path.join(AQUI, "..", "app", "comum.py"))
+    fake, mode, marker = criar_fake_t3cli("paths")
+    sec = "p" * 36 + "PA1"
+    SECRETS.append(sec)
+
+    def canais(root):
+        return [{"id": "paths_http", "enabled": True, "level": "important", "authenticator": False,
+                 "input": {"adapter": "http_api"}}]
+    env = Env("paths", canais, {"secrets/paths_http.input": sec}, cli_path=fake)
+    w = env.sc["w"]
+    proc_home = os.path.join(w, "proc-home")
+    proc_t3 = os.path.join(w, "proc-t3")
+    os.makedirs(proc_home, exist_ok=True)
+    os.makedirs(proc_t3, exist_ok=True)
+    base_env = dict(os.environ)
+    for k in list(base_env):
+        if k.upper() in ("HOME", "USERPROFILE", "T3CODE_HOME"):
+            del base_env[k]
+    env_com = dict(base_env)
+    env_com["HOME"] = plain(proc_home)
+    env_com["USERPROFILE"] = plain(proc_home)
+    env_com["T3CODE_HOME"] = plain(proc_t3)
+    env_sem_t3 = dict(env_com)
+    for k in list(env_sem_t3):
+        if k.upper() == "T3CODE_HOME":
+            del env_sem_t3[k]
+    env_sem_home = dict(base_env)
+    root_p = plain(env.sc["root"])
+    tmp_esp = root_p + "/tmp"
+    try:
+        # 1. run sem --home/--t3-home/--tmp usa processos do ambiente e <raiz>/tmp privado
+        modo_cli(mode, exit=0, stdout=json.dumps({"threadId": "thr-def-1"}))
+        env.sc["log"] = os.path.join(w, "def-1.log")
+        env.p = iniciar_daemon(env.sc, sem_paths=True, env=env_com)
+        ok = bool(esperar_run_ok(env.sc, ["http_api=1"]))
+        c.check("paths.run_sem_flags_sobe", ok, ler(env.sc["log"])[-200:])
+        if ok:
+            r = req_json(env.http_port, sec,
+                         {"id": "def-1", "type": "t3.start", "project": "p1", "message": "m-def"}, timeout=20)
+            recs = chamadas_cli(marker)
+            esp = env_esperado_min(plain(proc_home), plain(proc_t3), tmp_esp)
+            c.check("paths.run_defaults_ambiente_cli",
+                    com_thread_id(r.json(), "thr-def-1") and len(recs) == 1
+                    and env_de_registro(recs[0]) == esp,
+                    f"env={env_de_registro(recs[0]) if recs else None}")
+            c.check("paths.run_tmp_privado",
+                    os.path.isdir(os.path.join(env.sc["root"], "tmp"))
+                    and ac.pasta_privada(os.path.join(env.sc["root"], "tmp")), tmp_esp)
+        rc, dt = env.stop()
+        c.check("paths.run_parada_limpa", rc == 0 and dt < 5.0, f"rc={rc} dt={dt:.2f}")
+
+        # 2. sem T3CODE_HOME, t3_home = <home>/.t3
+        modo_cli(mode, exit=0, stdout=json.dumps({"threadId": "thr-def-2"}))
+        env.sc["log"] = os.path.join(w, "def-2.log")
+        env.p = iniciar_daemon(env.sc, sem_paths=True, env=env_sem_t3)
+        ok2 = bool(esperar_run_ok(env.sc, ["http_api=1"]))
+        c.check("paths.run_sem_t3home_sobe", ok2, ler(env.sc["log"])[-200:])
+        if ok2:
+            r = req_json(env.http_port, sec,
+                         {"id": "def-2", "type": "t3.start", "project": "p1", "message": "m-def2"}, timeout=20)
+            recs = chamadas_cli(marker)
+            esp2 = env_esperado_min(plain(proc_home), plain(proc_home) + "/.t3", tmp_esp)
+            c.check("paths.t3_home_padrao_home_mais_t3",
+                    com_thread_id(r.json(), "thr-def-2") and len(recs) == 2
+                    and env_de_registro(recs[1]) == esp2,
+                    f"env={env_de_registro(recs[1]) if len(recs) > 1 else None}")
+        rc, dt = env.stop()
+        c.check("paths.run_sem_t3home_parada", rc == 0 and dt < 5.0, f"rc={rc} dt={dt:.2f}")
+
+        # 3. sem home descoberta: run sobe; t3.start/issue-operate/renew-operate recusam claro
+        env.sc["log"] = os.path.join(w, "def-3.log")
+        env.p = iniciar_daemon(env.sc, sem_paths=True, env=env_sem_home)
+        ok3 = bool(esperar_run_ok(env.sc, ["http_api=1"]))
+        c.check("paths.run_sem_home_sobe", ok3, ler(env.sc["log"])[-200:])
+        n_antes = len(chamadas_cli(marker))
+        if ok3:
+            r = req_json(env.http_port, sec,
+                         {"id": "def-3", "type": "t3.start", "project": "p1", "message": "m-def3"}, timeout=20)
+            c.check("paths.sem_home_t3start_erro_claro",
+                    r.status == 200 and r.json().get("error", {}).get("code") == "home_missing"
+                    and len(chamadas_cli(marker)) == n_antes, r.text()[:180])
+        rc, dt = env.stop()
+        c.check("paths.run_sem_home_parada", rc == 0 and dt < 5.0, f"rc={rc} dt={dt:.2f}")
+
+        r = rodar([APP, "issue-operate", plain(env.sc["root"])], timeout=30, env=env_sem_home)
+        c.check("paths.issue_operate_sem_home_erro_claro",
+                r.returncode != 0 and "kind=home_missing" in ((r.stdout or "") + (r.stderr or ""))
+                and len(chamadas_cli(marker)) == n_antes,
+                ((r.stdout or "") + (r.stderr or ""))[-200:])
+        r = rodar([APP, "renew-operate", plain(env.sc["root"])], timeout=30, env=env_sem_home)
+        c.check("paths.renew_operate_sem_home_erro_claro",
+                r.returncode != 0 and "kind=home_missing" in ((r.stdout or "") + (r.stderr or "")),
+                ((r.stdout or "") + (r.stderr or ""))[-200:])
+
+        # 4. issue-operate sem flags recebe defaults na CLI
+        modo_cli(mode, exit=7, stdout="", stderr="falha-cli")
+        r = rodar([APP, "issue-operate", plain(env.sc["root"])], timeout=30, env=env_com)
+        recs = chamadas_cli(marker)
+        esp3 = env_esperado_min(plain(proc_home), plain(proc_t3), tmp_esp)
+        c.check("paths.issue_operate_defaults_cli",
+                r.returncode != 0 and len(recs) == n_antes + 1
+                and env_de_registro(recs[-1]) == esp3
+                and recs[-1].get("argv", [])[:3] == ["auth", "session", "issue"],
+                f"env={env_de_registro(recs[-1]) if recs else None} out={((r.stdout or '')+(r.stderr or ''))[-160:]}")
+    finally:
+        if env.p is not None:
+            matar_daemon(env.p)
+        env.close()
+
+
 def main():
     global BIN, APP, WORK
     ap = argparse.ArgumentParser()
@@ -1874,6 +2440,8 @@ def main():
     parte_startup(c)
     parte_hostil(c)
     parte_comandos(c)
+    parte_threads(c)
+    parte_paths(c)
     parte_shutdown(c)
     parte_queda(c)
     return c.fim()
