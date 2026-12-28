@@ -545,6 +545,43 @@ def parte_startup(c):
             rc != 0 and "RUN_OK" not in txt and ("igual" in txt or "repet" in txt or "duplic" in txt)
             and "beta" in txt and "gamma" in txt and igual not in txt, txt[-300:])
 
+    # segredo igual de canal http_inbox ligado impede a partida
+    igual_inbox = "q" * 36 + "IBX"
+    SECRETS.append(igual_inbox)
+    ch_mix = [
+        {"id": "beta", "enabled": True, "authenticator": False, "input": {"adapter": "http_api"}},
+        {"id": "gamma", "enabled": True, "authenticator": False,
+         "input": {"adapter": "http_inbox", "url": "https://example.invalid/inbox"}},
+    ]
+    rc, txt, sc = falha_inicio("segredo_igual_inbox", ch_mix,
+                               {"secrets/beta.input": igual_inbox,
+                                "secrets/gamma.input": igual_inbox + "\n"})
+    c.check("startup.segredo_igual_http_inbox_impede_partida",
+            rc != 0 and "RUN_OK" not in txt
+            and ("igual" in txt or "repet" in txt or "duplic" in txt)
+            and "beta" in txt and "gamma" in txt and igual_inbox not in txt,
+            txt[-300:])
+
+    # segredo de http_inbox ausente ou invalido mantem o comportamento atual (nao bloqueia)
+    for tag, extras in (("ausente", {}),
+                        ("invalido", {"secrets/gamma.input": "valor invalido com espaco"})):
+        seps = {"secrets/beta.input": "w" * 36 + "INBOXOK"}
+        seps.update(extras)
+        SECRETS.extend(v for k, v in extras.items())
+        sc_ok = preparar_ambiente("inbox_" + tag, free_port(), free_port(), ch_mix, seps)
+        p_ok = None
+        try:
+            p_ok = iniciar_daemon(sc_ok)
+            ok_ok = esperar_run_ok(sc_ok, ["http_api=1"])
+            rc_ok, dt_ok = parar_daemon(p_ok)
+            p_ok = None
+            c.check("startup.http_inbox_segredo_" + tag + "_nao_bloqueia",
+                    bool(ok_ok) and rc_ok == 0 and dt_ok < 5.0 and "SHUTDOWN_OK" in ler(sc_ok["log"]),
+                    ler(sc_ok["log"])[-300:])
+        finally:
+            if p_ok is not None:
+                matar_daemon(p_ok)
+
     bom = "b" * 40 + "PERM"
     SECRETS.append(bom)
     def abrir(sc):

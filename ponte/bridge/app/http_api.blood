@@ -82,6 +82,31 @@ pub fn load_http_api_channels(root: str, config: cfg.config.Config) -> Result<Ve
             }
             j += 1u64
         }
+        // O servico externo do http_inbox conhece o segredo desse canal: igual tambem impede.
+        // Segredo de http_inbox ausente ou invalido nao muda o comportamento da partida.
+        let k: u64 = 0u64
+        while k < config.channels.len() {
+            let other: cfg.config.Channel = config.channels.get(k) ?? cfg.config.Channel {
+                id: "".clone(), enabled: false, level: "important".clone(), authenticator: true,
+                output: Option.None, input: Option.None,
+            }
+            k += 1u64
+            if !other.enabled { continue }
+            let is_inbox: bool = match other.input {
+                Option.Some(inp) => inp.adapter == "http_inbox",
+                Option.None => false,
+            }
+            if !is_inbox { continue }
+            match http_inbox.read_token(root.clone(), other.id.clone()) {
+                Result.Ok(inbox_tok) => {
+                    if ct_equal(tok.clone(), inbox_tok) {
+                        return Result.Err(http_err("http_api_secret",
+                            "canal ${ch.id}: secrets/${ch.id}.input igual ao canal ${other.id}".clone()))
+                    }
+                },
+                Result.Err(_) => (),
+            }
+        }
         out.push(HttpApiChannel { id: ch.id.clone(), secret: tok })
     }
     Result.Ok(out)
