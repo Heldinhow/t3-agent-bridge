@@ -1,0 +1,580 @@
+// Protocolo JSON de comandos, independente de transporte.
+// Interface para os adaptadores (command_folder, http_api):
+//   protocol.process(journal_root, channel, raw, fallback_id) -> Outcome
+//   protocol.process_expected(journal_root, channel, raw, expected_id) -> Outcome
+// Recebe o canal e os bytes crus do pedido e devolve Outcome.response, o texto
+// JSON completo de {"id","ok":true,"result":...} ou {"id","ok":false,"error":...}.
+// A execucao dos tipos vem de protocol.Executor (o app fornece o layer real; o
+// default Unsupported responde unsupported_command). Tipos novos entram em
+// seus proprios arquivos no app e ligam em Executor.implemented; o registro
+// duravel de efeitos fica em protocol.run_effect/journal.blood.
+namespace protocol
+
+pub const TYPE_STATUS: str = "t3.status"
+pub const TYPE_PENDING: str = "t3.pending"
+pub const TYPE_ANSWER: str = "t3.answer"
+pub const TYPE_START: str = "t3.start"
+pub const TYPE_SEND: str = "t3.send"
+
+@derive(std.Eq, std.Show)
+pub struct Failure {
+    pub code: str,
+    pub message: str,
+}
+
+@derive(std.Eq)
+pub struct Command {
+    pub id: str,
+    pub kind: str,
+    pub hash: str,
+    pub ref_id: str,
+    pub code: str,
+    pub decision: str,
+    pub user_approved: bool,
+    pub totp: Option<str>,
+    pub text: str,
+    pub project: str,
+    pub message: str,
+    pub title: Option<str>,
+    pub worktree: Option<str>,
+    pub branch: Option<str>,
+    pub thread: str,
+}
+
+@derive(std.Eq)
+pub struct Reply {
+    pub ok: bool,
+    pub result: str,
+    pub code: str,
+    pub message: str,
+}
+
+pub fn Reply.ok(result: str) -> Reply {
+    Reply { ok: true, result: result.clone(), code: "".clone(), message: "".clone() }
+}
+
+pub fn Reply.err(code: str, message: str) -> Reply {
+    Reply { ok: false, result: "".clone(), code: code.clone(), message: message.clone() }
+}
+
+@derive(std.Eq)
+pub struct Outcome {
+    pub id: str,
+    pub kind: str,
+    pub hash: str,
+    pub response: str,
+    pub ok: bool,
+    pub parsed: bool,
+}
+
+// Cada tipo implementado no app responde por estas operacoes. implemented()
+// separa tipos ativos de tipos ainda nao implementados (unsupported_command).
+// O protocolo nunca imprime comandos, respostas ou campos secretos.
+pub service Executor {
+    fn implemented(kind: str) -> bool;
+    fn status(channel: str, id: str) -> Reply;
+    fn pending(channel: str, id: str) -> Reply;
+    fn answer(channel: str, id: str, cmd: Command) -> Reply;
+    fn start(channel: str, id: str, cmd: Command) -> Reply;
+    fn send(channel: str, id: str, cmd: Command) -> Reply;
+}
+
+pub layer Unsupported: Executor {
+    fn implemented(_kind: str) -> bool { false }
+    fn status(_channel: str, _id: str) -> Reply { Reply.err("unsupported_command".clone(), "command is not implemented".clone()) }
+    fn pending(_channel: str, _id: str) -> Reply { Reply.err("unsupported_command".clone(), "command is not implemented".clone()) }
+    fn answer(_channel: str, _id: str, _cmd: Command) -> Reply { Reply.err("unsupported_command".clone(), "command is not implemented".clone()) }
+    fn start(_channel: str, _id: str, _cmd: Command) -> Reply { Reply.err("unsupported_command".clone(), "command is not implemented".clone()) }
+    fn send(_channel: str, _id: str, _cmd: Command) -> Reply { Reply.err("unsupported_command".clone(), "command is not implemented".clone()) }
+}
+
+fn json_quote(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len + 2u64)
+    out.push_byte(34u8)
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c == 34u8 {
+            out.push_byte(92u8); out.push_byte(34u8)
+        } else if c == 92u8 {
+            out.push_byte(92u8); out.push_byte(92u8)
+        } else if c == 10u8 {
+            out.push_byte(92u8); out.push_byte(110u8)
+        } else if c == 13u8 {
+            out.push_byte(92u8); out.push_byte(114u8)
+        } else if c == 9u8 {
+            out.push_byte(92u8); out.push_byte(116u8)
+        } else if c < 0x20u8 {
+            out.push_byte(92u8); out.push_byte(117u8); out.push_byte(48u8); out.push_byte(48u8)
+            out.push_byte(std.enc.hex_digit_lower(c.to_u64() >> 4u64))
+            out.push_byte(std.enc.hex_digit_lower(c.to_u64() & 15u64))
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.push_byte(34u8)
+    let res: Option<str> = try { Option.Some(out.into_str()?) } catch { std.Malformed { .. } => Option.None }
+    match res { .Some(v) => v, .None => "\"\"".clone() }
+}
+
+pub fn sha256_hex(raw: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(raw)
+    std.enc.hex_32(digest)
+}
+
+fn is_alnum(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+}
+
+fn safe_id(s: str) -> bool {
+    if s.len == 0u64 || s.len > 128u64 { return false }
+    let b: [u8] = s
+    if !is_alnum(b[0]) { return false }
+    let i: u64 = 1u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if !(is_alnum(c) || c == 46u8 || c == 95u8 || c == 45u8) { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn printable_token(s: str) -> bool {
+    if s.len == 0u64 || s.len > 128u64 { return false }
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] < 33u8 || b[i] > 126u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn has_nul(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] == 0u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn char_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for c: u32 in s.chars() {
+        let _ = c
+        n += 1u64
+    }
+    n
+}
+
+fn is_ws_cp(c: u32) -> bool {
+    c == 0x20u32 || (c >= 0x09u32 && c <= 0x0Du32) || c == 0x85u32 || c == 0xA0u32
+}
+
+fn trimmed_empty(s: str) -> bool {
+    for c: u32 in s.chars() {
+        if !is_ws_cp(c) { return false }
+    }
+    true
+}
+
+fn starts_dash_after_space(s: str) -> bool {
+    let seen: bool = false
+    for c: u32 in s.chars() {
+        if !seen {
+            if is_ws_cp(c) { continue }
+            seen = true
+            if c == 45u32 { return true }
+            return false
+        }
+    }
+    false
+}
+
+pub fn success_response(id: str, result: str) -> str {
+    let out: str = "{\"id\":"
+    out.push(json_quote(id))
+    out.push(",\"ok\":true,\"result\":")
+    if result.len == 0u64 { out.push("{}") } else { out.push(result) }
+    out.push("}")
+    out
+}
+
+pub fn error_response(id: str, code: str, message: str) -> str {
+    let out: str = "{\"id\":"
+    out.push(json_quote(id))
+    out.push(",\"ok\":false,\"error\":{\"code\":")
+    out.push(json_quote(code))
+    out.push(",\"message\":")
+    out.push(json_quote(message))
+    out.push("}}")
+    out
+}
+
+fn failure(code: str, message: str) -> Failure {
+    Failure { code: code.clone(), message: message.clone() }
+}
+
+fn key_index(keys: buf<str>, key: str) -> i64 {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys.get(i) == key { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn has_key(keys: buf<str>, key: str) -> bool {
+    key_index(keys, key) >= 0i64
+}
+
+fn get_last(keys: buf<str>, values: buf<std.json.Value>, key: str) -> Option<std.json.Value> {
+    let i: u64 = keys.len()
+    while i > 0u64 {
+        i -= 1u64
+        if keys.get(i) == key { return Option.Some(values.get(i).clone()) }
+    }
+    Option.None
+}
+
+fn key_allowed(kind: str, key: str) -> bool {
+    if key == "id" || key == "type" { return true }
+    if kind == TYPE_STATUS || kind == TYPE_PENDING { return false }
+    if kind == TYPE_ANSWER {
+        return key == "ref" || key == "code" || key == "decision" || key == "user_approved"
+            || key == "totp" || key == "text"
+    }
+    if kind == TYPE_START {
+        return key == "project" || key == "message" || key == "title" || key == "worktree" || key == "branch"
+    }
+    if kind == TYPE_SEND { return key == "thread" || key == "message" }
+    false
+}
+
+fn req_text(keys: buf<str>, values: buf<std.json.Value>, key: str) -> Result<str, Failure> {
+    match get_last(keys, values, key) {
+        Option.Some(v) => match v {
+            std.json.Value.Str { value } => Result.Ok(value),
+            _ => Result.Err(failure("invalid_request", "invalid field type")),
+        },
+        Option.None => Result.Err(failure("invalid_request", "missing required field")),
+    }
+}
+
+fn opt_text(keys: buf<str>, values: buf<std.json.Value>, key: str) -> Result<Option<str>, Failure> {
+    match get_last(keys, values, key) {
+        Option.None => Result.Ok(Option.None),
+        Option.Some(v) => match v {
+            std.json.Value.Str { value } => Result.Ok(Option.Some(value)),
+            _ => Result.Err(failure("invalid_request", "invalid field type")),
+        },
+    }
+}
+
+fn parse_answer_command(
+    id: str, kind: str, hash: str, keys: buf<str>, values: buf<std.json.Value>,
+) -> Result<Command, Failure> {
+    let ref_id: str = match req_text(keys.clone(), values.clone(), "ref") {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    };
+    let code: str = match req_text(keys.clone(), values.clone(), "code") {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    };
+    if !printable_token(ref_id.clone()) || !printable_token(code.clone()) {
+        return Result.Err(failure("invalid_request", "invalid ref or code"))
+    }
+    let has_text: bool = has_key(keys.clone(), "text")
+    let has_decision: bool = has_key(keys.clone(), "decision")
+    let has_ua: bool = has_key(keys.clone(), "user_approved")
+    let has_totp: bool = has_key(keys.clone(), "totp")
+    if has_text && (has_decision || has_ua || has_totp) {
+        return Result.Err(failure("invalid_request", "answer accepts either text or decision"))
+    }
+    if has_text {
+        let text: str = match req_text(keys.clone(), values.clone(), "text") {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err(e),
+        };
+        if has_nul(text.clone()) || trimmed_empty(text.clone()) || char_count(text.clone()) > 4000u64
+            || starts_dash_after_space(text.clone()) {
+            return Result.Err(failure("invalid_request", "invalid answer text"))
+        }
+        return Result.Ok(Command {
+            id: id.clone(), kind: kind.clone(), hash: hash.clone(), ref_id: ref_id.clone(), code: code.clone(), decision: "".clone(),
+            user_approved: false, totp: Option.None, text: text, project: "".clone(),
+            message: "".clone(), title: Option.None, worktree: Option.None, branch: Option.None,
+            thread: "".clone(),
+        })
+    }
+    if !has_decision {
+        return Result.Err(failure("invalid_request", "answer needs decision or text"))
+    }
+    let decision: str = match req_text(keys.clone(), values.clone(), "decision") {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    };
+    if !(decision == "approve" || decision == "deny") {
+        return Result.Err(failure("invalid_request", "decision must be approve or deny"))
+    }
+    let ua: bool = match get_last(keys.clone(), values.clone(), "user_approved") {
+        Option.Some(v) => match v {
+            std.json.Value.Bool { value } => value,
+            _ => return Result.Err(failure("invalid_request", "invalid field type")),
+        },
+        Option.None => return Result.Err(failure("invalid_request", "user_approved must be true")),
+    };
+    if !ua { return Result.Err(failure("invalid_request", "user_approved must be true")) }
+    let totp: Option<str> = match get_last(keys.clone(), values.clone(), "totp") {
+        Option.None => Option.None,
+        Option.Some(v) => match v {
+            std.json.Value.Str { value } => Option.Some(value),
+            _ => return Result.Err(failure("invalid_request", "invalid field type")),
+        },
+    };
+    Result.Ok(Command {
+        id: id.clone(), kind: kind.clone(), hash: hash.clone(), ref_id: ref_id.clone(), code: code.clone(), decision: decision.clone(),
+        user_approved: true, totp: totp, text: "".clone(), project: "".clone(),
+        message: "".clone(), title: Option.None, worktree: Option.None, branch: Option.None,
+        thread: "".clone(),
+    })
+}
+
+fn parse_start_command(
+    id: str, kind: str, hash: str, keys: buf<str>, values: buf<std.json.Value>,
+) -> Result<Command, Failure> {
+    let project: str = match req_text(keys.clone(), values.clone(), "project") {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    };
+    let message: str = match req_text(keys.clone(), values.clone(), "message") {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    };
+    if project.len == 0u64 || has_nul(project.clone()) || message.len == 0u64 || has_nul(message.clone()) {
+        return Result.Err(failure("invalid_request", "invalid project or message"))
+    }
+    let title: Option<str> = match opt_text(keys.clone(), values.clone(), "title") {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    };
+    let worktree: Option<str> = match opt_text(keys.clone(), values.clone(), "worktree") {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    };
+    let branch: Option<str> = match opt_text(keys.clone(), values.clone(), "branch") {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    };
+    Result.Ok(Command {
+        id: id.clone(), kind: kind.clone(), hash: hash.clone(), ref_id: "".clone(), code: "".clone(), decision: "".clone(),
+        user_approved: false, totp: Option.None, text: "".clone(), project: project,
+        message: message, title: title, worktree: worktree, branch: branch, thread: "".clone(),
+    })
+}
+
+fn parse_send_command(
+    id: str, kind: str, hash: str, keys: buf<str>, values: buf<std.json.Value>,
+) -> Result<Command, Failure> {
+    let thread: str = match req_text(keys.clone(), values.clone(), "thread") {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    };
+    let message: str = match req_text(keys.clone(), values.clone(), "message") {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    };
+    if thread.len == 0u64 || has_nul(thread.clone()) || message.len == 0u64 || has_nul(message.clone()) {
+        return Result.Err(failure("invalid_request", "invalid thread or message"))
+    }
+    Result.Ok(Command {
+        id: id.clone(), kind: kind.clone(), hash: hash.clone(), ref_id: "".clone(), code: "".clone(), decision: "".clone(),
+        user_approved: false, totp: Option.None, text: "".clone(), project: "".clone(),
+        message: message, title: Option.None, worktree: Option.None, branch: Option.None,
+        thread: thread,
+    })
+}
+
+// Le e valida o envelope completo: JSON estrito, objeto, sem chave repetida,
+// id no formato atual, type conhecido, somente campos daquele tipo e tipos
+// escalares corretos. Nao guarda o pedido cru no Command.
+pub fn parse(raw: [u8]) -> Result<Command, Failure> {
+    let valid: Result<str, std.Malformed> = try {
+        Result.Ok(std.text.from_utf8_slice(raw)?)
+    } catch { e => Result.Err(e) };
+    match valid {
+        Result.Ok(_) => (),
+        Result.Err(_) => return Result.Err(failure("invalid_json", "request is not valid JSON")),
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try {
+        Result.Ok(std.json.decode_value_bytes(raw, 64u64)?)
+    } catch { e => Result.Err(e) };
+    let root: std.json.Value = match parsed {
+        Result.Ok(v) => v,
+        Result.Err(_) => return Result.Err(failure("invalid_json", "request is not valid JSON")),
+    };
+    match root {
+        std.json.Value.Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let j: u64 = 0u64
+                while j < i {
+                    if keys.get(j) == keys.get(i) {
+                        return Result.Err(failure("invalid_request", "duplicate field"))
+                    }
+                    j += 1u64
+                }
+                i += 1u64
+            }
+            let id: str = match get_last(keys.clone(), values.clone(), "id") {
+                Option.Some(v) => match v {
+                    std.json.Value.Str { value } => value,
+                    _ => return Result.Err(failure("invalid_request", "invalid id")),
+                },
+                Option.None => return Result.Err(failure("invalid_request", "invalid id")),
+            };
+            if !safe_id(id.clone()) {
+                return Result.Err(failure("invalid_request", "invalid id"))
+            }
+            let kind: str = match get_last(keys.clone(), values.clone(), "type") {
+                Option.Some(v) => match v {
+                    std.json.Value.Str { value } => value,
+                    _ => return Result.Err(failure("invalid_request", "type must be a string")),
+                },
+                Option.None => return Result.Err(failure("invalid_request", "missing type")),
+            };
+            if !(kind == TYPE_STATUS || kind == TYPE_PENDING || kind == TYPE_ANSWER
+                || kind == TYPE_START || kind == TYPE_SEND) {
+                return Result.Err(failure("invalid_request", "unknown command type"))
+            }
+            let k: u64 = 0u64
+            while k < keys.len() {
+                if !key_allowed(kind.clone(), keys.get(k)) {
+                    return Result.Err(failure("invalid_request", "unknown field"))
+                }
+                k += 1u64
+            }
+            let hash: str = sha256_hex(raw)
+            if kind == TYPE_STATUS || kind == TYPE_PENDING {
+                return Result.Ok(Command {
+                    id: id.clone(), kind: kind.clone(), hash: hash.clone(), ref_id: "".clone(), code: "".clone(),
+                    decision: "".clone(), user_approved: false, totp: Option.None, text: "".clone(),
+                    project: "".clone(), message: "".clone(), title: Option.None,
+                    worktree: Option.None, branch: Option.None, thread: "".clone(),
+                })
+            }
+            if kind == TYPE_ANSWER { return parse_answer_command(id, kind, hash, keys, values) }
+            if kind == TYPE_START { return parse_start_command(id, kind, hash, keys, values) }
+            return parse_send_command(id, kind, hash, keys, values)
+        },
+        _ => Result.Err(failure("invalid_request", "request must be a JSON object")),
+    }
+}
+
+pub fn type_hint(raw: [u8]) -> str {
+    let parsed: Result<std.json.Value, std.json.Bad> = try {
+        Result.Ok(std.json.decode_value_bytes(raw, 64u64)?)
+    } catch { e => Result.Err(e) };
+    match parsed {
+        Result.Ok(std.json.Value.Object { keys, values }) => {
+            match get_last(keys, values, "type") {
+                Option.Some(std.json.Value.Str { value }) => {
+                    if value == TYPE_STATUS || value == TYPE_PENDING || value == TYPE_ANSWER
+                        || value == TYPE_START || value == TYPE_SEND { value } else { "".clone() }
+                },
+                _ => "".clone(),
+            }
+        },
+        _ => "".clone(),
+    }
+}
+
+pub fn id_hint(raw: [u8]) -> str {
+    let parsed: Result<std.json.Value, std.json.Bad> = try {
+        Result.Ok(std.json.decode_value_bytes(raw, 64u64)?)
+    } catch { e => Result.Err(e) };
+    match parsed {
+        Result.Ok(std.json.Value.Object { keys, values }) => {
+            match get_last(keys, values, "id") {
+                Option.Some(std.json.Value.Str { value }) => if safe_id(value.clone()) { value } else { "".clone() },
+                _ => "".clone(),
+            }
+        },
+        _ => "".clone(),
+    }
+}
+
+fn is_effect(kind: str) -> bool {
+    kind == TYPE_ANSWER || kind == TYPE_START || kind == TYPE_SEND
+}
+
+fn dispatch(channel: str, cmd: Command) -> Reply needs { Executor } {
+    if cmd.kind == TYPE_STATUS { return Executor.status(channel, cmd.id.clone()) }
+    if cmd.kind == TYPE_PENDING { return Executor.pending(channel, cmd.id.clone()) }
+    if cmd.kind == TYPE_ANSWER { return Executor.answer(channel, cmd.id.clone(), cmd.clone()) }
+    if cmd.kind == TYPE_START { return Executor.start(channel, cmd.id.clone(), cmd.clone()) }
+    if cmd.kind == TYPE_SEND { return Executor.send(channel, cmd.id.clone(), cmd.clone()) }
+    Reply.err("unsupported_command".clone(), "command is not implemented".clone())
+}
+
+fn outcome_from_reply(id: str, kind: str, hash: str, reply: Reply, parsed: bool) -> Outcome {
+    let response: str = if reply.ok {
+        success_response(id.clone(), reply.result.clone())
+    } else {
+        error_response(id.clone(), reply.code.clone(), reply.message.clone())
+    };
+    Outcome { id: id.clone(), kind: kind.clone(), hash: hash.clone(), response: response, ok: reply.ok, parsed: parsed }
+}
+
+pub fn process(journal_root: str, channel: str, raw: [u8], fallback_id: str) -> Outcome
+    needs { Executor, std.sys.Fs, std.sys.Clock } {
+    process_inner(journal_root, channel, raw, fallback_id, false)
+}
+
+// Variante da pasta: o nome do arquivo e o id do comando (regra atual).
+pub fn process_expected(journal_root: str, channel: str, raw: [u8], expected_id: str) -> Outcome
+    needs { Executor, std.sys.Fs, std.sys.Clock } {
+    process_inner(journal_root, channel, raw, expected_id, true)
+}
+
+fn process_inner(journal_root: str, channel: str, raw: [u8], expected_id: str, enforce: bool) -> Outcome
+    needs { Executor, std.sys.Fs, std.sys.Clock } {
+    let hash: str = sha256_hex(raw)
+    let parsed: Result<Command, Failure> = parse(raw)
+    match parsed {
+        Result.Err(f) => {
+            let id: str = if expected_id.len > 0u64 {
+                expected_id.clone()
+            } else {
+                let hint: str = id_hint(raw)
+                hint
+            };
+            let response: str = error_response(id.clone(), f.code.clone(), f.message.clone());
+            Outcome { id: id, kind: type_hint(raw), hash: hash, response: response, ok: false, parsed: false }
+        },
+        Result.Ok(cmd) => {
+            if enforce && expected_id.len > 0u64 && cmd.id != expected_id {
+                let response: str = error_response(expected_id.clone(), "invalid_request".clone(), "id must match the file name".clone());
+                return Outcome { id: expected_id.clone(), kind: cmd.kind.clone(), hash: cmd.hash.clone(), response: response, ok: false, parsed: false }
+            }
+            let id: str = if enforce && expected_id.len > 0u64 { expected_id.clone() } else { cmd.id.clone() };
+            if !Executor.implemented(cmd.kind.clone()) {
+                let reply: Reply = Reply.err("unsupported_command".clone(), "command is not implemented".clone());
+                return outcome_from_reply(id, cmd.kind, cmd.hash, reply, true)
+            }
+            let reply: Reply = if is_effect(cmd.kind.clone()) {
+                run_effect(journal_root, channel, cmd.id.clone(), cmd.kind.clone(), cmd.hash.clone(), { =>
+                    dispatch(channel.clone(), cmd.clone())
+                })
+            } else {
+                dispatch(channel, cmd.clone())
+            };
+            outcome_from_reply(id, cmd.kind, cmd.hash, reply, true)
+        },
+    }
+}

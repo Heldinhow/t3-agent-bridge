@@ -10,6 +10,8 @@ Workspace {
         "tests/app",
         "lib/runner",
         "lib/command_folder",
+        "lib/protocol",
+        "tests/protocol",
         "tests/runner",
         "tests/command_folder",
         "lib/mcp",
