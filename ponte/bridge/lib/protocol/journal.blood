@@ -281,9 +281,17 @@ fn busy_reply(rec_path: str, hash: str) -> Reply needs { std.sys.Fs } {
 
 // Executa action uma unica vez por (canal,id,hash). O lock fica preso durante
 // action; a queda do processo libera o lock do sistema e a proxima chamada ve
-// o estado accepted e grava interrupted sem repetir action.
+// o estado accepted: consulta recover (desfecho real ja conhecido pelo arbitro)
+// e so grava interrupted quando nao ha como saber, sem repetir action.
 pub fn run_effect(
     journal_root: str, channel: str, id: str, kind: str, hash: str, action: || -> Reply,
+) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    run_effect_recover(journal_root, channel, id, kind, hash, action, { => Option.None })
+}
+
+pub fn run_effect_recover(
+    journal_root: str, channel: str, id: str, kind: str, hash: str,
+    action: || -> Reply, recover: || -> Option<Reply>,
 ) -> Reply needs { std.sys.Fs, std.sys.Clock } {
     if !channel_ok(channel.clone()) || !safe_id(id.clone()) || hash.len == 0u64 {
         return Reply.err("journal_error".clone(), "invalid journal key".clone())
@@ -315,9 +323,20 @@ pub fn run_effect(
                         return reply_from_record(rec)
                     }
                     let finished: str = now_stamp()
-                    let done: Record = interrupted_record(rec, finished)
-                    let _ = write_record(rec_path, record_text(done))
-                    return Reply.err("interrupted".clone(), INTERRUPTED_MSG.clone())
+                    match recover() {
+                        Option.Some(reply) => {
+                            let done: Record = done_record(rec, finished, reply.clone())
+                            if !write_record(rec_path, record_text(done)) {
+                                return Reply.err("journal_error".clone(), "journal result unavailable".clone())
+                            }
+                            return reply
+                        },
+                        Option.None => {
+                            let done: Record = interrupted_record(rec, finished)
+                            let _ = write_record(rec_path, record_text(done))
+                            return Reply.err("interrupted".clone(), INTERRUPTED_MSG.clone())
+                        },
+                    }
                 },
                 RecordRead.Missing => {
                     let started: str = now_stamp()
@@ -347,10 +366,10 @@ pub fn run_effect(
 }
 
 // Recupera a resposta de um registro de efeito para a pasta apos queda: done
-// devolve o resultado gravado; accepted vira interrupted sem repetir. None se
-// nao existe registro para o id.
+// devolve o resultado gravado; accepted consulta o arbitro (recover_effect) e
+// so vira interrupted sem repetir quando nao ha desfecho conhecido.
 pub fn recover_record(journal_root: str, channel: str, id: str) -> Option<Outcome>
-    needs { std.sys.Fs, std.sys.Clock } {
+    needs { std.sys.Fs, std.sys.Clock, Executor } {
     if !channel_ok(channel.clone()) || !safe_id(id.clone()) { return Option.None }
     let paths: (str, str) = record_paths(journal_root, channel, id.clone())
     let rec_path: str = paths.0
@@ -377,10 +396,19 @@ pub fn recover_record(journal_root: str, channel: str, id: str) -> Option<Outcom
                         Option.Some(outcome_from_record(id, rec, reply))
                     } else {
                         let finished: str = now_stamp()
-                        let done: Record = interrupted_record(rec, finished)
-                        let _ = write_record(rec_path, record_text(done.clone()))
-                        let reply: Reply = Reply.err("interrupted".clone(), INTERRUPTED_MSG.clone())
-                        Option.Some(outcome_from_record(id, done, reply))
+                        match Executor.recover_effect(channel.clone(), id.clone(), rec.kind.clone()) {
+                            Option.Some(reply) => {
+                                let done: Record = done_record(rec, finished, reply.clone())
+                                let _ = write_record(rec_path, record_text(done.clone()))
+                                Option.Some(outcome_from_record(id, done, reply))
+                            },
+                            Option.None => {
+                                let done: Record = interrupted_record(rec, finished)
+                                let _ = write_record(rec_path, record_text(done.clone()))
+                                let reply: Reply = Reply.err("interrupted".clone(), INTERRUPTED_MSG.clone())
+                                Option.Some(outcome_from_record(id, done, reply))
+                            },
+                        }
                     }
                 },
             }

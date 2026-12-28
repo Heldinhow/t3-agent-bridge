@@ -10,7 +10,7 @@ fn status_error_code(e: status.StatusError) -> str {
     "t3_${e.kind}".clone()
 }
 
-fn ws_error_code(code: str) -> str {
+pub fn ws_error_code(code: str) -> str {
     if code == "NO_TOKEN" { return "no_token".clone() }
     if code == "TOKEN_REJECTED" { return "token_rejected".clone() }
     if code == "TOKEN_SCOPE" { return "token_scope".clone() }
@@ -48,7 +48,7 @@ fn pending_list_json(list: Vec<ws_t3.PendingRequest>, refs: Vec<store.PendingRef
     std.json.Value.List { items: move out }.encode()
 }
 
-fn store_failure_code(e: store.StoreError) -> str {
+pub fn store_failure_code(e: store.StoreError) -> str {
     match e {
         store.StoreError.Missing => "store_missing".clone(),
         store.StoreError.Corrupt => "store_corrupt".clone(),
@@ -71,7 +71,7 @@ pub layer ProtocolRunner(
     } {
     defer release_shared_store(move db)
     fn implemented(kind: str) -> bool {
-        kind == "t3.status" || kind == "t3.pending"
+        kind == "t3.status" || kind == "t3.pending" || kind == "t3.answer"
     }
     fn status(channel: str, id: str) -> protocol.Reply {
         let _ = channel
@@ -114,13 +114,23 @@ pub layer ProtocolRunner(
         };
         protocol.Reply.ok(pending_list_json(list, refs))
     }
-    fn answer(_channel: str, _id: str, _cmd: protocol.Command) -> protocol.Reply {
-        protocol.Reply.err("unsupported_command".clone(), "command is not implemented".clone())
+    fn answer(channel: str, id: str, cmd: protocol.Command) -> protocol.Reply {
+        scope {
+            let stop: std.tasks.CancelToken = std.tasks.scope_token()
+            protocol_answer_run(ctx_s, db, channel, id, cmd, stop)
+        }
     }
     fn start(_channel: str, _id: str, _cmd: protocol.Command) -> protocol.Reply {
         protocol.Reply.err("unsupported_command".clone(), "command is not implemented".clone())
     }
     fn send(_channel: str, _id: str, _cmd: protocol.Command) -> protocol.Reply {
         protocol.Reply.err("unsupported_command".clone(), "command is not implemented".clone())
+    }
+    fn recover_effect(channel: str, id: str, kind: str) -> Option<protocol.Reply> {
+        if kind != "t3.answer" { return Option.None }
+        scope {
+            let stop: std.tasks.CancelToken = std.tasks.scope_token()
+            protocol_answer_recover(ctx_s, db, channel, id, stop)
+        }
     }
 }

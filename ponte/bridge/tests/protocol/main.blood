@@ -108,6 +108,9 @@ layer FakeExec(cfg: FakeCfg): protocol.Executor needs { std.sys.Fs, std.sys.Cloc
         let _ = cmd
         fake_action(cfg)
     }
+    fn recover_effect(_channel: str, _id: str, _kind: str) -> Option<protocol.Reply> {
+        Option.None
+    }
 }
 
 fn cmd_prepare_dir(path: str) -> u8
@@ -191,6 +194,41 @@ fn cmd_handle(args: Vec<str>) -> u8
     0u8
 }
 
+fn cmd_write_secret(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    if args.len() < 3u64 { out_line("ERROR uso=write-secret root rel src"); return 2u8 }
+    let root: str = args[0].clone()
+    let rel: str = args[1].clone()
+    let src: str = args[2].clone()
+    let txt_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(src)?) } catch { std.sys.IoError { .. } => Option.None, std.Malformed { .. } => Option.None }
+    let txt: str = match txt_opt { Option.Some(v) => v, Option.None => { out_line("REFUSED code=src"); return 1u8 } }
+    let r: Result<(), cfg.secure_fs.SecureError> = try { cfg.secure_fs.write_secret(root, rel, txt)?; Result.Ok(()) } catch { e => Result.Err(e) }
+    match r {
+        .Ok(_) => { out_line("OK"); 0u8 },
+        .Err(e) => { out_line("REFUSED code=${e.code}"); 1u8 },
+    }
+}
+
+fn cmd_parse_meta(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() < 1u64 { out_line("ERR usage"); return 2u8 }
+    let raw_res: Result<Vec<u8>, std.sys.IoError> = try { Result.Ok(std.sys.Fs.read(args[0].clone())?) } catch { e => Result.Err(e) };
+    let raw_vec: Vec<u8> = match raw_res {
+        Result.Ok(v) => v,
+        Result.Err(_) => { out_line("ERR raw"); return 2u8 },
+    };
+    let raw: [u8] = raw_vec
+    match protocol.parse(raw) {
+        Result.Ok(cmd) => {
+            out_line("META ${cmd.id} ${cmd.kind} ${cmd.hash}")
+            0u8
+        },
+        Result.Err(f) => {
+            out_line("ERR ${f.code} ${f.message}")
+            1u8
+        },
+    }
+}
+
 fn dispatch(args: Vec<str>) -> u8
     needs {
         std.sys.Stdio, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc,
@@ -208,6 +246,8 @@ fn dispatch(args: Vec<str>) -> u8
         if rest.len() < 1u64 { out_line("ERR usage"); return 2u8 }
         return cmd_prepare_dir(rest[0].clone())
     }
+    if cmd == "write-secret" { return cmd_write_secret(rest) }
+    if cmd == "parse-meta" { return cmd_parse_meta(rest) }
     if cmd == "prepare-journal" { return cmd_prepare_journal(rest) }
     if cmd == "cleanup-journal" { return cmd_cleanup_journal(rest) }
     if cmd == "handle" { return cmd_handle(rest) }

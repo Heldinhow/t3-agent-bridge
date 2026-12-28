@@ -276,6 +276,159 @@ fn cmd_write_secret(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     }
 }
 
+
+fn cmd_race_answer(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.ProcSys,
+    std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.os.Libc, http.Client, http.HostLookup,
+    token.AvisoMcp, store.UmaskSys, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys,
+    cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks
+} {
+    if args.len() < 8u64 { app.print_line("ERROR kind=usage detail=race\n"); return 1u8 }
+    let root: str = args[0].clone()
+    let raw_file: str = str_or(args.clone(), "--raw-file", "")
+    let new_id: str = str_or(args.clone(), "--new-id", "")
+    let old_id: str = str_or(args.clone(), "--old-id", "")
+    let rid: str = str_or(args.clone(), "--request-id", "")
+    let inbox_url: str = str_or(args.clone(), "--inbox-url", "")
+    let inbox_channel: str = str_or(args.clone(), "--inbox-channel", "gamma")
+    let inbox_tmp: str = str_or(args.clone(), "--inbox-tmp", "")
+    let delay_new_ms: u64 = u64_arg(args.clone(), "--delay-new-ms", 0u64)
+    let delay_old_ms: u64 = u64_arg(args.clone(), "--delay-old-ms", 0u64)
+    let delay_inbox_ms: u64 = u64_arg(args.clone(), "--delay-inbox-ms", 0u64)
+    let raw_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(raw_file)?) } catch { std.sys.IoError { .. } => Option.None }
+    let raw_vec: Vec<u8> = match raw_opt {
+        Option.Some(v) => v,
+        Option.None => { app.print_line("ERROR kind=usage detail=raw\n"); return 1u8 },
+    }
+    let opened: Result<(cfg.secure_fs.InstanceLock, u32, cfg.config.Config, store.Store), app.AppError> = app.open_session(root.clone())
+    match opened {
+        .Ok((lk, old_umask, config, st)) => {
+            let plan: app.ChannelPlan = app.channel_plan(config.clone())
+            let rules: Vec<events.ChannelRule> = Vec.new()
+            let i: u64 = 0u64
+            while i < plan.rules.len() {
+                let r: events.ChannelRule = plan.rules.get(i) ?? events.ChannelRule { id: "".clone(), level: events.Level.Important }
+                rules.push(r)
+                i += 1u64
+            }
+            let has_inbox: bool = false
+            let j: u64 = 0u64
+            while j < rules.len() {
+                let r: events.ChannelRule = rules.get(j) ?? events.ChannelRule { id: "".clone(), level: events.Level.Important }
+                if r.id == inbox_channel { has_inbox = true }
+                j += 1u64
+            }
+            if !has_inbox {
+                rules.push(events.ChannelRule { id: inbox_channel.clone(), level: events.Level.Important })
+            }
+            let ctx: app.CommandContext = app.CommandContext {
+                root: root.clone(),
+                config: config.clone(),
+                rules: rules.clone(),
+                locale: plan.locale,
+                home: "".clone(),
+                t3_home: "".clone(),
+                tmp: inbox_tmp.clone(),
+                name: "race".clone(),
+                totp_ids: Vec.new(),
+                totp_secrets: Vec.new(),
+                alert_log: false,
+                gate_claim_ms: 0u64,
+                gate_send_ms: 0u64,
+                gate_marker: "".clone(),
+            }
+            let db: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st)
+            let ctx_s: std.sync.Shared<std.sync.Mutex<app.CommandContext>> = std.sync.Shared.new_mutex<app.CommandContext>(ctx)
+            let out: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+            let _ = raw_vec
+            let old_argv: Vec<str> = Vec.new()
+            old_argv.push("python3".clone())
+            old_argv.push("hellt3a.py".clone())
+            old_argv.push("answer".clone())
+            old_argv.push(rid.clone())
+            old_argv.push("approve".clone())
+            old_argv.push("--user-approved".clone())
+            let aopts: arbiter.ArbiterOptions = arbiter.ArbiterOptions {
+                base: config.t3_address.clone(),
+                rules: rules.clone(),
+                locale: plan.locale,
+                ws: ws_t3.WsOptions {},
+                test_gate_after_claim_ms: 0u64,
+                test_gate_after_send_ms: 0u64,
+                test_gate_marker: "".clone(),
+            }
+            provide { app.ProtocolRunner(ctx_s, db.share()), app.OperateTokenSource(db.share()) } {
+                scope {
+                    let t_new: std.tasks.Task<(), std.tasks.NoError> = fork {
+                        if delay_new_ms > 0u64 { std.time.sleep(std.time.millis(delay_new_ms.to_i64())) }
+                        let rf: str = raw_file.clone()
+                        let raw_opt2: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(rf)?) } catch { std.sys.IoError { .. } => Option.None }
+                        let raw2: Vec<u8> = match raw_opt2 { Option.Some(v) => v, Option.None => Vec.new() }
+                        let rawb: [u8] = raw2
+                        let journal_root: str = "${root.clone()}/journal"
+                        let outcome: protocol.Outcome = protocol.process_expected(journal_root, "alpha".clone(), rawb, new_id.clone())
+                        let line: str = "RACE_NEW id=${outcome.id} ok=${if outcome.ok { 1u64 } else { 0u64 }}"
+                        std.sync.Shared.with_mutex<Vec<str>, ()>(out, |mut v: Vec<str>| -> () { v.push(line.clone()) })
+                    }
+                    let t_old: std.tasks.Task<(), std.tasks.NoError> = fork {
+                        if delay_old_ms > 0u64 { std.time.sleep(std.time.millis(delay_old_ms.to_i64())) }
+                        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+                        let stop: std.tasks.CancelToken = src.token()
+                        let c1: app.CommandContext = std.sync.Shared.with_mutex<app.CommandContext, app.CommandContext>(ctx_s, |mut x: app.CommandContext| -> app.CommandContext { x.clone() })
+                        let res: command_folder.CommandResult = app.run(db, c1, "beta".clone(), old_id.clone(), old_argv.clone(), 120_000u64, stop)
+                        let ok_txt: str = match res {
+                            command_folder.CommandResult.Ran { ok, .. } => if ok { "1".clone() } else { "0".clone() },
+                            command_folder.CommandResult.Failed { .. } => "0".clone(),
+                        }
+                        let line: str = "RACE_OLD ok=${ok_txt}"
+                        std.sync.Shared.with_mutex<Vec<str>, ()>(out, |mut v: Vec<str>| -> () { v.push(line.clone()) })
+                        let _ = std.tasks.CancelSource.close(move src)
+                    }
+                    let t_inbox: std.tasks.Task<(), std.tasks.NoError> = fork {
+                        if delay_inbox_ms > 0u64 { std.time.sleep(std.time.millis(delay_inbox_ms.to_i64())) }
+                        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+                        let stop: std.tasks.CancelToken = src.token()
+                        let iopts: http_inbox.InboxOptions = http_inbox.InboxOptions {
+                            root: root.clone(),
+                            channel: inbox_channel.clone(),
+                            url: inbox_url.clone(),
+                            max_poll_s: 1u64,
+                            max_body: 1_048_576u64,
+                            authenticator: false,
+                            curl_path: "".clone(),
+                            tmp_base: inbox_tmp.clone(),
+                            connect_timeout_s: 0u64,
+                            max_time_s: 0u64,
+                        }
+                        let rep: http_inbox.PollReport = http_inbox.poll_once(db, iopts, aopts.clone(), stop)
+                        let line: str = "RACE_INBOX ok=${if rep.ok { 1u64 } else { 0u64 }} answers=${rep.answers} confirmed=${rep.confirmed} already=${rep.already_decided} ignored=${rep.ignored} error=${rep.error}"
+                        std.sync.Shared.with_mutex<Vec<str>, ()>(out, |mut v: Vec<str>| -> () { v.push(line.clone()) })
+                        let _ = std.tasks.CancelSource.close(move src)
+                    }
+                    let _ = std.tasks.Task.join_ok(move t_new)
+                    let _ = std.tasks.Task.join_ok(move t_old)
+                    let _ = std.tasks.Task.join_ok(move t_inbox)
+                }
+            }
+            let lines: Vec<str> = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(out, |mut v: Vec<str>| -> Vec<str> { std.mem.take<Vec<str>>(mut v) })
+            std.sync.Shared.release_mutex<Vec<str>>(move out)
+            let k: u64 = 0u64
+            while k < lines.len() {
+                app.print_line("${lines[k].clone()}\n")
+                k += 1u64
+            }
+            std.sync.Shared.release_mutex<app.CommandContext>(move ctx_s)
+            std.sync.Shared.release_mutex_with<store.Store>(move db) { move v => store.close_store(move v) }
+            app.finish_session_quiet(move lk, old_umask, Result.Ok(()))
+            0u8
+        },
+        .Err(e) => {
+            app.print_line("ERROR kind=${e.kind} detail=${e.detail}\n")
+            1u8
+        },
+    }
+}
+
 fn cmd_exec(args: Vec<str>) -> u8 needs {
     std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.ProcSys,
     std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.os.Libc, http.Client,
@@ -398,6 +551,12 @@ pub fn main() -> u8 needs { std.sys.Env } {
             let i: u64 = 1u64
             while i < args.len() { rest.push(args[i].clone()); i += 1u64 }
             return cmd_exec(rest)
+        }
+        if args.len() > 0u64 && args[0] == "race-answer" {
+            let rest: Vec<str> = Vec.new()
+            let i: u64 = 1u64
+            while i < args.len() { rest.push(args[i].clone()); i += 1u64 }
+            return cmd_race_answer(rest)
         }
         let parsed: Result<Cli, app.AppError> = parse_cli(args)
         let cli: Cli = match parsed {

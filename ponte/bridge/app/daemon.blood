@@ -356,7 +356,6 @@ pub fn run_session(root: str, config: cfg.config.Config, opts: AppOptions, move 
                         .Ok(v) => v,
                         .Err(e) => return Result.Err(d_err("command_folder_error", e.code.clone())),
                     }
-                    command_folder.recover_channel(mb.clone(), ch.id.clone())
                     command_folder.cleanup(mb.clone())
                     command_folders.push(CommandFolderSpec { channel: ch.id.clone(), mb: mb.clone() })
                 } else if inp.adapter == "http_inbox" {
@@ -433,8 +432,6 @@ pub fn run_session(root: str, config: cfg.config.Config, opts: AppOptions, move 
         test_gate_marker: opts.gate_marker.clone(),
     }
 
-    print_line("RUN_OK channels=${plan.sync_ids.len()} command_folder=${command_folders.len()} inbox=${inboxes.len()}\n")
-
     let n_cf: u64 = command_folders.len()
     let n_inbox: u64 = inboxes.len()
     let cf_list_s: std.sync.Shared<std.sync.Mutex<Vec<CommandFolderSpec>>> = std.sync.Shared.new_mutex<Vec<CommandFolderSpec>>(command_folders)
@@ -445,6 +442,20 @@ pub fn run_session(root: str, config: cfg.config.Config, opts: AppOptions, move 
     let proto_ctx: std.sync.Shared<std.sync.Mutex<CommandContext>> = ctx_s
     let proto_db: std.sync.Shared<std.sync.Mutex<store.Store>> = shared.share()
     let run_res: Result<(), AppError> = provide { DaemonCommands(handler_ctx, move handler_db), ProtocolRunner(proto_ctx, move proto_db) } {
+        // Recuperacao das pastas depois do ProtocolRunner: o diario pode consultar
+        // o arbitro (t3.answer) para devolver o desfecho real apos queda.
+        let ri: u64 = 0u64
+        while ri < n_cf {
+            let cfspec: CommandFolderSpec = std.sync.Shared.with_mutex<Vec<CommandFolderSpec>, CommandFolderSpec>(cf_list_s, |mut v: Vec<CommandFolderSpec>| -> CommandFolderSpec {
+                v.get(ri) ?? CommandFolderSpec {
+                    channel: "".clone(),
+                    mb: command_folder.CommandFolder { root: "".clone(), inbox: "".clone(), outbox: "".clone(), done: "".clone(), opts: command_folder.CommandFolderOptions {} },
+                }
+            })
+            command_folder.recover_channel(cfspec.mb, cfspec.channel)
+            ri += 1u64
+        }
+        print_line("RUN_OK channels=${plan.sync_ids.len()} command_folder=${n_cf} inbox=${n_inbox}\n")
         scope {
             let watch_task: std.tasks.Task<(), std.tasks.NoError> = fork {
                 let ws: std.tasks.CancelSource = stop_src.share()

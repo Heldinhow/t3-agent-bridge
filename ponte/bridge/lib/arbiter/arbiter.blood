@@ -180,6 +180,24 @@ fn db_claim(
     res
 }
 
+fn db_claim_authenticated(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    request_id: str,
+    channel: str,
+    decision: str,
+    answer_id: str,
+    totp_step: Option<i64>,
+    now: i64,
+) -> Result<store.ClaimResult, store.StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<store.ClaimResult, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<store.ClaimResult, store.StoreError>>(db, |mut st: store.Store| -> Result<store.ClaimResult, store.StoreError> {
+        let r: Result<store.ClaimResult, store.StoreError> = try {
+            Result.Ok(store.claim_request_gated(mut st, request_id.clone(), channel.clone(), decision.clone(), answer_id.clone(), now, totp_step, totp.MAX_FAILURES, totp.FAIL_WINDOW_MS, totp.LOCK_MS)?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+    res
+}
+
 fn db_lookup_duplicate(
     db: view std.sync.Shared<std.sync.Mutex<store.Store>>, channel: str, answer_id: str,
 ) -> Result<Option<store.ClaimResult>, store.StoreError> needs { std.sys.Fs, std.sys.Clock } {
@@ -1005,11 +1023,35 @@ fn result_from_claim_nonwon(
     }
 }
 
+// Entrada para canal ja autenticado (Bearer ou pasta privada): dispensa o code
+// do aviso, mas mantem TOTP, ref do store, claim e o resto do fluxo. O caminho
+// antigo (answer_approval) continua exigindo code quando totp_required.
+pub fn answer_approval_authenticated(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: ArbiterOptions,
+    call: ApprovalCall,
+    stop: std.tasks.CancelToken,
+) -> AnswerResult
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    answer_approval_core(db, opts, call, stop, true)
+}
+
 pub fn answer_approval(
     db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
     opts: ArbiterOptions,
     call: ApprovalCall,
     stop: std.tasks.CancelToken,
+) -> AnswerResult
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    answer_approval_core(db, opts, call, stop, false)
+}
+
+fn answer_approval_core(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: ArbiterOptions,
+    call: ApprovalCall,
+    stop: std.tasks.CancelToken,
+    authenticated: bool,
 ) -> AnswerResult
     needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
     let parsed: ws_t3.ParsedAnswer = match ws_t3.parse_answer(call.request_id.clone(), call.response.clone(), call.user_approved) {
@@ -1032,10 +1074,13 @@ pub fn answer_approval(
     }
     let mut_totp_step: Option<i64> = Option.None
     if intended == "accept" && call.totp_required {
-        // Aprovar com autenticador exige ref/code do pedido (uso unico no store).
-        match call.code.clone() {
-            .Some(c) => if c.len() == 0u64 { return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), intended, ws_t3.CODE_USAGE.clone(), "aprovar exige ref/code do pedido".clone()) },
-            .None => return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), intended, ws_t3.CODE_USAGE.clone(), "aprovar exige ref/code do pedido".clone()),
+        // No caminho antigo, aprovar com autenticador exige ref/code do pedido.
+        // No canal ja autenticado o code nao existe: o ref ja foi resolvido.
+        if !authenticated {
+            match call.code.clone() {
+                .Some(c) => if c.len() == 0u64 { return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), intended, ws_t3.CODE_USAGE.clone(), "aprovar exige ref/code do pedido".clone()) },
+                .None => return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), intended, ws_t3.CODE_USAGE.clone(), "aprovar exige ref/code do pedido".clone()),
+            }
         }
         let secret: str = match call.totp_secret.clone() {
             .Some(s) => s,
@@ -1078,7 +1123,11 @@ pub fn answer_approval(
             Option.Some(step) => { mut_totp_step = Option.Some(step) },
         }
     }
-    let claim_res: Result<store.ClaimResult, store.StoreError> = db_claim(db, call.request_id.clone(), call.channel.clone(), intended.clone(), call.answer_id.clone(), call.code.clone(), call.ref_id.clone(), mut_totp_step, now)
+    let claim_res: Result<store.ClaimResult, store.StoreError> = if authenticated {
+        db_claim_authenticated(db, call.request_id.clone(), call.channel.clone(), intended.clone(), call.answer_id.clone(), mut_totp_step, now)
+    } else {
+        db_claim(db, call.request_id.clone(), call.channel.clone(), intended.clone(), call.answer_id.clone(), call.code.clone(), call.ref_id.clone(), mut_totp_step, now)
+    }
     let claim: store.ClaimResult = match claim_res {
         .Ok(c) => c,
         .Err(e) => return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), intended, "STORE_ERROR".clone(), store_error_name(e)),

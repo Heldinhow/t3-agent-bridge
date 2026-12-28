@@ -645,7 +645,7 @@ fn run_accept_all(args: Vec<str>, hcfg: HConfig) -> u8 needs { protocol.Executor
     }
 }
 
-fn run_recover(args: Vec<str>, hcfg: HConfig) -> u8 needs { command_folder.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+fn run_recover(args: Vec<str>, hcfg: HConfig) -> u8 needs { command_folder.CommandHandler, protocol.Executor, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     let mb_res = prepare_mb(args, hcfg)
     match mb_res {
         CommandFolder_or_err.Ok(mb) => {

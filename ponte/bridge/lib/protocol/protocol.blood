@@ -80,6 +80,9 @@ pub service Executor default Unsupported {
     fn answer(channel: str, id: str, cmd: Command) -> Reply;
     fn start(channel: str, id: str, cmd: Command) -> Reply;
     fn send(channel: str, id: str, cmd: Command) -> Reply;
+    // Recupera o desfecho real de um efeito ja aceito quando o arbitro o conhece;
+    // None mantem interrupted (sem repetir a acao).
+    fn recover_effect(channel: str, id: str, kind: str) -> Option<Reply>;
 }
 
 pub layer Unsupported: Executor {
@@ -89,6 +92,7 @@ pub layer Unsupported: Executor {
     fn answer(_channel: str, _id: str, _cmd: Command) -> Reply { Reply.err("unsupported_command".clone(), "command is not implemented".clone()) }
     fn start(_channel: str, _id: str, _cmd: Command) -> Reply { Reply.err("unsupported_command".clone(), "command is not implemented".clone()) }
     fn send(_channel: str, _id: str, _cmd: Command) -> Reply { Reply.err("unsupported_command".clone(), "command is not implemented".clone()) }
+    fn recover_effect(_channel: str, _id: str, _kind: str) -> Option<Reply> { Option.None }
 }
 
 fn json_quote(s: str) -> str {
@@ -125,6 +129,45 @@ fn json_quote(s: str) -> str {
 pub fn sha256_hex(raw: [u8]) -> str {
     let digest: [u8; 32] = std.crypto.sha256(raw)
     std.enc.hex_32(digest)
+}
+
+// Hash do t3.answer sem o campo totp: o registro guarda so o hash e nao pode
+// servir de oraculo offline para testar os 6 digitos do TOTP.
+fn hash_answer_without_totp(keys: buf<str>, values: buf<std.json.Value>) -> str {
+    let out: str = "{\"type\":\"t3.answer\",\"id\":"
+    match get_last(keys.clone(), values.clone(), "id") {
+        Option.Some(std.json.Value.Str { value }) => out.push(json_quote(value)),
+        _ => out.push("\"\""),
+    }
+    out.push(",\"ref\":")
+    match get_last(keys.clone(), values.clone(), "ref") {
+        Option.Some(std.json.Value.Str { value }) => out.push(json_quote(value)),
+        _ => out.push("\"\""),
+    }
+    match get_last(keys.clone(), values.clone(), "decision") {
+        Option.Some(std.json.Value.Str { value }) => {
+            out.push(",\"decision\":")
+            out.push(json_quote(value))
+        },
+        _ => (),
+    }
+    match get_last(keys.clone(), values.clone(), "user_approved") {
+        Option.Some(std.json.Value.Bool { value }) => {
+            out.push(",\"user_approved\":")
+            if value { out.push("true") } else { out.push("false") }
+        },
+        _ => (),
+    }
+    match get_last(keys.clone(), values.clone(), "text") {
+        Option.Some(std.json.Value.Str { value }) => {
+            out.push(",\"text\":")
+            out.push(json_quote(value))
+        },
+        _ => (),
+    }
+    out.push("}")
+    let b: [u8] = out
+    sha256_hex(b)
 }
 
 fn is_alnum(c: u8) -> bool {
@@ -458,7 +501,11 @@ pub fn parse(raw: [u8]) -> Result<Command, Failure> {
                 }
                 k += 1u64
             }
-            let hash: str = sha256_hex(raw)
+            let hash: str = if kind == TYPE_ANSWER {
+                hash_answer_without_totp(keys.clone(), values.clone())
+            } else {
+                sha256_hex(raw)
+            };
             if kind == TYPE_STATUS || kind == TYPE_PENDING {
                 return Result.Ok(Command {
                     id: id.clone(), kind: kind.clone(), hash: hash.clone(), ref_id: "".clone(),
@@ -567,9 +614,11 @@ fn process_inner(journal_root: str, channel: str, raw: [u8], expected_id: str, e
                 return outcome_from_reply(id, cmd.kind, cmd.hash, reply, true)
             }
             let reply: Reply = if is_effect(cmd.kind.clone()) {
-                run_effect(journal_root, channel, cmd.id.clone(), cmd.kind.clone(), cmd.hash.clone(), { =>
-                    dispatch(channel.clone(), cmd.clone())
-                })
+                run_effect_recover(
+                    journal_root, channel, cmd.id.clone(), cmd.kind.clone(), cmd.hash.clone(),
+                    { => dispatch(channel.clone(), cmd.clone()) },
+                    { => Executor.recover_effect(channel.clone(), cmd.id.clone(), cmd.kind.clone()) },
+                )
             } else {
                 dispatch(channel, cmd.clone())
             };

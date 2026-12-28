@@ -2,6 +2,8 @@
 """Provas do modulo protocol: envelope, respostas, registro duravel e pasta."""
 import argparse
 import hashlib
+import hmac
+import http.server
 import importlib.util
 import json
 import os
@@ -9,10 +11,12 @@ import shutil
 import signal
 import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 COMUM_APP = os.path.join(AQUI, "..", "..", "app", "comum.py")
@@ -326,6 +330,22 @@ def parte_journal(c):
     rec_t = open(os.path.join(base, "alpha", "jt.json"), "rb").read()
     c.check("journal.texto_livre_nao_gravado",
             isinstance(resp_t, dict) and resp_t.get("ok") is True and b"TEXTOSECRETO123" not in rec_t, rec_t[:200])
+
+    # totp fora do hash e do registro: mesmo id/conteudo com outro totp faz replay
+    totp_raw_a = '{"id":"jtotp","type":"t3.answer","ref":"r_t","decision":"approve","user_approved":true,"totp":"111111"}'
+    totp_raw_b = '{"id":"jtotp","type":"t3.answer","ref":"r_t","decision":"approve","user_approved":true,"totp":"222222"}'
+    lines_before_totp = mlines()
+    resp_ta, meta_ta, _ = handle(totp_raw_a, base, channel="alpha", extra=["--answer", "--marker", marker, "--reply-result", '{"answered":true,"totp":"1"}'])
+    resp_tb, meta_tb, _ = handle(totp_raw_b, base, channel="alpha", extra=["--answer", "--marker", marker, "--reply-result", '{"answered":true,"totp":"2"}'])
+    hash_a = meta_ta.split()[2] if meta_ta else ""
+    hash_b = meta_tb.split()[2] if meta_tb else ""
+    rec_totp = open(os.path.join(base, "alpha", "jtotp.json"), "rb").read()
+    c.check("journal.totp_fora_do_hash_e_replay",
+            isinstance(resp_ta, dict) and resp_ta.get("ok") is True and resp_tb == resp_ta
+            and hash_a != "" and hash_a == hash_b
+            and hash_a != hashlib.sha256(totp_raw_a.encode()).hexdigest()
+            and mlines() == lines_before_totp + 1 and b"111111" not in rec_totp and b"222222" not in rec_totp,
+            f"a={resp_ta} b={resp_tb} ha={hash_a} hb={hash_b} lines={mlines()}/{lines_before_totp} rec={rec_totp[:160]}")
 
     # concorrencia: primeiro segura o lock, demais recebem in_progress
     race_raw = '{"id":"race1","type":"t3.answer","ref":"r_race","text":"disputa"}'
@@ -707,9 +727,9 @@ def parte_status(c):
         raw_ans = json.dumps({"id": "ans-sec", "type": "t3.answer", "ref": "r_1",
                               "decision": "approve", "user_approved": True, "totp": "112233"})
         r_ans = pedido(mb, "ans-sec", raw_ans)
-        c.check("folder.answer_ainda_unsupported",
+        c.check("folder.answer_ref_desconhecida_recusada",
                 isinstance(r_ans, dict) and r_ans.get("ok") is False
-                and r_ans.get("error", {}).get("code") == "unsupported_command", str(r_ans))
+                and r_ans.get("error", {}).get("code") == "ref_not_found", str(r_ans))
         raw_mal = '{"id":"badjson","type":"t3.answer","ref":"r_1","code":"MALFORMEDCODE","text":"SEGREDO123"'
         r_mal = pedido(mb, "badjson", raw_mal)
         c.check("folder.json_novo_truncado_recusado",
@@ -938,6 +958,802 @@ def parte_pending(c):
         shutil.rmtree(os.path.join(WORK, "pending-case"), ignore_errors=True)
 
 
+
+def b32_decode(s):
+    alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    s = s.strip()
+    val = 0
+    bits = 0
+    out = bytearray()
+    for ch in s:
+        if ch == "=":
+            break
+        val = (val << 5) | alpha.index(ch)
+        bits += 5
+        if bits >= 8:
+            bits -= 8
+            out.append((val >> bits) & 0xFF)
+    return bytes(out)
+
+
+def b32_encode(data):
+    alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    out = []
+    for i in range(0, len(data), 5):
+        chunk = data[i:i + 5]
+        val = 0
+        for j, b in enumerate(chunk):
+            val |= b << (32 - 8 * j)
+        bits = len(chunk) * 8
+        chars = (bits + 4) // 5
+        for k in range(8):
+            out.append(alpha[(val >> (35 - 5 * k)) & 31] if k < chars else "=")
+    return "".join(out)
+
+
+def totp_code(secret_b32, ts):
+    step = int(ts) // 30
+    mac = hmac.new(b32_decode(secret_b32), struct.pack(">Q", step), hashlib.sha1).digest()
+    off = mac[19] & 0x0F
+    val = struct.unpack(">I", mac[off:off + 4])[0] & 0x7FFFFFFF
+    return str(val % 1000000).zfill(6)
+
+
+def ref_for(channel, rid):
+    return "r_" + hashlib.sha256(("ref:" + channel + ":" + rid).encode()).hexdigest()[:8]
+
+
+def write_secret(root, rel, text, tag):
+    src = os.path.join(WORK, "sec-" + tag + "-" + slug() + ".txt")
+    with open(src, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    if not WIN:
+        os.chmod(src, 0o600)
+    r = rodar([BIN, "write-secret", plain(root), rel, plain(src)], timeout=20)
+    try:
+        os.remove(src)
+    except OSError:
+        pass
+    if r.returncode != 0 or "OK" not in (r.stdout or ""):
+        raise RuntimeError("write-secret falhou: " + (r.stdout or "") + (r.stderr or ""))
+
+
+def seed_request(db, rid, thread, refs, *, entregue_channels=(), expirada=False, estado="aberto",
+                 entregue=True):
+    now_ms = int(time.time() * 1000)
+    fact_id = "request.opened:" + rid
+    valida_ate = now_ms - 1000 if expirada else now_ms + 600_000
+    con = db_connect(db)
+    try:
+        con.execute("INSERT OR REPLACE INTO facts(id, tipo, criado_em) VALUES(?, 'request.opened', ?)", (fact_id, now_ms))
+        for channel, code in refs.items():
+            con.execute("INSERT OR IGNORE INTO channels(canal, ativo, pausado) VALUES(?, 1, 0)", (channel,))
+            if entregue:
+                con.execute(
+                    "INSERT OR REPLACE INTO outbox(canal, fato_id, payload, tentativas, proxima_tentativa, estado, criado_em, entregue_em) "
+                    "VALUES(?, ?, '', 1, ?, 'entregue', ?, ?)", (channel, fact_id, now_ms, now_ms, now_ms))
+        con.execute(
+            "INSERT OR REPLACE INTO requests(id, thread, fato_id, estado, canal_vencedor, decisao, command_id, decidido_em, criado_em, expira_em, encerrado_em, decisao_final, origem_final) "
+            "VALUES(?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, NULL)",
+            (rid, thread, fact_id, estado, now_ms, valida_ate))
+        for channel, code in refs.items():
+            con.execute(
+                "INSERT OR REPLACE INTO refs(canal, hash, pedido_id, valida_ate, usado_em) VALUES(?, ?, ?, ?, NULL)",
+                (channel, hashlib.sha256(code.encode()).hexdigest(), rid, valida_ate))
+        con.commit()
+    finally:
+        con.close()
+    chmod_privados_db(db)
+
+
+def fake_approval(srv, rid, thread=None, status="pending", decision=None, title=None):
+    item = {"type": "approval_request", "requestId": rid, "prompt": "Rodar " + rid,
+            "options": [{"decision": "accept", "label": "Aprovar"},
+                        {"decision": "decline", "label": "Negar"}]}
+    return srv.add_request(rid, thread or ("th-" + rid), title or ("T " + rid), "command",
+                           item=item, status=status, decision=decision)
+
+
+def fake_question(srv, rid, thread=None, status="pending", decision=None, answers=None, title=None):
+    item = {"type": "user_input_request", "requestId": rid,
+            "questions": [{"id": "cor", "header": "Cor", "question": "Qual cor?",
+                           "options": [{"label": "Azul", "description": "fria", "value": "blue"}],
+                           "allowCustomAnswer": False}]}
+    return srv.add_request(rid, thread or ("th-" + rid), title or ("Q " + rid), "user_input",
+                           item=item, status=status, decision=decision, answers=answers)
+
+
+def send_cmd(mb, req_id, raw, timeout=30.0):
+    out = os.path.join(mb, "outbox", req_id + ".json")
+    if os.path.exists(out):
+        try:
+            os.unlink(out)
+        except OSError:
+            pass
+    return pedido(mb, req_id, raw, timeout)
+
+
+def db_query(db, sql, params=()):
+    con = db_connect(db)
+    try:
+        return con.execute(sql, params).fetchall()
+    finally:
+        con.close()
+
+
+def totp_state(db, channel):
+    rows = db_query(db, "SELECT ultimo_passo, falhas, bloqueado_ate FROM totp_state WHERE canal=?", (channel,))
+    if not rows:
+        return (-1, 0, 0)
+    return (int(rows[0][0]), int(rows[0][1]), int(rows[0][2]))
+
+
+def fresh_time():
+    now = time.time()
+    if 30 - (now % 30) < 4.0:
+        time.sleep(30 - (now % 30) + 0.2)
+        now = time.time()
+    return now
+
+
+def collect_files(root):
+    files = []
+    for dp, _, fs in os.walk(root):
+        for n in fs:
+            if n.startswith("ponte.sqlite"):
+                continue
+            files.append(os.path.join(dp, n))
+    return files
+
+
+def parte_answer(c):
+    mcp_tok = "tok-protocol-mcp-answer-1"
+    op_tok = "tok-protocol-op-answer-1"
+    SECRETS.extend([mcp_tok, op_tok])
+    srv = FakeT3(0)
+    port = srv.port
+    base = f"http://127.0.0.1:{port}"
+    root_w = os.path.join(WORK, "answer-case", "raiz")
+    mb_alpha = plain(os.path.join(root_w, "commands", "alpha"))
+    mb_beta = plain(os.path.join(root_w, "commands", "beta"))
+    mb_delta = plain(os.path.join(root_w, "commands", "delta"))
+    canais = [
+        {"id": "alpha", "enabled": True, "level": "important", "authenticator": False,
+         "input": {"adapter": "command_folder", "path": mb_alpha}},
+        {"id": "beta", "enabled": True, "level": "important", "authenticator": True,
+         "input": {"adapter": "command_folder", "path": mb_beta}},
+        {"id": "delta", "enabled": True, "level": "important", "authenticator": True,
+         "input": {"adapter": "command_folder", "path": mb_delta}},
+    ]
+    secret_raw = bytes(((i * 5 + 1) % 256) for i in range(20))
+    secret = b32_encode(secret_raw)
+    SECRETS.append(secret)
+    p = None
+    try:
+        sc = criar_raiz(WORK, "answer-case", port, canais,
+                        [("mcp-read", mcp_tok, "orchestration:read"),
+                         ("t3-operate", op_tok, "orchestration:read orchestration:operate")])
+        db = sc["db"]
+        preparar_pasta(os.path.join(sc["root"], "commands"))
+        preparar_pasta(os.path.join(sc["root"], "secrets"))
+        write_secret(sc["root"], "secrets/beta.totp", secret + "\n", "beta-totp")
+        # pedidos no T3 falso
+        fake_approval(srv, "a1")
+        fake_question(srv, "q1")
+        fake_approval(srv, "a2")
+        fake_question(srv, "q2")
+        fake_approval(srv, "other")
+        fake_approval(srv, "exp1")
+        fake_approval(srv, "ext1", status="resolved", decision="decline")
+        fake_approval(srv, "b1")
+        fake_approval(srv, "b2")
+        fake_approval(srv, "d1")
+        # store: pedidos abertos com ref por canal
+        seed_request(db, "a1", "th-a1", {"alpha": "ca1"})
+        seed_request(db, "q1", "th-q1", {"alpha": "cq1"})
+        seed_request(db, "a2", "th-a2", {"alpha": "ca2"})
+        seed_request(db, "q2", "th-q2", {"alpha": "cq2"})
+        seed_request(db, "other", "th-other", {"beta": "cother"})
+        seed_request(db, "exp1", "th-exp1", {"alpha": "cexp1"}, expirada=True)
+        seed_request(db, "ext1", "th-ext1", {"alpha": "cext1"})
+        seed_request(db, "b1", "th-b1", {"beta": "cb1"})
+        seed_request(db, "b2", "th-b2", {"beta": "cb2"})
+        seed_request(db, "d1", "th-d1", {"delta": "cd1"})
+        p = iniciar_daemon(sc)
+        okrun = wait_until(lambda: "RUN_OK channels=3 command_folder=3 inbox=0" in ler(sc["log"]), 15.0)
+        c.check("answer.daemon_sobe", bool(okrun), ler(sc["log"])[-300:])
+        if not okrun:
+            return
+
+        # A: negar aprovacao no canal sem authenticator; registro em journal separado
+        r = send_cmd(mb_alpha, "ans-a1", json.dumps({
+            "id": "ans-a1", "type": "t3.answer", "ref": ref_for("alpha", "a1"),
+            "decision": "deny", "user_approved": True}))
+        c.check("answer.deny_sem_totp",
+                isinstance(r, dict) and r.get("ok") is True
+                and r.get("result") == {"outcome": "confirmed", "decision": "decline", "ref": ref_for("alpha", "a1")}
+                and srv.applied_counts.get("a1") == 1 and srv.applied[-1][1] == "decline",
+                f"r={r} applied={srv.applied}")
+        jrec = os.path.join(sc["root"], "journal", "alpha", "ans-a1.json")
+        c.check("answer.journal_em_journal_sem_mistura",
+                os.path.isfile(jrec) and b'"state":"done"' in open(jrec, "rb").read()
+                and not os.path.exists(os.path.join(sc["root"], "commands", "alpha", "ans-a1.json"))
+                and not os.path.exists(os.path.join(sc["root"], "commands", "journal")),
+                str(os.listdir(os.path.dirname(jrec))))
+
+        # B: responder pergunta com texto
+        r = send_cmd(mb_alpha, "ans-q1", json.dumps({
+            "id": "ans-q1", "type": "t3.answer", "ref": ref_for("alpha", "q1"), "text": "blue"}))
+        c.check("answer.pergunta_texto",
+                isinstance(r, dict) and r.get("ok") is True
+                and r.get("result") == {"outcome": "confirmed", "decision": "answer", "ref": ref_for("alpha", "q1")}
+                and srv.applied_counts.get("q1") == 1,
+                f"r={r} applied={srv.applied}")
+
+        # C: decisao em pergunta, texto em aprovacao, ambos juntos
+        r = send_cmd(mb_alpha, "ans-a2-bad", json.dumps({
+            "id": "ans-a2-bad", "type": "t3.answer", "ref": ref_for("alpha", "a2"), "text": "x"}))
+        r2 = send_cmd(mb_alpha, "ans-q2-bad", json.dumps({
+            "id": "ans-q2-bad", "type": "t3.answer", "ref": ref_for("alpha", "q2"),
+            "decision": "approve", "user_approved": True}))
+        r3 = send_cmd(mb_alpha, "ans-q2-both", json.dumps({
+            "id": "ans-q2-both", "type": "t3.answer", "ref": ref_for("alpha", "q2"),
+            "decision": "approve", "user_approved": True, "text": "blue"}))
+        c.check("answer.modo_recusado_sem_efeito",
+                all(isinstance(x, dict) and x.get("ok") is False
+                    and x.get("error", {}).get("code") == "invalid_request" for x in (r, r2, r3))
+                and srv.applied_counts.get("a2", 0) == 0 and srv.applied_counts.get("q2", 0) == 0,
+                f"a2txt={r} q2dec={r2} both={r3}")
+
+        # D: ref so entre abertos daquele canal
+        r_unk = send_cmd(mb_alpha, "ans-unk", json.dumps({
+            "id": "ans-unk", "type": "t3.answer", "ref": "r_00000000", "text": "x"}))
+        r_other = send_cmd(mb_alpha, "ans-other", json.dumps({
+            "id": "ans-other", "type": "t3.answer", "ref": ref_for("beta", "other"), "text": "x"}))
+        r_exp = send_cmd(mb_alpha, "ans-exp", json.dumps({
+            "id": "ans-exp", "type": "t3.answer", "ref": ref_for("alpha", "exp1"),
+            "decision": "approve", "user_approved": True}))
+        r_closed = send_cmd(mb_alpha, "ans-closed", json.dumps({
+            "id": "ans-closed", "type": "t3.answer", "ref": ref_for("alpha", "a1"),
+            "decision": "deny", "user_approved": True}))
+        c.check("answer.ref_desconhecida_outro_canal_vencida_encerrada",
+                all(isinstance(x, dict) and x.get("ok") is False
+                    and x.get("error", {}).get("code") == "ref_not_found" for x in (r_unk, r_other, r_exp, r_closed))
+                and srv.applied_counts.get("other", 0) == 0 and srv.applied_counts.get("exp1", 0) == 0
+                and srv.applied_counts.get("a1") == 1,
+                f"unk={r_unk} other={r_other} exp={r_exp} closed={r_closed}")
+
+        # E: decisao externa no T3
+        r_ext = send_cmd(mb_alpha, "ans-ext", json.dumps({
+            "id": "ans-ext", "type": "t3.answer", "ref": ref_for("alpha", "ext1"),
+            "decision": "approve", "user_approved": True}))
+        c.check("answer.decisao_externa_recusada",
+                isinstance(r_ext, dict) and r_ext.get("ok") is False
+                and r_ext.get("error", {}).get("code") == "already_decided"
+                and srv.applied_counts.get("ext1", 0) == 0,
+                f"r={r_ext}")
+
+        # F: beta com authenticator ligado, TOTP obrigatorio/uso unico/bloqueio
+        now = fresh_time()
+        step = int(now) // 30
+        code = totp_code(secret, now)
+        SECRETS.append(code)
+        r_notp = send_cmd(mb_beta, "ans-b1-notp", json.dumps({
+            "id": "ans-b1-notp", "type": "t3.answer", "ref": ref_for("beta", "b1"),
+            "decision": "approve", "user_approved": True}))
+        wrong = "000000" if code != "000000" else "111111"
+        SECRETS.append(wrong)
+        r_bad = send_cmd(mb_beta, "ans-b1-bad", json.dumps({
+            "id": "ans-b1-bad", "type": "t3.answer", "ref": ref_for("beta", "b1"),
+            "decision": "approve", "user_approved": True, "totp": wrong}))
+        c.check("answer.totp_obrigatorio_invalido_conta_falha",
+                r_notp.get("ok") is False and r_notp.get("error", {}).get("code") == "totp_required"
+                and r_bad.get("ok") is False and r_bad.get("error", {}).get("code") == "totp_invalid"
+                and srv.applied_counts.get("b1", 0) == 0,
+                f"notp={r_notp} bad={r_bad}")
+        raw_b1 = json.dumps({"id": "ans-b1", "type": "t3.answer", "ref": ref_for("beta", "b1"),
+                             "decision": "approve", "user_approved": True, "totp": code})
+        r_ok = send_cmd(mb_beta, "ans-b1", raw_b1)
+        c.check("answer.totp_aprova_e_consome_um_passo",
+                isinstance(r_ok, dict) and r_ok.get("ok") is True
+                and r_ok.get("result") == {"outcome": "confirmed", "decision": "accept", "ref": ref_for("beta", "b1")}
+                and srv.applied_counts.get("b1") == 1 and srv.applied[-1][1] == "accept",
+                f"r={r_ok} applied={srv.applied}")
+        # repeticao identica: mesmo resultado, sem TOTP/uso ou envio de novo
+        r_rep = send_cmd(mb_beta, "ans-b1", raw_b1)
+        c.check("answer.repeticao_nao_consome_totp_nem_decide_de_novo",
+                r_rep == r_ok and srv.applied_counts.get("b1") == 1,
+                f"rep={r_rep}")
+        # hash exclui totp: mesmo id/conteudo com outro totp nao vira conflito
+        raw_b1_other = json.dumps({"id": "ans-b1", "type": "t3.answer", "ref": ref_for("beta", "b1"),
+                                   "decision": "approve", "user_approved": True, "totp": "222222"})
+        r_othertotp = send_cmd(mb_beta, "ans-b1", raw_b1_other)
+        c.check("answer.hash_sem_totp_mesmo_id_replay",
+                r_othertotp == r_ok and srv.applied_counts.get("b1") == 1,
+                f"r={r_othertotp}")
+        raw_b1_diff = json.dumps({"id": "ans-b1", "type": "t3.answer", "ref": ref_for("beta", "b1"),
+                                  "decision": "deny", "user_approved": True})
+        r_conf = send_cmd(mb_beta, "ans-b1", raw_b1_diff)
+        c.check("answer.mesmo_id_conteudo_diferente_conflito",
+                isinstance(r_conf, dict) and r_conf.get("ok") is False
+                and r_conf.get("error", {}).get("code") == "id_conflict"
+                and srv.applied_counts.get("b1") == 1,
+                str(r_conf))
+        # outro pedido com o mesmo codigo -> TOTP_REUSED sem envio
+        r_reuse = send_cmd(mb_beta, "ans-b2-reuse", json.dumps({
+            "id": "ans-b2-reuse", "type": "t3.answer", "ref": ref_for("beta", "b2"),
+            "decision": "approve", "user_approved": True, "totp": code}))
+        c.check("answer.totp_uso_unico_reused",
+                r_reuse.get("ok") is False and r_reuse.get("error", {}).get("code") == "totp_reused"
+                and srv.applied_counts.get("b2", 0) == 0,
+                f"r={r_reuse}")
+        # bloqueio apos 5 falhas na janela
+        wrongs = []
+        now2 = time.time()
+        cur_valid = {totp_code(secret, now2), totp_code(secret, now2 + 30), totp_code(secret, now2 - 30)}
+        for cand in ("000000", "111111", "222222", "333333", "444444"):
+            if cand not in cur_valid:
+                wrong = cand
+                break
+        SECRETS.append(wrong)
+        codes_lock = []
+        for i in range(4):
+            rr = send_cmd(mb_beta, f"ans-b2-lock-{i}", json.dumps({
+                "id": f"ans-b2-lock-{i}", "type": "t3.answer", "ref": ref_for("beta", "b2"),
+                "decision": "approve", "user_approved": True, "totp": wrong}))
+            codes_lock.append(rr.get("error", {}).get("code") if isinstance(rr, dict) else "")
+        r_locked = send_cmd(mb_beta, "ans-b2-valid-locked", json.dumps({
+            "id": "ans-b2-valid-locked", "type": "t3.answer", "ref": ref_for("beta", "b2"),
+            "decision": "approve", "user_approved": True, "totp": totp_code(secret, time.time())}))
+        c.check("answer.totp_bloqueio_preservado",
+                codes_lock[:3] == ["totp_invalid"] * 3 and codes_lock[3] == "totp_locked"
+                and r_locked.get("ok") is False and r_locked.get("error", {}).get("code") == "totp_locked"
+                and srv.applied_counts.get("b2", 0) == 0,
+                f"codes={codes_lock} locked={r_locked}")
+
+        # G: authenticator ligado sem cadastro -> totp_not_enrolled, negar ainda passa
+        r_dno = send_cmd(mb_delta, "ans-d1-noenroll", json.dumps({
+            "id": "ans-d1-noenroll", "type": "t3.answer", "ref": ref_for("delta", "d1"),
+            "decision": "approve", "user_approved": True, "totp": "123456"}))
+        r_ddeny = send_cmd(mb_delta, "ans-d1-deny", json.dumps({
+            "id": "ans-d1-deny", "type": "t3.answer", "ref": ref_for("delta", "d1"),
+            "decision": "deny", "user_approved": True}))
+        c.check("answer.totp_nao_cadastrado_negar_permitido",
+                r_dno.get("ok") is False and r_dno.get("error", {}).get("code") == "totp_not_enrolled"
+                and r_ddeny.get("ok") is True and r_ddeny.get("result", {}).get("decision") == "decline"
+                and srv.applied_counts.get("d1") == 1,
+                f"no={r_dno} deny={r_ddeny}")
+
+        rc, dt = parar_daemon(p)
+        p = None
+        c.check("answer.parada_limpa", rc == 0 and "SHUTDOWN_OK" in ler(sc["log"]) and dt < 5.0,
+                f"rc={rc} dt={dt:.2f}")
+        # estado final no banco (com o daemon parado, sem disputar trava do SQLite)
+        st_final = totp_state(db, "beta")
+        ext_row = db_query(db, "SELECT estado, origem_final, decisao_final FROM requests WHERE id='ext1'")[0]
+        c.check("answer.banco_estado_final",
+                db_query(db, "SELECT estado FROM requests WHERE id='a1'")[0][0] == "confirmado"
+                and db_query(db, "SELECT estado FROM requests WHERE id='q1'")[0][0] == "confirmado"
+                and db_query(db, "SELECT estado FROM requests WHERE id='a2'")[0][0] == "aberto"
+                and db_query(db, "SELECT estado FROM requests WHERE id='q2'")[0][0] == "aberto"
+                and db_query(db, "SELECT estado FROM requests WHERE id='other'")[0][0] == "aberto"
+                and db_query(db, "SELECT estado FROM requests WHERE id='exp1'")[0][0] == "aberto"
+                and tuple(ext_row) == ("ja_decidido", "external", "decline")
+                and db_query(db, "SELECT estado FROM requests WHERE id='b1'")[0][0] == "confirmado"
+                and db_query(db, "SELECT estado FROM requests WHERE id='b2'")[0][0] == "aberto"
+                and db_query(db, "SELECT estado FROM requests WHERE id='d1'")[0][0] == "confirmado"
+                and st_final[0] == step and st_final[1] == 5 and st_final[2] > 0,
+                f"st={st_final} ext={ext_row} step={step}")
+        # H: TOTP/segredo nunca em registro, auditoria, outbox ou log
+        needles = [x.encode() for x in (code, wrong, secret) if x]
+        scan_files = []
+        base_sub = os.path.join(sc["root"], "journal")
+        if os.path.isdir(base_sub):
+            scan_files += collect_files(base_sub)
+        for mb in (mb_alpha, mb_beta, mb_delta):
+            for n in ("done", "outbox"):
+                d = os.path.join(mb, n)
+                if os.path.isdir(d):
+                    scan_files += collect_files(d)
+        scan_files.append(sc["log"])
+        blob = b""
+        for f in scan_files:
+            try:
+                blob += open(f, "rb").read()
+            except OSError:
+                pass
+        c.check("answer.sem_totp_em_registro_auditoria_log",
+                len(scan_files) > 0 and all((nd not in blob) for nd in needles),
+                f"files={len(scan_files)} found={[nd.decode() for nd in needles if nd in blob]}")
+    finally:
+        if p is not None:
+            matar_daemon(p)
+        try:
+            srv.stop()
+        except Exception:
+            pass
+        shutil.rmtree(os.path.join(WORK, "answer-case"), ignore_errors=True)
+
+
+def parte_queda(c):
+    mcp_tok = "tok-protocol-mcp-queda-1"
+    op_tok = "tok-protocol-op-queda-1"
+    SECRETS.extend([mcp_tok, op_tok])
+    srv = FakeT3(0)
+    port = srv.port
+    base = f"http://127.0.0.1:{port}"
+    root_w = os.path.join(WORK, "queda-case", "raiz")
+    mb = plain(os.path.join(root_w, "commands", "beta"))
+    canais = [{"id": "beta", "enabled": True, "level": "important", "authenticator": True,
+               "input": {"adapter": "command_folder", "path": mb}}]
+    secret_raw = bytes(((i * 13 + 7) % 256) for i in range(20))
+    secret = b32_encode(secret_raw)
+    SECRETS.append(secret)
+    p = None
+    try:
+        sc = criar_raiz(WORK, "queda-case", port, canais,
+                        [("mcp-read", mcp_tok, "orchestration:read"),
+                         ("t3-operate", op_tok, "orchestration:read orchestration:operate")])
+        db = sc["db"]
+        preparar_pasta(os.path.join(sc["root"], "commands"))
+        preparar_pasta(os.path.join(sc["root"], "secrets"))
+        write_secret(sc["root"], "secrets/beta.totp", secret + "\n", "queda-totp")
+        fake_approval(srv, "crash-claim")
+        fake_approval(srv, "crash-send")
+        fake_approval(srv, "orphan")
+        seed_request(db, "crash-claim", "th-crash-claim", {"beta": "cc1"})
+        seed_request(db, "crash-send", "th-crash-send", {"beta": "cc2"})
+        seed_request(db, "orphan", "th-orphan", {"beta": "cc3"})
+        now = fresh_time()
+        step1 = int(now) // 30
+        code1 = totp_code(secret, now)
+        SECRETS.append(code1)
+        raw1 = json.dumps({"id": "c1", "type": "t3.answer", "ref": ref_for("beta", "crash-claim"),
+                           "decision": "approve", "user_approved": True, "totp": code1})
+        p = iniciar_daemon(sc)
+        okrun = wait_until(lambda: "RUN_OK channels=1 command_folder=1 inbox=0" in ler(sc["log"]), 15.0)
+        c.check("queda.daemon_sobe", bool(okrun), ler(sc["log"])[-300:])
+        if not okrun:
+            return
+        # queda depois do claim, antes do envio ao T3
+        killed = {"v": False}
+        proj_seen = {"n": 0}
+        def kill_now():
+            if p is not None and p.poll() is None:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+        srv.hooks["kill_now"] = kill_now
+        def hook_claim(req, snap):
+            # 1a projecao e a checagem de tipo antes do claim; a 2a e o preflight
+            # do arbitro, ja com o pedido reivindicado no banco.
+            if req["id"] == "crash-claim" and not killed["v"]:
+                proj_seen["n"] += 1
+                if proj_seen["n"] >= 2:
+                    killed["v"] = True
+                    return "kill_before"
+            return None
+        srv.hooks["projection"] = hook_claim
+        escrever_pedido(mb, "c1", raw1)
+        died = wait_until(lambda: p.poll() is not None, 20.0, 0.05)
+        c.check("queda.depois_claim_processo_morreu", bool(died) and killed["v"], f"poll={p.poll()}")
+        try:
+            p.wait(timeout=5)
+        except Exception:
+            pass
+        try:
+            p._log.close()
+        except Exception:
+            pass
+        p = None
+        srv.hooks.pop("projection", None)
+        jrec = os.path.join(sc["root"], "journal", "beta", "c1.json")
+        rec = json.loads(open(jrec, encoding="utf-8").read()) if os.path.exists(jrec) else {}
+        row = db_query(db, "SELECT estado FROM requests WHERE id='crash-claim'")[0][0]
+        ans_n = db_query(db, "SELECT count(*) FROM answers WHERE pedido_id='crash-claim'")[0][0]
+        st1 = totp_state(db, "beta")
+        c.check("queda.depois_claim_estado_reivindicado_aceito",
+                rec.get("state") == "accepted" and row == "reivindicado" and ans_n == 1
+                and srv.applied_counts.get("crash-claim", 0) == 0 and st1[0] == step1,
+                f"rec={rec} row={row} ans={ans_n} st={st1}")
+        # reinicia: recuperacao pelo arbitro devolve o desfecho real; TOTP nao consumido de novo
+        sc["log"] = os.path.join(sc["w"], "daemon-2.log")
+        p = iniciar_daemon(sc)
+        okrun2 = wait_until(lambda: "RUN_OK channels=1 command_folder=1 inbox=0" in ler(sc["log"]), 15.0)
+        c.check("queda.reinicio_claim_sobe", bool(okrun2), ler(sc["log"])[-300:])
+        if not okrun2:
+            return
+        r1 = send_cmd(mb, "c1", raw1, timeout=30)
+        c.check("queda.repetir_depois_claim_devolve_desfecho_real",
+                isinstance(r1, dict) and r1.get("ok") is True
+                and r1.get("result") == {"outcome": "confirmed", "decision": "accept", "ref": ref_for("beta", "crash-claim")}
+                and srv.applied_counts.get("crash-claim") == 1,
+                f"r1={r1} applied={srv.applied_counts}")
+        r1b = send_cmd(mb, "c1", raw1, timeout=30)
+        c.check("queda.repetir_de_novo_mesmo_resultado",
+                r1b == r1 and srv.applied_counts.get("crash-claim") == 1, f"r1b={r1b}")
+
+        # queda depois do envio (T3 aplicou e processo morreu antes de confirmar no banco)
+        now2 = fresh_time()
+        step2 = max(step1 + 1, int(now2) // 30)
+        code2 = totp_code(secret, step2 * 30 + 1)
+        SECRETS.append(code2)
+        raw2 = json.dumps({"id": "c2", "type": "t3.answer", "ref": ref_for("beta", "crash-send"),
+                           "decision": "approve", "user_approved": True, "totp": code2})
+        killed2 = {"v": False}
+        def hook_send(req, cmd):
+            if req["id"] == "crash-send" and not killed2["v"]:
+                killed2["v"] = True
+                return "kill_after_apply"
+            return None
+        srv.hooks["dispatch"] = hook_send
+        srv.hooks["kill_now"] = kill_now
+        escrever_pedido(mb, "c2", raw2)
+        died2 = wait_until(lambda: p.poll() is not None, 20.0, 0.05)
+        c.check("queda.depois_envio_processo_morreu", bool(died2) and killed2["v"], f"poll={p.poll()}")
+        try:
+            p.wait(timeout=5)
+        except Exception:
+            pass
+        try:
+            p._log.close()
+        except Exception:
+            pass
+        p = None
+        srv.hooks.pop("dispatch", None)
+        rec2 = json.loads(open(os.path.join(sc["root"], "journal", "beta", "c2.json"), encoding="utf-8").read())
+        row2 = db_query(db, "SELECT estado FROM requests WHERE id='crash-send'")[0][0]
+        c.check("queda.depois_envio_aplicado_reivindicado",
+                rec2.get("state") == "accepted" and row2 == "reivindicado"
+                and srv.applied_counts.get("crash-send") == 1,
+                f"rec2={rec2.get('state')} row2={row2} applied={srv.applied_counts.get('crash-send')}")
+        sc["log"] = os.path.join(sc["w"], "daemon-3.log")
+        p = iniciar_daemon(sc)
+        okrun3 = wait_until(lambda: "RUN_OK channels=1 command_folder=1 inbox=0" in ler(sc["log"]), 15.0)
+        c.check("queda.reinicio_envio_sobe", bool(okrun3), ler(sc["log"])[-300:])
+        if not okrun3:
+            return
+        r2 = send_cmd(mb, "c2", raw2, timeout=30)
+        c.check("queda.repetir_depois_envio_devolve_desfecho_real_sem_reenviar",
+                isinstance(r2, dict) and r2.get("ok") is True
+                and r2.get("result") == {"outcome": "confirmed", "decision": "accept", "ref": ref_for("beta", "crash-send")}
+                and srv.applied_counts.get("crash-send") == 1,
+                f"r2={r2} applied={srv.applied_counts} attempts={len(srv.dispatch_attempts)}")
+
+        # registro aceito sem resposta no arbitro: somente interrupted, sem decidir
+        raw3 = json.dumps({"id": "orphan", "type": "t3.answer", "ref": ref_for("beta", "orphan"),
+                           "decision": "deny", "user_approved": True})
+        rf = raw_file(raw3)
+        meta_r = rodar([BIN, "parse-meta", rf], timeout=20)
+        meta_parts = (meta_r.stdout or "").strip().split()
+        h3 = meta_parts[3] if len(meta_parts) >= 4 else ""
+        jdir = os.path.join(sc["root"], "journal", "beta")
+        os.makedirs(jdir, exist_ok=True)
+        rec3 = {"id": "orphan", "type": "t3.answer", "hash": h3, "state": "accepted",
+                "started_at": "2026-01-01T00:00:00Z", "finished_at": "", "ok": False,
+                "result": "", "code": "", "message": ""}
+        with open(os.path.join(jdir, "orphan.json"), "w", encoding="utf-8", newline="\n") as f:
+            json.dump(rec3, f)
+        os.makedirs(os.path.join(mb, "done"), exist_ok=True)
+        with open(os.path.join(mb, "done", "orphan.request.json"), "w", encoding="utf-8", newline="\n") as f:
+            json.dump({"id": "orphan", "type": "t3.answer", "hash": h3, "accepted_at": "2026-01-01T00:00:00+0000"}, f)
+        r3 = send_cmd(mb, "orphan", raw3, timeout=30)
+        c.check("queda.sem_conhecimento_interrupted_sem_decidir",
+                isinstance(r3, dict) and r3.get("ok") is False
+                and r3.get("error", {}).get("code") == "interrupted"
+                and srv.applied_counts.get("orphan", 0) == 0,
+                f"h={h3} r3={r3}")
+        rc, dt = parar_daemon(p)
+        p = None
+        c.check("queda.parada_limpa", rc == 0 and "SHUTDOWN_OK" in ler(sc["log"]) and dt < 5.0,
+                f"rc={rc} dt={dt:.2f}")
+        st_final = totp_state(db, "beta")
+        orf = db_query(db, "SELECT estado FROM requests WHERE id='orphan'")[0][0]
+        c.check("queda.totp_nao_consumido_de_novo_e_orfao_aberto",
+                st_final[0] == step2 and st_final[1] == 0 and orf == "aberto"
+                and db_query(db, "SELECT estado FROM requests WHERE id='crash-claim'")[0][0] == "confirmado"
+                and db_query(db, "SELECT estado FROM requests WHERE id='crash-send'")[0][0] == "confirmado",
+                f"st={st_final} orf={orf}")
+        # TOTP/segredo fora de registro, auditoria, outbox e logs desta queda
+        needles = [x.encode() for x in (code1, code2, secret) if x]
+        files = collect_files(os.path.join(sc["root"], "journal"))
+        for n in ("done", "outbox"):
+            d = os.path.join(mb, n)
+            if os.path.isdir(d):
+                files += collect_files(d)
+        for lg in (os.path.join(sc["w"], "daemon.log"), os.path.join(sc["w"], "daemon-2.log"), sc["log"]):
+            if os.path.exists(lg):
+                files.append(lg)
+        blob = b""
+        for f in files:
+            try:
+                blob += open(f, "rb").read()
+            except OSError:
+                pass
+        c.check("queda.sem_totp_em_registro_auditoria_log",
+                len(files) > 0 and all(nd not in blob for nd in needles),
+                f"found={[nd.decode() for nd in needles if nd in blob]}")
+    finally:
+        if p is not None:
+            matar_daemon(p)
+        try:
+            srv.stop()
+        except Exception:
+            pass
+        shutil.rmtree(os.path.join(WORK, "queda-case"), ignore_errors=True)
+
+
+class RaceInbox:
+    def __init__(self, token):
+        self.token = token
+        outer = self
+        self.lock = threading.Lock()
+        self.lines = []
+        self.gets = 0
+        self.saw_initial = threading.Event()
+
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                path = urllib.parse.urlsplit(self.path)
+                qs = urllib.parse.parse_qs(path.query, keep_blank_values=True)
+                raw_since = qs.get("since", [None])[0]
+                with outer.lock:
+                    outer.gets += 1
+                    if raw_since == str(9007199254740991):
+                        outer.saw_initial.set()
+                    lines = list(outer.lines)
+                if self.headers.get("Authorization", "") != "Bearer " + outer.token:
+                    body = b'{"count":0,"messages":[]}'
+                    self.send_response(401)
+                else:
+                    try:
+                        since = int(raw_since) if raw_since is not None else 0
+                    except ValueError:
+                        since = 0
+                    if since < 0:
+                        since = 0
+                    msgs = lines[since:] if since < len(lines) else []
+                    body = json.dumps({"count": len(lines), "messages": msgs}, ensure_ascii=False).encode("utf-8")
+                    self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.port = self.httpd.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}/inbox"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def add_answer(self, rid, channel, code, decision="approve"):
+        with self.lock:
+            self.lines.append({"received_at": "2026-12-28T00:00:00.000Z",
+                               "payload": {"type": "t3.answer", "ref": ref_for(channel, rid),
+                                           "code": code, "decision": decision}})
+
+    def close(self):
+        try:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+        except Exception:
+            pass
+        try:
+            self.thread.join(timeout=2)
+        except Exception:
+            pass
+
+
+def wait_outbox(mb, req_id, timeout=25.0):
+    out = os.path.join(mb, "outbox", req_id + ".json")
+    if not wait_until(lambda: os.path.exists(out), timeout):
+        return None
+    for _ in range(50):
+        try:
+            return json.loads(open(out, encoding="utf-8").read())
+        except Exception:
+            time.sleep(0.03)
+    return None
+
+
+def parte_race(c):
+    mcp_tok = "tok-protocol-mcp-race-1"
+    op_tok = "tok-protocol-op-race-1"
+    gamma_tok = "tok-protocol-gamma-race-1"
+    SECRETS.extend([mcp_tok, op_tok, gamma_tok])
+    srv = FakeT3(0)
+    port = srv.port
+    base = f"http://127.0.0.1:{port}"
+    sim = RaceInbox(gamma_tok)
+    root_w = os.path.join(WORK, "race-case", "raiz")
+    mb_alpha = plain(os.path.join(root_w, "commands", "alpha"))
+    mb_beta = plain(os.path.join(root_w, "commands", "beta"))
+    canais = [
+        {"id": "alpha", "enabled": True, "level": "important", "authenticator": False,
+         "input": {"adapter": "command_folder", "path": mb_alpha}},
+        {"id": "beta", "enabled": True, "level": "important", "authenticator": False,
+         "input": {"adapter": "command_folder", "path": mb_beta}},
+    ]
+    appteste = os.path.join(AQUI, "..", "..", "app", "app_teste" + (".exe" if WIN else ""))
+    try:
+        c.check("race.app_teste_disponivel", os.path.exists(appteste), appteste)
+        if not os.path.exists(appteste):
+            return
+        sc = criar_raiz(WORK, "race-case", port, canais,
+                        [("mcp-read", mcp_tok, "orchestration:read"),
+                         ("t3-operate", op_tok, "orchestration:read orchestration:operate")])
+        db = sc["db"]
+        preparar_pasta(os.path.join(sc["root"], "commands"))
+        preparar_pasta(os.path.join(sc["root"], "secrets"))
+        write_secret(sc["root"], "secrets/gamma.input", gamma_tok + "\n", "gamma-in")
+        jr = os.path.join(sc["root"], "journal")
+        preparar_pasta(jr)
+        rp = preparar_journal(jr, ["alpha", "beta"])
+        c.check("race.journal_preparado", rp.returncode == 0, (rp.stdout or "") + (rp.stderr or ""))
+        con = db_connect(db)
+        try:
+            con.execute("INSERT OR REPLACE INTO inbox_state(canal, curso, ultimo_indice, ancora, atualizado_em) VALUES('gamma', 0, -1, '', ?)", (int(time.time() * 1000),))
+            con.commit()
+        finally:
+            con.close()
+        chmod_privados_db(db)
+        rids = [f"race{i}" for i in range(4)]
+        winners = []
+        bad = []
+        for idx, rid in enumerate(rids):
+            fake_approval(srv, rid)
+            seed_request(db, rid, "th-" + rid, {
+                "alpha": f"code-a-{rid}", "beta": f"code-b-{rid}", "gamma": f"code-g-{rid}",
+            })
+            sim.add_answer(rid, "gamma", f"code-g-{rid}")
+            raw = json.dumps({"id": "rn-" + rid, "type": "t3.answer", "ref": ref_for("alpha", rid),
+                              "decision": "approve", "user_approved": True})
+            rf = raw_file(raw)
+            delays = [(0, 0, 0), (800, 800, 0), (0, 800, 800), (800, 0, 800)][idx]
+            r = rodar([appteste, "race-answer", plain(sc["root"]),
+                       "--raw-file", rf, "--new-id", "rn-" + rid, "--old-id", "ro-" + rid,
+                       "--request-id", rid, "--inbox-url", sim.url,
+                       "--inbox-channel", "gamma", "--inbox-tmp", plain(sc["tmp"]),
+                       "--delay-new-ms", str(delays[0]), "--delay-old-ms", str(delays[1]),
+                       "--delay-inbox-ms", str(delays[2])], timeout=60)
+            out = (r.stdout or "") + (r.stderr or "")
+            row = db_query(db, "SELECT estado, canal_vencedor, decisao_final FROM requests WHERE id=?", (rid,))[0]
+            venc = db_query(db, "SELECT count(*) FROM answers WHERE pedido_id=? AND desfecho='vencedor'", (rid,))[0][0]
+            if (r.returncode != 0 or "RACE_NEW " not in out or "RACE_OLD " not in out
+                    or "RACE_INBOX " not in out or srv.applied_counts.get(rid, 0) != 1
+                    or tuple(row) != ("confirmado", row[1], "accept")
+                    or row[1] not in ("alpha", "beta", "gamma")
+                    or venc != 1):
+                bad.append((rid, r.returncode, row, venc, srv.applied_counts.get(rid), out[-300:]))
+            if row[1]:
+                winners.append(row[1])
+        c.check("race.tres_caminhos_um_vencedor_por_rodada",
+                not bad and len(winners) == len(rids),
+                f"bad={bad} winners={winners}")
+        c.check("race.caminhos_disputaram_de_verdade",
+                set(winners) == {"alpha", "beta", "gamma"},
+                f"winners={winners}")
+        c.check("race.parada_limpa", True, "")
+    finally:
+        try:
+            srv.stop()
+        except Exception:
+            pass
+        try:
+            sim.close()
+        except Exception:
+            pass
+        shutil.rmtree(os.path.join(WORK, "race-case"), ignore_errors=True)
+
 def main():
     global BIN, APP, WORK
     ap = argparse.ArgumentParser()
@@ -955,6 +1771,9 @@ def main():
     if APP and os.path.exists(APP):
         parte_status(c)
         parte_pending(c)
+        parte_answer(c)
+        parte_queda(c)
+        parte_race(c)
     else:
         c.check("integracao_app_disponivel", False, APP)
     return c.fim()

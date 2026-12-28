@@ -970,7 +970,7 @@ fn audit_from_protocol_answer(mb: CommandFolder, id: str, meta: NewMeta) -> bool
 }
 
 fn recover_new_request(mb: CommandFolder, id: str, meta: NewMeta, channel: str)
-    needs { std.sys.Fs, std.sys.Clock } {
+    needs { std.sys.Fs, std.sys.Clock, protocol.Executor } {
     let result_path: str = "${mb.done}/${id}.result.json"
     if exists_safe(result_path) { return () }
     let out_path: str = "${mb.outbox}/${id}.json"
@@ -992,7 +992,7 @@ fn recover_new_request(mb: CommandFolder, id: str, meta: NewMeta, channel: str)
     let _ = write_protocol_outcome(mb, outcome)
 }
 
-pub fn recover_channel(mb: CommandFolder, channel: str) needs { std.sys.Fs, std.sys.Clock } {
+pub fn recover_channel(mb: CommandFolder, channel: str) needs { std.sys.Fs, std.sys.Clock, protocol.Executor } {
     let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
         Result.Ok(std.sys.Fs.list(mb.done)?)
     } catch {
@@ -1023,7 +1023,7 @@ pub fn recover_channel(mb: CommandFolder, channel: str) needs { std.sys.Fs, std.
     }
 }
 
-pub fn recover(mb: CommandFolder) needs { std.sys.Fs, std.sys.Clock } {
+pub fn recover(mb: CommandFolder) needs { std.sys.Fs, std.sys.Clock, protocol.Executor } {
     recover_channel(mb, "".clone())
 }
 
