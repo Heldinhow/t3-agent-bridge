@@ -718,17 +718,29 @@ fn write_protocol_outcome(mb: CommandFolder, outcome: protocol.Outcome) -> bool
     true
 }
 
-fn accept_new_json(mb: CommandFolder, name: str, stem: str, raw_slice: [u8]) -> Option<Accepted>
+fn is_effect_kind(kind: str) -> bool {
+    kind == "t3.answer" || kind == "t3.start" || kind == "t3.send"
+}
+
+fn is_read_kind(kind: str) -> bool {
+    kind == "t3.status" || kind == "t3.pending"
+}
+
+fn accept_new_json(mb: CommandFolder, name: str, stem: str, raw_slice: [u8], age_ns: i64) -> Option<Accepted>
     needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let record: str = "${mb.done}/${stem}.request.json"
     let inbox_path: str = "${mb.inbox}/${name}"
+    let record_exists: bool = exists_safe(record.clone())
+    let meta_opt: Option<NewMeta> = if record_exists { read_new_meta(record.clone()) } else { Option.None }
     let parsed: Result<protocol.Command, protocol.Failure> = protocol.parse(raw_slice)
     match parsed {
         Result.Ok(cmd) => {
-            if !exists_safe(record.clone()) {
-                if !write_new_meta(mb.clone(), stem.clone(), cmd.kind.clone(), cmd.hash.clone()) { return Option.None }
-            }
             if cmd.id != stem {
+                if record_exists {
+                    let _ = set_aside(mb, name)
+                    return Option.None
+                }
+                if !write_new_meta(mb.clone(), stem.clone(), cmd.kind.clone(), cmd.hash.clone()) { return Option.None }
                 if !unlink_raw(inbox_path) { return Option.None }
                 let response: str = protocol.error_response(stem.clone(), "invalid_request".clone(), "id must match the file name".clone())
                 let outcome: protocol.Outcome = protocol.Outcome {
@@ -737,6 +749,20 @@ fn accept_new_json(mb: CommandFolder, name: str, stem: str, raw_slice: [u8]) -> 
                 }
                 let _ = write_protocol_outcome(mb, outcome)
                 return Option.None
+            }
+            if record_exists {
+                let compatible: bool = match meta_opt {
+                    Option.Some(m) => (m.kind == cmd.kind && m.hash == cmd.hash)
+                        || (is_read_kind(m.kind.clone()) && is_read_kind(cmd.kind.clone()))
+                        || (is_effect_kind(m.kind.clone()) && is_effect_kind(cmd.kind.clone())),
+                    Option.None => false,
+                };
+                if !compatible {
+                    let _ = set_aside(mb, name)
+                    return Option.None
+                }
+            } else {
+                if !write_new_meta(mb.clone(), stem.clone(), cmd.kind.clone(), cmd.hash.clone()) { return Option.None }
             }
             if !unlink_raw(inbox_path) { return Option.None }
             let buf: Vec<u8> = Vec.with_capacity(raw_slice.len)
@@ -747,16 +773,22 @@ fn accept_new_json(mb: CommandFolder, name: str, stem: str, raw_slice: [u8]) -> 
             })
         },
         Result.Err(f) => {
+            if f.code == "invalid_json" && age_ns >= 0i64
+                && age_ns < mb.opts.partial_write_grace_ms.to_i64() * 1_000_000i64 {
+                return Option.None
+            }
+            if record_exists {
+                let _ = set_aside(mb, name)
+                return Option.None
+            }
             let kind: str = protocol.type_hint(raw_slice)
             let hash: str = protocol.sha256_hex(raw_slice)
-            if !exists_safe(record.clone()) {
-                let _ = write_new_meta(mb.clone(), stem.clone(), kind.clone(), hash.clone())
-            }
+            let _ = write_new_meta(mb.clone(), stem.clone(), kind.clone(), hash.clone())
             if !unlink_raw(inbox_path) { return Option.None }
             let response: str = protocol.error_response(stem.clone(), f.code.clone(), f.message.clone())
             let outcome: protocol.Outcome = protocol.Outcome {
                 id: stem.clone(), kind: kind, hash: hash, response: response, ok: false, parsed: false,
-            }
+            };
             let _ = write_protocol_outcome(mb, outcome)
             Option.None
         },
@@ -791,7 +823,7 @@ fn accept_path_ch(mb: CommandFolder, name: str) -> Option<Accepted>
                 return Option.None
             }
             if is_new {
-                return accept_new_json(mb, name, stem, raw_slice)
+                return accept_new_json(mb, name, stem, raw_slice, age_ns)
             }
             let pr: Result<Accepted, RequestError> = parse_request_bytes_ch(raw_slice, stem)
             match pr {

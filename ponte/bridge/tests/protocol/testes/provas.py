@@ -700,6 +700,108 @@ def parte_status(c):
                 str(r_old))
         req_audit = open(os.path.join(mb, "done", "old1.request.json"), "rb").read()
         c.check("folder.argv_antigo_pedido_cru", req_audit == raw_old, repr(req_audit[:120]))
+
+        # id reaproveitado: argv antigo ja processado -> JSON novo vai para rejected sem tocar em nada
+        reuse_id = "reuse-old-new"
+        r_old = pedido(mb, reuse_id, json.dumps({"id": reuse_id, "argv": ["bridge-ping"]}))
+        out_path = os.path.join(mb, "outbox", reuse_id + ".json")
+        audit_path = os.path.join(mb, "done", reuse_id + ".result.json")
+        req_path = os.path.join(mb, "done", reuse_id + ".request.json")
+        out_before = open(out_path, "rb").read()
+        audit_before = open(audit_path, "rb").read()
+        req_before = open(req_path, "rb").read()
+        rej_before = [x for x in os.listdir(os.path.join(mb, "done")) if x.startswith("rejected-")]
+        escrever_pedido(mb, reuse_id, json.dumps({"id": reuse_id, "type": "t3.status"}))
+        gone_reuse = wait_until(lambda: not os.path.exists(os.path.join(mb, "inbox", reuse_id + ".json")), 8.0)
+        rej_after = [x for x in os.listdir(os.path.join(mb, "done")) if x.startswith("rejected-")]
+        c.check("folder.id_reaproveitado_argv_para_json_rejected",
+                isinstance(r_old, dict) and r_old.get("ok") is True and gone_reuse
+                and open(out_path, "rb").read() == out_before
+                and open(audit_path, "rb").read() == audit_before
+                and open(req_path, "rb").read() == req_before
+                and len(rej_after) == len(rej_before) + 1,
+                f"gone={gone_reuse} rej={rej_before}/{rej_after} out={open(out_path,'rb').read()[:80]!r}")
+
+        # JSON recusado (id diferente do nome) com registro novo existente: rejected sem tocar em nada
+        rec_id = "reuse-rejected"
+        r_rec = pedido(mb, rec_id, json.dumps({"id": rec_id, "type": "t3.status"}))
+        out_rec = os.path.join(mb, "outbox", rec_id + ".json")
+        audit_rec = os.path.join(mb, "done", rec_id + ".result.json")
+        req_rec = os.path.join(mb, "done", rec_id + ".request.json")
+        o_b = open(out_rec, "rb").read()
+        a_b = open(audit_rec, "rb").read()
+        q_b = open(req_rec, "rb").read()
+        rej_b = [x for x in os.listdir(os.path.join(mb, "done")) if x.startswith("rejected-")]
+        escrever_pedido(mb, rec_id, json.dumps({"id": "outro-nome", "type": "t3.status"}))
+        gone_rec = wait_until(lambda: not os.path.exists(os.path.join(mb, "inbox", rec_id + ".json")), 8.0)
+        rej_a = [x for x in os.listdir(os.path.join(mb, "done")) if x.startswith("rejected-")]
+        c.check("folder.json_recusado_id_diferente_rejected_sem_tocar",
+                isinstance(r_rec, dict) and r_rec.get("ok") is True and gone_rec
+                and open(out_rec, "rb").read() == o_b
+                and open(audit_rec, "rb").read() == a_b
+                and open(req_rec, "rb").read() == q_b
+                and len(rej_a) == len(rej_b) + 1,
+                f"gone={gone_rec} rej={rej_b}/{rej_a}")
+
+        # JSON recusado (invalido) com registro novo existente: rejected sem tocar em nada
+        trunc_old = "reuse-invalid"
+        r_inv0 = pedido(mb, trunc_old, json.dumps({"id": trunc_old, "type": "t3.status"}))
+        out_inv = os.path.join(mb, "outbox", trunc_old + ".json")
+        audit_inv = os.path.join(mb, "done", trunc_old + ".result.json")
+        req_inv = os.path.join(mb, "done", trunc_old + ".request.json")
+        oi_b = open(out_inv, "rb").read()
+        ai_b = open(audit_inv, "rb").read()
+        qi_b = open(req_inv, "rb").read()
+        rej_b2 = [x for x in os.listdir(os.path.join(mb, "done")) if x.startswith("rejected-")]
+        bad_path = escrever_pedido(mb, trunc_old, '{"id":"reuse-invalid","type":"t3.status"')
+        os.utime(bad_path, (time.time() - 60, time.time() - 60))
+        gone_inv = wait_until(lambda: not os.path.exists(os.path.join(mb, "inbox", trunc_old + ".json")), 8.0)
+        rej_a2 = [x for x in os.listdir(os.path.join(mb, "done")) if x.startswith("rejected-")]
+        c.check("folder.json_recusado_invalido_rejected_sem_tocar",
+                isinstance(r_inv0, dict) and r_inv0.get("ok") is True and gone_inv
+                and open(out_inv, "rb").read() == oi_b
+                and open(audit_inv, "rb").read() == ai_b
+                and open(req_inv, "rb").read() == qi_b
+                and len(rej_a2) == len(rej_b2) + 1,
+                f"gone={gone_inv} rej={rej_b2}/{rej_a2} out={open(out_inv,'rb').read()[:80]!r}")
+
+        # t3.status/t3.pending podem repetir id quando o registro anterior e novo e de leitura
+        read_id = "reuse-read"
+        r_read1 = pedido(mb, read_id, json.dumps({"id": read_id, "type": "t3.status"}))
+        out_read = os.path.join(mb, "outbox", read_id + ".json")
+        os.remove(out_read)
+        p_read = escrever_pedido(mb, read_id, '{ "type" : "t3.status", "id" : "reuse-read" }')
+        read_again = wait_until(lambda: os.path.exists(out_read), 8.0)
+        r_read2 = None
+        if read_again:
+            r_read2 = json.loads(open(out_read, encoding="utf-8").read())
+        c.check("folder.leitura_repetida_id_permitida",
+                isinstance(r_read1, dict) and r_read1.get("ok") is True
+                and isinstance(r_read2, dict) and r_read2.get("ok") is True,
+                f"r1={str(r_read1)[:120]} r2={str(r_read2)[:160]}")
+
+        # JSON novo truncado na pasta espera a carencia de 5 s antes de responder
+        trunc_fresh = "trunc-fresh"
+        tf_path = escrever_pedido(mb, trunc_fresh,
+                                  '{"id":"trunc-fresh","type":"t3.answer","ref":"r_1","text":"x"')
+        time.sleep(1.3)
+        still_there = os.path.exists(tf_path)
+        no_out_yet = not os.path.exists(os.path.join(mb, "outbox", trunc_fresh + ".json"))
+        os.utime(tf_path, (time.time() - 60, time.time() - 60))
+        gone_tf = wait_until(lambda: not os.path.exists(tf_path), 12.0)
+        r_tf = None
+        out_tf = os.path.join(mb, "outbox", trunc_fresh + ".json")
+        if wait_until(lambda: os.path.exists(out_tf), 5.0):
+            try:
+                r_tf = json.loads(open(out_tf, encoding="utf-8").read())
+            except Exception:
+                r_tf = None
+        c.check("folder.json_novo_truncado_espera_carencia",
+                still_there and no_out_yet and gone_tf
+                and isinstance(r_tf, dict) and r_tf.get("ok") is False
+                and r_tf.get("error", {}).get("code") == "invalid_json",
+                f"still={still_there} noout={no_out_yet} gone={gone_tf} r={r_tf}")
+
         # status novo pelo protocolo
         raw_st = '{"id":"new-status","type":"t3.status"}'
         r_st = pedido(mb, "new-status", raw_st)
