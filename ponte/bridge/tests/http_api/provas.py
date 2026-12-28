@@ -54,6 +54,9 @@ class C:
             self.fal += 1
         return bool(cond)
 
+    def info(self, texto):
+        print(f"INFO: {texto}", flush=True)
+
     def fim(self):
         print(f"RESUMO http_api check_ok={self.ok} check_falhou={self.fal}", flush=True)
         if self.fal == 0:
