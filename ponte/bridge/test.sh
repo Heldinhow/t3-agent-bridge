@@ -68,6 +68,7 @@ cd "$BRIDGE" || exit 1
 "$BLOOD" build --release cli_runner.main -o "$BRIDGE_W/tests/arbiter/cli_runner$EXT" || { echo "FALHOU build cli_runner arbiter"; exit 1; }
 "$BLOOD" build --release totp_prova.main -o "$BRIDGE_W/tests/totp/totp_prova$EXT" || { echo "FALHOU build totp"; exit 1; }
 "$BLOOD" build --release http_inbox_prova.main -o "$BRIDGE_W/tests/http_inbox/http_inbox_prova$EXT" || { echo "FALHOU build http_inbox"; exit 1; }
+"$BLOOD" build --release http_api_prova.main -o "$BRIDGE_W/tests/http_api/http_api_prova$EXT" || { echo "FALHOU build http_api"; exit 1; }
 echo "compilacao_ok=sim"
 
 echo "=== store (sozinho: mede desempenho) ==="
@@ -182,6 +183,13 @@ R_INBOX=$?
 T_INBOX=$(( $(agora) - t0 ))
 [ "$R_INBOX" = "0" ] || cat "$BRIDGE/tests/http_inbox/saida.txt"
 
+echo "=== http_api (sozinho: HTTP local, socket cru, T3 falso e concorrencia) ==="
+t0=$(agora)
+PRONTO=1 bash "$BRIDGE/tests/http_api/provar.sh" > "$TMP/http_api.log" 2>&1
+R_HTTP=$?
+T_HTTP=$(( $(agora) - t0 ))
+[ "$R_HTTP" = "0" ] || cat "$BRIDGE/tests/http_api/saida.txt"
+
 # Resumo e contagens (mínimos por sistema quando a cobertura difere)
 conta() {
   local n
@@ -233,6 +241,8 @@ INBOX_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/http_inbox/saida.txt")
 INBOX_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/http_inbox/saida.txt")
 PROTO_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/protocol/saida.txt")
 PROTO_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/protocol/saida.txt")
+HTTP_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/http_api/saida.txt")
+HTTP_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/http_api/saida.txt")
 TOTAL=$(( $(agora) - INICIO ))
 
 echo "=== resumo ==="
@@ -256,6 +266,7 @@ echo "ws_t3:   rc=$R_WS checks=${WS_CHECKS} (min=64) geral_ok=${WS_OK} tempo=${T
 echo "arbiter: rc=$R_AR checks=${AR_CHECKS} (min=87) geral_ok=${AR_OK} tempo=${T_AR}s"
 echo "totp:    rc=$R_TOTP checks=${TOTP_CHECKS} (min=50) geral_ok=${TOTP_OK} tempo=${T_TOTP}s"
 echo "http_inbox: rc=$R_INBOX checks=${INBOX_CHECKS} (min=47) geral_ok=${INBOX_OK} tempo=${T_INBOX}s"
+echo "http_api: rc=$R_HTTP checks=${HTTP_CHECKS} (min=130) geral_ok=${HTTP_OK} tempo=${T_HTTP}s"
 echo "tempo_total=${TOTAL}s"
 if [ "$R_STORE" = "0" ] && [ "$ST_PROVAS" = "17" ] && [ "$ST_OK" = "1" ] \
    && [ "$R_CFG" = "0" ] && [ "$CFG_PARTES" = "7" ] && [ "$CFG_OK" = "1" ] \
@@ -272,7 +283,8 @@ if [ "$R_STORE" = "0" ] && [ "$ST_PROVAS" = "17" ] && [ "$ST_OK" = "1" ] \
    && [ "$R_WS" = "0" ] && [ "$WS_OK" = "1" ] && [ "$WS_CHECKS" -ge 64 ] \
    && [ "$R_AR" = "0" ] && [ "$AR_OK" = "1" ] && [ "$AR_CHECKS" -ge 87 ] \
    && [ "$R_TOTP" = "0" ] && [ "$TOTP_OK" = "1" ] && [ "$TOTP_CHECKS" -ge 50 ] \
-   && [ "$R_INBOX" = "0" ] && [ "$INBOX_OK" = "1" ] && [ "$INBOX_CHECKS" -ge 47 ]; then
+   && [ "$R_INBOX" = "0" ] && [ "$INBOX_OK" = "1" ] && [ "$INBOX_CHECKS" -ge 47 ] \
+   && [ "$R_HTTP" = "0" ] && [ "$HTTP_OK" = "1" ] && [ "$HTTP_CHECKS" -ge 130 ]; then
   echo "RESULTADO GERAL: TODOS OS CHECKS PASSARAM"
   exit 0
 else

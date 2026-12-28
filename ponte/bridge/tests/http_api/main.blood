@@ -1,0 +1,89 @@
+namespace http_api_prova
+
+// Ajudante da prova de http_api: cria pastas/segredos privados e le/exibe a config.
+fn out_line(s: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out("${s}\n") ?? ()
+}
+
+fn arg(a: Vec<str>, i: u64, d: str) -> str {
+    if a.len() > i { a[i].clone() } else { d.clone() }
+}
+
+fn cmd_prepare_dir(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let p: str = arg(args, 0u64, "")
+    let r: Result<str, cfg.secure_fs.SecureError> = try { Result.Ok(cfg.secure_fs.prepare_root(p)?) } catch { e => Result.Err(e) }
+    match r {
+        .Ok(v) => { out_line("OK:${v}"); 0u8 },
+        .Err(e) => { out_line("ERR ${e.code}"); 1u8 },
+    }
+}
+
+fn cmd_write_secret(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    if args.len() < 3u64 { out_line("ERROR uso=write-secret root rel src"); return 2u8 }
+    let root: str = args[0].clone()
+    let rel: str = args[1].clone()
+    let src: str = args[2].clone()
+    let txt_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(src)?) } catch { std.sys.IoError { .. } => Option.None, std.Malformed { .. } => Option.None }
+    let txt: str = match txt_opt { Option.Some(v) => v, Option.None => { out_line("REFUSED code=src"); return 1u8 } }
+    let r: Result<(), cfg.secure_fs.SecureError> = try { cfg.secure_fs.write_secret(root, rel, txt)?; Result.Ok(()) } catch { e => Result.Err(e) }
+    match r {
+        .Ok(_) => { out_line("OK"); 0u8 },
+        .Err(e) => { out_line("REFUSED code=${e.code}"); 1u8 },
+    }
+}
+
+fn cmd_config_load(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let root: str = arg(args, 0u64, "/tmp")
+    let r: Result<cfg.config.Config, cfg.config.ConfigError> = try {
+        Result.Ok(cfg.config.load_config(root)?)
+    } catch { e => Result.Err(e) }
+    match r {
+        .Ok(_) => { out_line("OK"); 0u8 },
+        .Err(e) => { out_line("ERR ${e.message()}"); 1u8 },
+    }
+}
+
+fn cmd_config_display(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let root: str = arg(args, 0u64, "/tmp")
+    let r: Result<cfg.config.Config, cfg.config.ConfigError> = try {
+        Result.Ok(cfg.config.load_config(root)?)
+    } catch { e => Result.Err(e) }
+    match r {
+        .Ok(c) => { out_line("${cfg.config.display(c)}"); 0u8 },
+        .Err(e) => { out_line("ERR ${e.message()}"); 1u8 },
+    }
+}
+
+fn dispatch(args: Vec<str>) -> u8
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc,
+        cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+    } {
+    if args.len() == 0u64 { out_line("ERR usage"); return 2u8 }
+    let cmd: str = args[0].clone()
+    let rest: Vec<str> = Vec.new()
+    let i: u64 = 1u64
+    while i < args.len() { rest.push(args[i].clone()); i += 1u64 }
+    if cmd == "prepare-dir" { return cmd_prepare_dir(rest) }
+    if cmd == "write-secret" { return cmd_write_secret(rest) }
+    if cmd == "config-load" { return cmd_config_load(rest) }
+    if cmd == "config-display" { return cmd_config_display(rest) }
+    out_line("ERR unknown")
+    2u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            std.os.Libc,
+            cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys
+        } {
+            dispatch(std.os.args())
+        }
+    }
+}

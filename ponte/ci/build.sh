@@ -49,6 +49,7 @@ ws_t3_prova.main tests/ws_t3/ws_t3_prova
 arbiter_prova.main tests/arbiter/arbiter_prova
 totp_prova.main tests/totp/totp_prova
 http_inbox_prova.main tests/http_inbox/http_inbox_prova
+http_api_prova.main tests/http_api/http_api_prova
 L
 # Provas que não dependem de T3 instalado (só binários e Python): cfg, store, command_folder, runner,
 # status, t3cli, outbox, events, ws_t3 e arbiter (SEM_T3=1 pula a parte que sobe T3 isolado).
@@ -59,7 +60,7 @@ prova_resumo() {
     store) grep -a -m1 '^=== RESUMO GERAL' "$2" | sed 's/^=== //; s/ ===$//' ;;
     cfg) grep -a -m1 -E '^=== (TODAS AS PARTES OK|ALGUMA PARTE FALHOU)' "$2" | sed 's/^=== //; s/ ===$//' ;;
     runner|command_folder) grep -a -m1 -E '^RESUMO (GERAL |)' "$2" ;;
-    events|status|t3cli|outbox|ws_t3|arbiter|totp|http_inbox|protocol) grep -a -m1 -E '^RESULTADO GERAL:' "$2" ;;
+    events|status|t3cli|outbox|ws_t3|arbiter|totp|http_inbox|protocol|http_api) grep -a -m1 -E '^RESULTADO GERAL:' "$2" ;;
   esac
 }
 if [ "$(uname -s)" = Linux ] && sudo -n true 2>/dev/null; then
@@ -68,7 +69,7 @@ if [ "$(uname -s)" = Linux ] && sudo -n true 2>/dev/null; then
   sudo mount -t tmpfs -o "size=8m,mode=0700,uid=$(id -u),gid=$(id -g)" tmpfs "$PONTE_VOLUME_PEQUENO" || unset PONTE_VOLUME_PEQUENO
 fi
 export PONTE_PING_P95_MS=2000  # maquina virtual compartilhada; nas maquinas reais vale 1000
-for PAR in "runner runner_prova.main" "cfg cfgprovar.main" "store store.teste.main" "command_folder command_folder_prova.main" "protocol protocol_prova.main" "status status_prova.main" "t3cli t3cli_prova.main" "events events_prova.main" "outbox outbox_prova.main" "ws_t3 ws_t3_prova.main" "arbiter arbiter_prova.main" "totp totp_prova.main" "http_inbox http_inbox_prova.main"; do
+for PAR in "runner runner_prova.main" "cfg cfgprovar.main" "store store.teste.main" "command_folder command_folder_prova.main" "protocol protocol_prova.main" "status status_prova.main" "t3cli t3cli_prova.main" "events events_prova.main" "outbox outbox_prova.main" "ws_t3 ws_t3_prova.main" "arbiter arbiter_prova.main" "totp totp_prova.main" "http_inbox http_inbox_prova.main" "http_api http_api_prova.main"; do
   set -- $PAR; S="$1"; M="$2"
   if grep -q "^${M} rc=0" "$OUT/resumo.txt"; then
     if [ "$S" = "events" ] || [ "$S" = "ws_t3" ] || [ "$S" = "arbiter" ]; then

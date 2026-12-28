@@ -1,0 +1,9 @@
+Package {
+    name: "http_api_tests"
+    entry: "http_api_prova.main"
+    ffi: Ffi { symbols: [] }
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "cfg", source: .Path { path: "../../lib/cfg" }, caps: [.Clock, .Fs], allow_ffi: true }
+    ]
+}
