@@ -41,5 +41,9 @@ The decision or text a person gives to a request.
 _Avoid_: response (that is the result of a command)
 
 **Reference**:
-The single-use pair that ties an answer to one request on one channel.
-_Avoid_: token, id
+The short identifier that ties an answer to one open request on one channel.
+_Avoid_: token, request id
+
+**Code**:
+The single-use proof, sent with a notice, that an answer from the HTTP inbox comes from someone who received that notice.
+_Avoid_: TOTP code, reference

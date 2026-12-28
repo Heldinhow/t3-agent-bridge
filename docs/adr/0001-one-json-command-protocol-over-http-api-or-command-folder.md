@@ -12,3 +12,4 @@ Agents used to send commands by dropping files into a folder called `mailbox`, w
 
 - The value `mailbox` and the old argv format stay accepted by the folder adapter only, so existing installations keep working. They are not documented for new users.
 - Executed commands are journaled in files rather than in a new database table, so the database schema does not change and an upgrade can be rolled back.
+- Answers through these two adapters need only the reference, not the code. The channel is already authenticated, and the bridge keeps only a hash of the code once a notice is delivered. `http_inbox` still requires both.
