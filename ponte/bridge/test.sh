@@ -54,6 +54,7 @@ cd "$BRIDGE" || exit 1
 "$BLOOD" build --release cli_runner.main -o "$BRIDGE_W/tests/mcp/cli_runner$EXT" || { echo "FALHOU build cli_runner mcp"; exit 1; }
 "$BLOOD" build --release cli_runner.main -o "$BRIDGE_W/tests/status/cli_runner$EXT" || { echo "FALHOU build cli_runner status"; exit 1; }
 "$BLOOD" build --release command_folder_prova.main -o "$BRIDGE_W/tests/command_folder/command_folder_prova$EXT" || { echo "FALHOU build command_folder"; exit 1; }
+"$BLOOD" build --release protocol_prova.main -o "$BRIDGE_W/tests/protocol/protocol_prova$EXT" || { echo "FALHOU build protocol"; exit 1; }
 "$BLOOD" build --release t3cli_prova.main -o "$BRIDGE_W/tests/t3cli/t3cli_prova$EXT" || { echo "FALHOU build t3cli"; exit 1; }
 "$BLOOD" build --release status_prova.main -o "$BRIDGE_W/tests/status/status_prova$EXT" || { echo "FALHOU build status"; exit 1; }
 "$BLOOD" build --release runner_prova.main -o "$BRIDGE_W/tests/runner/runner_prova$EXT" || { echo "FALHOU build runner"; exit 1; }
@@ -89,6 +90,13 @@ PRONTO=1 bash "$BRIDGE/tests/command_folder/provar.sh" > "$TMP/command_folder.lo
 R_MB=$?
 T_MB=$(( $(agora) - t0 ))
 [ "$R_MB" = "0" ] || cat "$BRIDGE/tests/command_folder/saida.txt"
+
+echo "=== protocol (sozinho: protocolo JSON, registro e pasta) ==="
+t0=$(agora)
+PRONTO=1 bash "$BRIDGE/tests/protocol/provar.sh" > "$TMP/protocol.log" 2>&1
+R_PROTO=$?
+T_PROTO=$(( $(agora) - t0 ))
+[ "$R_PROTO" = "0" ] || cat "$BRIDGE/tests/protocol/saida.txt"
 
 echo "=== runner (sozinho: mede janelas de prazo/cancelamento) ==="
 t0=$(agora)
@@ -223,6 +231,8 @@ TOTP_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/totp/saida.txt")
 TOTP_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/totp/saida.txt")
 INBOX_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/http_inbox/saida.txt")
 INBOX_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/http_inbox/saida.txt")
+PROTO_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/protocol/saida.txt")
+PROTO_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/protocol/saida.txt")
 TOTAL=$(( $(agora) - INICIO ))
 
 echo "=== resumo ==="
@@ -235,6 +245,7 @@ else
 fi
 echo "app:     rc=$R_APP checks=${APP_CHECKS} falhas=${APP_FALHAS} partes=${APP_PARTES}/10 geral_ok=${APP_OK} tempo=${T_APP}s"
 echo "command_folder: rc=$R_MB checks=${MB_CHECKS} (min=${MB_MIN}) geral_ok=${MB_OK} tempo=${T_MB}s"
+echo "protocol: rc=$R_PROTO checks=${PROTO_CHECKS} (min=95) geral_ok=${PROTO_OK} tempo=${T_PROTO}s"
 echo "runner:  rc=$R_RN checks=${RN_CHECKS} (min=${RN_MIN}) geral_ok=${RN_OK} tempo=${T_RN}s"
 echo "mcp:     rc=$R_MCP checks=${MCP_CHECKS} (min=73) geral_ok=${MCP_OK} tempo=${T_MCP}s"
 echo "status:  rc=$R_STATUS checks=${STATUS_CHECKS} (min=41) geral_ok=${STATUS_OK} tempo=${T_STATUS}s"
@@ -251,6 +262,7 @@ if [ "$R_STORE" = "0" ] && [ "$ST_PROVAS" = "17" ] && [ "$ST_OK" = "1" ] \
    && [ "$R_TOKEN" = "0" ] && [ "$TOK_OK" = "1" ] \
    && [ "$R_APP" = "0" ] && [ "$APP_FALHAS" = "0" ] && [ "$APP_PARTES" = "10" ] && [ "$APP_OK" = "1" ] \
    && [ "$R_MB" = "0" ] && [ "$MB_OK" = "1" ] && [ "$MB_CHECKS" -ge "$MB_MIN" ] \
+   && [ "$R_PROTO" = "0" ] && [ "$PROTO_OK" = "1" ] && [ "$PROTO_CHECKS" -ge 95 ] \
    && [ "$R_RN" = "0" ] && [ "$RN_OK" = "1" ] && [ "$RN_CHECKS" -ge "$RN_MIN" ] \
    && [ "$R_MCP" = "0" ] && [ "$MCP_OK" = "1" ] && [ "$MCP_CHECKS" -ge 73 ] \
    && [ "$R_STATUS" = "0" ] && [ "$STATUS_OK" = "1" ] && [ "$STATUS_CHECKS" -ge 41 ] \
