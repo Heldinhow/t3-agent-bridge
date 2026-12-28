@@ -793,12 +793,12 @@ def part_b(ck):
     ck.ok("B5 slow_max_time error=timeout elapsed_ms=%d" % int(elapsed_ms))
     srv_s.stop()
 
-    # B6 conexao recusada
+    # B6 conexao recusada (o Windows do CI leva mais de 1 s para devolver a recusa)
     dead_port = allocate_port()
     tmp6 = os.path.join(work, "b6tmp")
     os.makedirs(tmp6, exist_ok=True)
     r = must_bin(["http-send", "--url", f"http://127.0.0.1:{dead_port}/hook", "--body", "{}",
-                  "--tmp-base", bpath(tmp6), "--max-time", "2", "--connect-timeout", "1"])
+                  "--tmp-base", bpath(tmp6), "--max-time", "15", "--connect-timeout", "10"])
     need("SEND error=curl_exit_7" in r.stdout, f"B6 saida: {r.stdout}")
     ck.ok("B6 conexao_recusada error=curl_exit_7")
 

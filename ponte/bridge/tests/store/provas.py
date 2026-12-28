@@ -701,7 +701,10 @@ def disputa_core(nome, preparo, modo, decisoes):
     linhas = []
     n = 1000
     run([BIN, "init", db], timeout=30)
-    r = run(preparo(db, n), timeout=120)
+    # 1000 commits com fsync: no disco do CI do Windows chega perto de 120 s.
+    t0 = time.time()
+    r = run(preparo(db, n), timeout=400)
+    linhas.append("%s preparo_s=%.1f" % (nome, time.time() - t0))
     if r.returncode != 0 or ("n=%d" % n) not in r.stdout:
         return False, ["%s FALHA_PREPARO rc=%d out=%r err=%r" % (nome, r.returncode, r.stdout[:100], r.stderr[:100])]
     logs = {}
