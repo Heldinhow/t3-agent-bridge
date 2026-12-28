@@ -31,18 +31,18 @@ fn pending_list_json(list: Vec<ws_t3.PendingRequest>, refs: Vec<store.PendingRef
             answerable: false, unanswerable_reason: "".clone(),
         }
         let rf: Option<str> = Option.None
-        let cd: Option<str> = Option.None
-        let j: u64 = 0u64
-        while j < refs.len() {
-            let r: store.PendingRef = refs.get(j) ?? store.PendingRef { request_id: "".clone(), ref_id: "".clone(), code: "".clone() }
-            if r.request_id == p.request_id {
-                rf = Option.Some(r.ref_id.clone())
-                cd = Option.Some(r.code.clone())
-                break
+        if p.answerable {
+            let j: u64 = 0u64
+            while j < refs.len() {
+                let r: store.PendingRef = refs.get(j) ?? store.PendingRef { request_id: "".clone(), ref_id: "".clone() }
+                if r.request_id == p.request_id {
+                    rf = Option.Some(r.ref_id.clone())
+                    break
+                }
+                j += 1u64
             }
-            j += 1u64
         }
-        out.push(pending_item_json_refs(p, rf, cd))
+        out.push(pending_item_json_refs(p, rf))
         i += 1u64
     }
     std.json.Value.List { items: move out }.encode()

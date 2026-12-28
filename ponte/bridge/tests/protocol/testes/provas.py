@@ -143,15 +143,15 @@ def parte_envelope(c):
 
     # pending: result lista de verdade
     resp, meta, r = handle('{"id":"p1","type":"t3.pending"}', base,
-                           extra=["--pending-result", '[{"request_id":"rq1","ref":"r_12345678","code":"ABCD2345"}]'])
+                           extra=["--pending-result", '[{"request_id":"rq1","ref":"r_12345678"}]'])
     c.check("parse.pending_lista",
             isinstance(resp, dict) and resp.get("ok") is True and isinstance(resp.get("result"), list)
-            and resp["result"][0].get("ref") == "r_12345678" and resp["result"][0].get("code") == "ABCD2345",
+            and resp["result"][0].get("ref") == "r_12345678" and "code" not in resp["result"][0],
             str(resp))
 
     # tipos conhecidos ainda sem implementacao
     for kind, body in (
-        ("answer", '{"id":"a1","type":"t3.answer","ref":"r_12345678","code":"ABCD2345","decision":"approve","user_approved":true}'),
+        ("answer", '{"id":"a1","type":"t3.answer","ref":"r_12345678","decision":"approve","user_approved":true}'),
         ("start", '{"id":"st1","type":"t3.start","project":"p1","message":"oi"}'),
         ("send", '{"id":"sd1","type":"t3.send","thread":"t1","message":"oi"}'),
     ):
@@ -162,11 +162,11 @@ def parte_envelope(c):
                 str(resp))
 
     # respostas de erro: envelope exato, sem campos do pedido
-    raw = '{"id":"ax","type":"t3.answer","ref":"r_12345678","code":"ABCD2345","decision":"approve","user_approved":true}'
+    raw = '{"id":"ax","type":"t3.answer","ref":"r_12345678","decision":"approve","user_approved":true}'
     resp, meta, r = handle(raw, base)
     c.check("response.error_shape",
             isinstance(resp, dict) and set(resp.keys()) == {"id", "ok", "error"}
-            and set(resp["error"].keys()) == {"code", "message"} and "ABCD2345" not in json.dumps(resp)
+            and set(resp["error"].keys()) == {"code", "message"}
             and "r_12345678" not in json.dumps(resp), str(resp))
 
     # validacoes: envelopes invalidos
@@ -211,21 +211,22 @@ def parte_envelope(c):
 
     # campos por tipo: answer
     ans_bad = [
-        ("answer_no_ref", '{"id":"x1","type":"t3.answer","code":"ABCD2345","decision":"approve","user_approved":true}'),
-        ("answer_no_code", '{"id":"x1","type":"t3.answer","ref":"r_12345678","decision":"approve","user_approved":true}'),
-        ("answer_both", '{"id":"x1","type":"t3.answer","ref":"r_1","code":"C1","decision":"approve","user_approved":true,"text":"oi"}'),
-        ("answer_text_totp", '{"id":"x1","type":"t3.answer","ref":"r_1","code":"C1","text":"oi","totp":"123456"}'),
-        ("answer_no_mode", '{"id":"x1","type":"t3.answer","ref":"r_1","code":"C1"}'),
-        ("answer_dec_bad", '{"id":"x1","type":"t3.answer","ref":"r_1","code":"C1","decision":"talvez","user_approved":true}'),
-        ("answer_no_ua", '{"id":"x1","type":"t3.answer","ref":"r_1","code":"C1","decision":"approve"}'),
-        ("answer_ua_false", '{"id":"x1","type":"t3.answer","ref":"r_1","code":"C1","decision":"approve","user_approved":false}'),
-        ("answer_ua_type", '{"id":"x1","type":"t3.answer","ref":"r_1","code":"C1","decision":"approve","user_approved":"true"}'),
-        ("answer_totp_num", '{"id":"x1","type":"t3.answer","ref":"r_1","code":"C1","decision":"approve","user_approved":true,"totp":123456}'),
-        ("answer_text_blank", '{"id":"x1","type":"t3.answer","ref":"r_1","code":"C1","text":"   "}'),
-        ("answer_text_dash", '{"id":"x1","type":"t3.answer","ref":"r_1","code":"C1","text":" -x"}'),
-        ("answer_text_long", json.dumps({"id": "x1", "type": "t3.answer", "ref": "r_1", "code": "C1", "text": "x" * 4001})),
-        ("answer_ref_empty", '{"id":"x1","type":"t3.answer","ref":"","code":"C1","text":"oi"}'),
-        ("answer_code_ctrl", '{"id":"x1","type":"t3.answer","ref":"r_1","code":"C1\\u0000","text":"oi"}'),
+        ("answer_no_ref", '{"id":"x1","type":"t3.answer","decision":"approve","user_approved":true}'),
+        ("answer_code_unknown", '{"id":"x1","type":"t3.answer","ref":"r_1","code":"C1","decision":"approve","user_approved":true}'),
+        ("answer_code_unknown_text", '{"id":"x1","type":"t3.answer","ref":"r_1","code":"C1","text":"oi"}'),
+        ("answer_both", '{"id":"x1","type":"t3.answer","ref":"r_1","decision":"approve","user_approved":true,"text":"oi"}'),
+        ("answer_text_totp", '{"id":"x1","type":"t3.answer","ref":"r_1","text":"oi","totp":"123456"}'),
+        ("answer_no_mode", '{"id":"x1","type":"t3.answer","ref":"r_1"}'),
+        ("answer_dec_bad", '{"id":"x1","type":"t3.answer","ref":"r_1","decision":"talvez","user_approved":true}'),
+        ("answer_no_ua", '{"id":"x1","type":"t3.answer","ref":"r_1","decision":"approve"}'),
+        ("answer_ua_false", '{"id":"x1","type":"t3.answer","ref":"r_1","decision":"approve","user_approved":false}'),
+        ("answer_ua_type", '{"id":"x1","type":"t3.answer","ref":"r_1","decision":"approve","user_approved":"true"}'),
+        ("answer_totp_num", '{"id":"x1","type":"t3.answer","ref":"r_1","decision":"approve","user_approved":true,"totp":123456}'),
+        ("answer_text_blank", '{"id":"x1","type":"t3.answer","ref":"r_1","text":"   "}'),
+        ("answer_text_dash", '{"id":"x1","type":"t3.answer","ref":"r_1","text":" -x"}'),
+        ("answer_text_long", json.dumps({"id": "x1", "type": "t3.answer", "ref": "r_1", "text": "x" * 4001})),
+        ("answer_ref_empty", '{"id":"x1","type":"t3.answer","ref":"","text":"oi"}'),
+        ("answer_ref_ctrl", '{"id":"x1","type":"t3.answer","ref":"r_1\\u0000","text":"oi"}'),
     ]
     for nome, raw in ans_bad:
         resp, meta, r = handle(raw, base, extra=["--answer"])
@@ -234,9 +235,9 @@ def parte_envelope(c):
                 str(resp))
     # answers validas passam a validacao (executam como fake)
     ans_ok = [
-        '{"id":"ok1","type":"t3.answer","ref":"r_1","code":"C1","decision":"approve","user_approved":true}',
-        '{"id":"ok2","type":"t3.answer","ref":"r_1","code":"C1","decision":"deny","user_approved":true,"totp":"123456"}',
-        '{"id":"ok3","type":"t3.answer","ref":"r_1","code":"C1","text":"resposta livre"}',
+        '{"id":"ok1","type":"t3.answer","ref":"r_1","decision":"approve","user_approved":true}',
+        '{"id":"ok2","type":"t3.answer","ref":"r_1","decision":"deny","user_approved":true,"totp":"123456"}',
+        '{"id":"ok3","type":"t3.answer","ref":"r_1","text":"resposta livre"}',
     ]
     for raw in ans_ok:
         resp, meta, r = handle(raw, base, extra=["--answer"])
@@ -281,7 +282,7 @@ def parte_journal(c):
             return 0
         return len([l for l in open(marker).read().splitlines() if l.strip()])
 
-    raw1 = '{"id":"j1","type":"t3.answer","ref":"r_secret","code":"SUPERSECRETCODE","decision":"approve","user_approved":true,"totp":"654321"}'
+    raw1 = '{"id":"j1","type":"t3.answer","ref":"r_secret","decision":"approve","user_approved":true,"totp":"654321"}'
     extras = ["--answer", "--marker", marker, "--reply-result", '{"answered":true,"n":1}']
     resp1, meta1, r = handle(raw1, base, channel="alpha", extra=extras)
     c.check("journal.primeira_execucao",
@@ -293,7 +294,7 @@ def parte_journal(c):
             isinstance(resp2, dict) and resp2 == resp1 and mlines() == 1,
             f"resp2={resp2} m={mlines()}")
 
-    raw_diff = '{"id":"j1","type":"t3.answer","ref":"r_secret","code":"SUPERSECRETCODE","decision":"deny","user_approved":true}'
+    raw_diff = '{"id":"j1","type":"t3.answer","ref":"r_secret","decision":"deny","user_approved":true}'
     resp3, meta3, r = handle(raw_diff, base, channel="alpha", extra=extras)
     c.check("journal.mesmo_id_conteudo_diferente_conflito",
             isinstance(resp3, dict) and resp3.get("ok") is False
@@ -314,20 +315,20 @@ def parte_journal(c):
             all(arq_privado(p) for p in data_files),
             str([(os.path.basename(p), arq_privado(p)) for p in data_files]))
     blob = b"".join(open(p, "rb").read() for p in data_files)
-    proibidos = [b"SUPERSECRETCODE", b"654321", b"r_secret", raw1.encode()]
+    proibidos = [b"654321", b"r_secret", raw1.encode()]
     c.check("journal.sem_segredo_no_registro",
             all(x not in blob for x in proibidos) and b'"id":"j1"' in blob and b'"type":"t3.answer"' in blob,
             blob[:300].decode("utf-8", "replace"))
 
     # registro de texto livre tambem nao guarda o texto
-    raw_txt = '{"id":"jt","type":"t3.answer","ref":"r_t","code":"C","text":"TEXTOSECRETO123"}'
+    raw_txt = '{"id":"jt","type":"t3.answer","ref":"r_t","text":"TEXTOSECRETO123"}'
     resp_t, _, _ = handle(raw_txt, base, channel="alpha", extra=["--answer", "--marker", marker, "--reply-result", '{"answered":true}'])
     rec_t = open(os.path.join(base, "alpha", "jt.json"), "rb").read()
     c.check("journal.texto_livre_nao_gravado",
             isinstance(resp_t, dict) and resp_t.get("ok") is True and b"TEXTOSECRETO123" not in rec_t, rec_t[:200])
 
     # concorrencia: primeiro segura o lock, demais recebem in_progress
-    race_raw = '{"id":"race1","type":"t3.answer","ref":"r_race","code":"RACECODE","text":"disputa"}'
+    race_raw = '{"id":"race1","type":"t3.answer","ref":"r_race","text":"disputa"}'
     race_marker = os.path.join(WORK, "race-marker.txt")
     race_file = raw_file(race_raw)
     p1 = subprocess.Popen([BIN, "handle", base, "alpha", "", race_file, "--answer", "--marker", race_marker,
@@ -358,7 +359,7 @@ def parte_journal(c):
             f"r1={r1} ro={ro} lines={race_lines}")
 
     # queda forcada no meio: processo morto -> interrupted sem repetir
-    kill_raw = '{"id":"kill1","type":"t3.answer","ref":"r_k","code":"KILLCODE","text":"queda"}'
+    kill_raw = '{"id":"kill1","type":"t3.answer","ref":"r_k","text":"queda"}'
     kill_file = raw_file(kill_raw)
     kill_marker = os.path.join(WORK, "kill-marker.txt")
     pk = subprocess.Popen([BIN, "handle", base, "alpha", "", kill_file, "--answer", "--marker", kill_marker,
@@ -389,7 +390,7 @@ def parte_journal(c):
             f"k1={resp_k1} k2={resp_k2} kd={resp_kd} lines={klines}/{klines2}")
 
     # conflito durante execucao (outro conteudo, mesmo id)
-    hold2_raw = '{"id":"hold2","type":"t3.answer","ref":"r_h","code":"C","text":"primeiro"}'
+    hold2_raw = '{"id":"hold2","type":"t3.answer","ref":"r_h","text":"primeiro"}'
     hold2_marker = os.path.join(WORK, "hold2-marker.txt")
     hf = raw_file(hold2_raw)
     ph = subprocess.Popen([BIN, "handle", base, "alpha", "", hf, "--answer", "--marker", hold2_marker,
@@ -703,7 +704,7 @@ def parte_status(c):
                 b"bridge-ping" not in both_meta and b"argv" not in both_meta
                 and json.loads(both_meta.decode()).get("type") == "t3.status", both_meta[:200].decode("utf-8", "replace"))
         # pedido novo com segredos (code/totp) e JSON truncado: nada cru em auditoria
-        raw_ans = json.dumps({"id": "ans-sec", "type": "t3.answer", "ref": "r_1", "code": "ANSCODE77",
+        raw_ans = json.dumps({"id": "ans-sec", "type": "t3.answer", "ref": "r_1",
                               "decision": "approve", "user_approved": True, "totp": "112233"})
         r_ans = pedido(mb, "ans-sec", raw_ans)
         c.check("folder.answer_ainda_unsupported",
@@ -714,7 +715,7 @@ def parte_status(c):
         c.check("folder.json_novo_truncado_recusado",
                 isinstance(r_mal, dict) and r_mal.get("ok") is False
                 and r_mal.get("error", {}).get("code") == "invalid_json", str(r_mal))
-        segredos_ans = b"ANSCODE77", b"112233", b"MALFORMEDCODE", b"SEGREDO123", raw_ans.encode(), raw_mal.encode()
+        segredos_ans = b"112233", b"MALFORMEDCODE", b"SEGREDO123", raw_ans.encode(), raw_mal.encode()
         txt_ans = b""
         for n in os.listdir(os.path.join(mb, "done")):
             txt_ans += open(os.path.join(mb, "done", n), "rb").read()
@@ -807,13 +808,14 @@ def parte_pending(c):
     srv = FakeT3(0)
     port = srv.port
     base = f"http://127.0.0.1:{port}"
-    rids = ["rid-ok", "rid-quest", "rid-used", "rid-exp", "rid-deliv"]
+    rids = ["rid-ok", "rid-quest", "rid-used", "rid-exp", "rid-deliv", "rid-unresp"]
     code_ok = "OKCODE23"
     code_quest = "QUEST456"
     code_used = "USED789A"
     code_exp = "EXPIRED2"
     code_deliv = "DELIV345"
-    codes = [code_ok, code_quest, code_used, code_exp, code_deliv]
+    code_unresp = "UNRESP34"
+    codes = [code_ok, code_quest, code_used, code_exp, code_deliv, code_unresp]
     SECRETS.extend(codes)
     for rid, code in (("rid-ok", code_ok), ("rid-quest", code_quest), ("rid-used", code_used),
                       ("rid-exp", code_exp), ("rid-deliv", code_deliv), ("rid-other", "OTHER123")):
@@ -829,6 +831,7 @@ def parte_pending(c):
                 "type": "approval_request", "requestId": rid, "prompt": "Rodar comando " + rid,
                 "options": [{"decision": "accept", "label": "Aprovar"},
                             {"decision": "decline", "label": "Negar"}]})
+    srv.add_request("rid-unresp", "th-rid-unresp", "Sem detalhes", "command", item=None)
     mb = plain(os.path.join(WORK, "pending-case", "raiz", "mb-alpha"))
     canais = [{"id": "alpha", "enabled": True, "level": "important", "authenticator": False,
                "input": {"adapter": "command_folder", "path": mb}}]
@@ -841,6 +844,7 @@ def parte_pending(c):
         ref_used = seed_pending(db, "alpha", "rid-used", "th-rid-used", code_used, usada=True)
         ref_exp = seed_pending(db, "alpha", "rid-exp", "th-rid-exp", code_exp, expirada=True)
         ref_deliv = seed_pending(db, "alpha", "rid-deliv", "th-rid-deliv", code_deliv, entregue=True)
+        seed_pending(db, "alpha", "rid-unresp", "th-rid-unresp", code_unresp)
         seed_pending(db, "beta", "rid-other", "th-rid-other", "OTHER123")
         p = iniciar_daemon(sc)
         okrun = wait_until(lambda: "RUN_OK channels=1 command_folder=1 inbox=0" in ler(sc["log"]), 15.0)
@@ -873,19 +877,21 @@ def parte_pending(c):
         itens = {x.get("request_id"): x for x in r_p["result"] if isinstance(x, dict)}
         iok = itens.get("rid-ok", {})
         iq = itens.get("rid-quest", {})
-        c.check("folder.pending_ref_code_validos",
-                iok.get("ref") == ref_ok and iok.get("code") == code_ok and iok.get("kind") == "approval"
+        idel = itens.get("rid-deliv", {})
+        iun = itens.get("rid-unresp", {})
+        c.check("folder.pending_so_ref_nos_respondiveis_abertos",
+                iok.get("ref") == ref_ok and "code" not in iok and iok.get("kind") == "approval"
                 and iok.get("provider_kind") == "command" and isinstance(iok.get("choices"), list)
-                and iq.get("ref") == ref_quest and iq.get("code") == code_quest
-                and iq.get("kind") == "user-input" and isinstance(iq.get("questions"), list),
+                and iq.get("ref") == ref_quest and "code" not in iq
+                and iq.get("kind") == "user-input" and isinstance(iq.get("questions"), list)
+                and idel.get("ref") == ref_deliv and "code" not in idel
+                and iun.get("answerable") is False and "ref" not in iun and "code" not in iun,
                 str(itens)[:500])
-        def sem_par(item):
-            return isinstance(item, dict) and "ref" not in item and "code" not in item
-        c.check("folder.pending_sem_ref_usada_vencida_entregue_outro_canal",
-                sem_par(itens.get("rid-used")) and sem_par(itens.get("rid-exp"))
-                and sem_par(itens.get("rid-deliv")) and sem_par(itens.get("rid-other")),
+        c.check("folder.pending_sem_ref_encerrado_vencido_outro_canal",
+                all(isinstance(itens.get(k), dict) and "ref" not in itens[k] and "code" not in itens[k]
+                    for k in ("rid-used", "rid-exp", "rid-other")),
                 str({k: {"ref": v.get("ref"), "code": v.get("code")} for k, v in itens.items()}))
-        # resultado de pending com code so pode ir ao outbox; auditoria/log/registro sem code
+        # pending nao carrega code; auditoria/log/registro/outbox sem code
         base_alpha = mb
         audit_txt = ""
         for n in os.listdir(os.path.join(base_alpha, "done")):
@@ -897,10 +903,10 @@ def parte_pending(c):
             for dp, _, fs in os.walk(jr):
                 for n in fs:
                     journal_txt += ler(os.path.join(dp, n))
-        c.check("folder.pending_code_so_no_outbox",
-                all(cd not in audit_txt and cd not in log_txt and cd not in journal_txt for cd in codes)
-                and code_ok in ler(os.path.join(base_alpha, "outbox", "pend-ok.json")),
-                f"audit={code_ok in audit_txt} log={code_ok in log_txt} journal={code_ok in journal_txt}")
+        out_pending_txt = ler(os.path.join(base_alpha, "outbox", "pend-ok.json"))
+        c.check("folder.pending_sem_code_em_lugar_nenhum",
+                all(cd not in audit_txt and cd not in log_txt and cd not in journal_txt and cd not in out_pending_txt for cd in codes),
+                f"audit={code_ok in audit_txt} log={code_ok in log_txt} journal={code_ok in journal_txt} out={code_ok in out_pending_txt}")
         # leitura sempre executa de novo: mesmo id reenvia e consulta o T3 outra vez
         antes = srv.shell_calls
         out_p = os.path.join(mb, "outbox", "pend-ok.json")
@@ -908,7 +914,7 @@ def parte_pending(c):
         r_p2 = pedido(mb, "pend-ok", raw_p, timeout=30)
         c.check("folder.pending_leitura_repete_mesmo_id",
                 isinstance(r_p2, dict) and r_p2.get("ok") is True and srv.shell_calls > antes
-                and any(x.get("request_id") == "rid-ok" and x.get("code") == code_ok for x in r_p2.get("result", [])),
+                and any(x.get("request_id") == "rid-ok" and x.get("ref") == ref_ok and "code" not in x for x in r_p2.get("result", [])),
                 f"antes={antes} depois={srv.shell_calls} r={str(r_p2)[:200]}")
         # servidor fora: erro de transporte claro
         srv.stop()

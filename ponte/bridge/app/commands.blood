@@ -441,7 +441,7 @@ pub fn questions_json(list: Vec<ws_t3.Question>) -> std.json.Value {
     std.json.Value.List { items: move out }
 }
 
-pub fn pending_item_json_refs(p: ws_t3.PendingRequest, ref_id: Option<str>, code: Option<str>) -> std.json.Value {
+pub fn pending_item_json_refs(p: ws_t3.PendingRequest, ref_id: Option<str>) -> std.json.Value {
     let o = std.json.object()
     o.push("request_id", std.json.Value.Str { value: p.request_id.clone() })
     o.push("thread_id", std.json.Value.Str { value: p.thread_id.clone() })
@@ -459,15 +459,11 @@ pub fn pending_item_json_refs(p: ws_t3.PendingRequest, ref_id: Option<str>, code
         Option.Some(v) => o.push("ref", std.json.Value.Str { value: v.clone() }),
         Option.None => (),
     }
-    match code {
-        Option.Some(v) => o.push("code", std.json.Value.Str { value: v.clone() }),
-        Option.None => (),
-    }
     o.finish()
 }
 
 fn pending_item_json(p: ws_t3.PendingRequest) -> std.json.Value {
-    pending_item_json_refs(p, Option.None, Option.None)
+    pending_item_json_refs(p, Option.None)
 }
 
 fn pending_json(list: Vec<ws_t3.PendingRequest>) -> str {

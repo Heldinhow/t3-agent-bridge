@@ -32,7 +32,6 @@ pub struct Command {
     pub kind: str,
     pub hash: str,
     pub ref_id: str,
-    pub code: str,
     pub decision: str,
     pub user_approved: bool,
     pub totp: Option<str>,
@@ -249,7 +248,7 @@ fn key_allowed(kind: str, key: str) -> bool {
     if key == "id" || key == "type" { return true }
     if kind == TYPE_STATUS || kind == TYPE_PENDING { return false }
     if kind == TYPE_ANSWER {
-        return key == "ref" || key == "code" || key == "decision" || key == "user_approved"
+        return key == "ref" || key == "decision" || key == "user_approved"
             || key == "totp" || key == "text"
     }
     if kind == TYPE_START {
@@ -286,12 +285,8 @@ fn parse_answer_command(
         .Ok(v) => v,
         .Err(e) => return Result.Err(e),
     };
-    let code: str = match req_text(keys.clone(), values.clone(), "code") {
-        .Ok(v) => v,
-        .Err(e) => return Result.Err(e),
-    };
-    if !printable_token(ref_id.clone()) || !printable_token(code.clone()) {
-        return Result.Err(failure("invalid_request", "invalid ref or code"))
+    if !printable_token(ref_id.clone()) {
+        return Result.Err(failure("invalid_request", "invalid ref"))
     }
     let has_text: bool = has_key(keys.clone(), "text")
     let has_decision: bool = has_key(keys.clone(), "decision")
@@ -310,7 +305,7 @@ fn parse_answer_command(
             return Result.Err(failure("invalid_request", "invalid answer text"))
         }
         return Result.Ok(Command {
-            id: id.clone(), kind: kind.clone(), hash: hash.clone(), ref_id: ref_id.clone(), code: code.clone(), decision: "".clone(),
+            id: id.clone(), kind: kind.clone(), hash: hash.clone(), ref_id: ref_id.clone(), decision: "".clone(),
             user_approved: false, totp: Option.None, text: text, project: "".clone(),
             message: "".clone(), title: Option.None, worktree: Option.None, branch: Option.None,
             thread: "".clone(),
@@ -342,7 +337,7 @@ fn parse_answer_command(
         },
     };
     Result.Ok(Command {
-        id: id.clone(), kind: kind.clone(), hash: hash.clone(), ref_id: ref_id.clone(), code: code.clone(), decision: decision.clone(),
+        id: id.clone(), kind: kind.clone(), hash: hash.clone(), ref_id: ref_id.clone(), decision: decision.clone(),
         user_approved: true, totp: totp, text: "".clone(), project: "".clone(),
         message: "".clone(), title: Option.None, worktree: Option.None, branch: Option.None,
         thread: "".clone(),
@@ -376,7 +371,7 @@ fn parse_start_command(
         .Err(e) => return Result.Err(e),
     };
     Result.Ok(Command {
-        id: id.clone(), kind: kind.clone(), hash: hash.clone(), ref_id: "".clone(), code: "".clone(), decision: "".clone(),
+        id: id.clone(), kind: kind.clone(), hash: hash.clone(), ref_id: "".clone(), decision: "".clone(),
         user_approved: false, totp: Option.None, text: "".clone(), project: project,
         message: message, title: title, worktree: worktree, branch: branch, thread: "".clone(),
     })
@@ -397,7 +392,7 @@ fn parse_send_command(
         return Result.Err(failure("invalid_request", "invalid thread or message"))
     }
     Result.Ok(Command {
-        id: id.clone(), kind: kind.clone(), hash: hash.clone(), ref_id: "".clone(), code: "".clone(), decision: "".clone(),
+        id: id.clone(), kind: kind.clone(), hash: hash.clone(), ref_id: "".clone(), decision: "".clone(),
         user_approved: false, totp: Option.None, text: "".clone(), project: "".clone(),
         message: message, title: Option.None, worktree: Option.None, branch: Option.None,
         thread: thread,
@@ -466,7 +461,7 @@ pub fn parse(raw: [u8]) -> Result<Command, Failure> {
             let hash: str = sha256_hex(raw)
             if kind == TYPE_STATUS || kind == TYPE_PENDING {
                 return Result.Ok(Command {
-                    id: id.clone(), kind: kind.clone(), hash: hash.clone(), ref_id: "".clone(), code: "".clone(),
+                    id: id.clone(), kind: kind.clone(), hash: hash.clone(), ref_id: "".clone(),
                     decision: "".clone(), user_approved: false, totp: Option.None, text: "".clone(),
                     project: "".clone(), message: "".clone(), title: Option.None,
                     worktree: Option.None, branch: Option.None, thread: "".clone(),
