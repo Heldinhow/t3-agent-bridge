@@ -14,7 +14,7 @@ A ponte é escrita em **Blood** 0.0.23. A toolchain fixada e o fonte dela são b
 - `ponte/instalacao/` — config de exemplo, instaladores macOS/Windows, modelo de plist e notas de instalação.
 - `ponte/env.sh`, `ponte/env-win.sh`, `ponte/preparar-unix.sh`, `ponte/preparar-windows.sh` — preparação da toolchain fixada do Blood.
 - `docs/en/` e `docs/pt-BR/` — documentação do usuário (esta árvore).
-- `.github/workflows/bridge.yml` — CI: Linux nos pushes; Windows/macOS em tags `gate-*`.
+- `.github/workflows/bridge.yml` — CI: Linux, Windows e macOS em pull requests e na `main`.
 
 ## Compilar e testar
 

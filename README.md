@@ -77,7 +77,7 @@ flowchart LR
 
 ## Installation in short
 
-Requirements: T3 Code running locally, the T3 CLI (on Windows use the default T3 Code `t3.cmd` launcher; other `.cmd` files and any `.bat` are refused, and if T3 Code changes the launcher format the bridge shows a clear error until it is updated), `curl`, `git`, `bash`, and Python 3 only for running the test suites. Blood 0.0.23 is downloaded and verified by the prepare scripts; it is not in this repository.
+Requirements: T3 Code running locally, the T3 CLI (on Windows, the default `t3.cmd`), `curl`, `git`, `bash`, and Python 3 only for running the test suites. Blood 0.0.23 is downloaded and verified by the prepare scripts; it is not in this repository.
 
 Clone and build (see [installation](docs/en/installation.md) for full steps):
 

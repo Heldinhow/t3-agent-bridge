@@ -77,7 +77,7 @@ O `ponte run` executa os streams de eventos, o reconciliador, os workers de outb
 
 ## Instalação resumida
 
-Requisitos: T3 Code rodando localmente, a CLI do T3 (no Windows use o lançador padrão `t3.cmd` do T3 Code; outros `.cmd` e todo `.bat` são recusados, e se o T3 Code mudar o formato do lançador a ponte mostra um erro claro até ser atualizada), `curl`, `git`, `bash` e Python 3 apenas para rodar as suítes de teste. O Blood 0.0.23 é baixado e verificado pelos scripts de preparação; ele não está neste repositório.
+Requisitos: T3 Code rodando localmente, a CLI do T3 (no Windows, o `t3.cmd` padrão), `curl`, `git`, `bash` e Python 3 apenas para rodar as suítes de teste. O Blood 0.0.23 é baixado e verificado pelos scripts de preparação; ele não está neste repositório.
 
 Clone e compile (passo a passo completo em [instalação](docs/pt-BR/installation.md)):
 

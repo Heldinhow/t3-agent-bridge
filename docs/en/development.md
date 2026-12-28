@@ -14,7 +14,7 @@ The bridge is written in **Blood** 0.0.23. The pinned toolchain and its source a
 - `ponte/instalacao/` — example config, macOS/Windows installers, plist template and installation notes.
 - `ponte/env.sh`, `ponte/env-win.sh`, `ponte/preparar-unix.sh`, `ponte/preparar-windows.sh` — pinned Blood toolchain setup.
 - `docs/en/` and `docs/pt-BR/` — user documentation (this tree).
-- `.github/workflows/bridge.yml` — CI: Linux on pushes; Windows/macOS on `gate-*` tags.
+- `.github/workflows/bridge.yml` — CI: Linux, Windows and macOS on pull requests and on `main`.
 
 ## Build and test
 

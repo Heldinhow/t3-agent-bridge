@@ -468,7 +468,7 @@ pub fn validate_program(path: str) -> Result<(), str> {
         if !win_abs_path(path) { return Result.Err("program must be an absolute Windows path".clone()) }
         if win_bad_chars(path) { return Result.Err("program path contains invalid characters".clone()) }
         if ends_with_ci(path, ".cmd") || ends_with_ci(path, ".bat") {
-            return Result.Err("batch scripts (.bat/.cmd) are not allowed; configure a native .exe wrapper".clone())
+            return Result.Err("batch scripts (.bat/.cmd) are never run".clone())
         }
         if !(ends_with_ci(path, ".exe") || ends_with_ci(path, ".com")) {
             return Result.Err("program must be a native .exe or .com file".clone())

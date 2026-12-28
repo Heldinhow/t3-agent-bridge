@@ -33,7 +33,7 @@ de argv antigo aceito pelo command_folder.
   max_output_bytes = 200000 }`.
 - `t3cli.validate_program(path) -> Result<(), str>` (puro, conforme o sistema):
   Windows exige caminho absoluto com unidade e `.exe`/`.com`; `.cmd`/`.bat` são
-  recusados com mensagem explícita ("configure a native .exe wrapper"). POSIX
+  recusados com mensagem explícita ("batch scripts (.bat/.cmd) are never run"). POSIX
   exige caminho absoluto começando em `/`.
 - `t3cli.environment(cfg) -> Vec<str>`: mesmo ambiente mínimo de
   `token.env_minimo` (Windows: `HOME/USERPROFILE/APPDATA/LOCALAPPDATA/TEMP/TMP/
