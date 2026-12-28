@@ -12,7 +12,7 @@ ponte <create|start|hold|login-mcp|issue-operate|renew-mcp|renew-operate|verify-
 
 Flags: `--name <session>` (default `installation.name`), `--home <dir>`, `--t3-home <dir>`, `--tmp <dir>`, `--prazo-ms <ms>` (T3 CLI timeout for token issue/renew, default 30000), `--timeout-ms <ms>` (OAuth callback wait, default 300000), `--hold-ms <ms>` (`hold`, default 60000), `--since <ISO UTC>` (required for `report`, `YYYY-MM-DDTHH:MM:SSZ` or `YYYY-MM-DDTHH:MM:SS.mmmZ`). For `run`, `issue-operate` and `renew-operate`, omitted `--home`/`--t3-home`/`--tmp` default to `HOME`/`USERPROFILE`, `T3CODE_HOME` or `<home>/.t3`, and `<root>/tmp` (created private); explicit flags always win.
 
-On Windows, `paths.t3_cli` uses the default T3 Code `t3.cmd` launcher; other `.cmd` files and any `.bat` are refused, and if T3 Code changes the launcher format every T3 CLI command fails with a clear error until the bridge is updated.
+On Windows, if a T3 Code update changes the format of `t3.cmd`, every command that uses the T3 CLI fails with a clear error until the bridge is updated. Notices and answers keep working while the current tokens are valid.
 
 | Command | What it does |
 | --- | --- |

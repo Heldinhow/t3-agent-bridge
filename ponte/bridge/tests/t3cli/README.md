@@ -67,8 +67,8 @@ de argv antigo aceito pelo command_folder.
   interno antigo (560 s) e o prazo externo da command_folder.
 - A regra de caminho absoluto de `project`/`add-project` é a do spec (começa em
   `/`), a mesma da ponte original no macOS; caminhos Windows com unidade não são
-  aceitos nesses dois campos. O executável `paths.t3_cli`, ao contrário, segue o
-  formato absoluto nativo de cada sistema.
+  aceitos nesses dois campos. O caminho `paths.t3_cli`, ao contrário, segue o
+  formato absoluto de cada sistema; no Windows pode ser o `t3.cmd` do T3 Code.
 
 ## Prova
 
@@ -81,5 +81,6 @@ PRONTO=0 bash tests/t3cli/provar.sh
 A prova roda 100 vetores puros de `build_call`/`classify` (26 válidos, 74
 recusados) e executa um CLI falso nativo (o próprio binário de prova copiado com
 `.cfg`) para conferir argv, stdin, ambiente mínimo, cwd, saída limitada, timeout,
-repasse de exit code/stdout/stderr, executável ausente/relativo e a recusa de
-`.cmd`/`.bat` no Windows. Saída literal em `saida.txt`.
+repasse de exit code/stdout/stderr, executável ausente/relativo. No Windows, também
+confere quais `t3.cmd` são aceitos e a recusa de adulterados, de outros `.cmd` e de
+todo `.bat`. Saída literal em `saida.txt`.

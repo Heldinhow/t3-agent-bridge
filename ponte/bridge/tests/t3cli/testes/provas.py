@@ -566,14 +566,14 @@ def parte_launcher(binario, work, c):
     home_pp = os.path.join(ascii_dir, "home %% duplo")
     caso_ok("porcento_duplo", exe_ascii, entry_ascii, lpath_pp, home_pp)
 
-    def caso_recusa(label, cli_path, texto=None, detalhe_proibido=None):
+    def caso_recusa(label, cli_path, texto=None, detalhe_proibido=None, motivo="does not match what T3 Code writes"):
         if texto is not None:
             escrever_bytes(cli_path, texto)
         r = chamar_resolve(binario, cli_path)
         d = r.get("detail", "")
         ok = (r.get("ok") is False and r.get("kind") == "refused" and isinstance(d, str)
               and d and "T3 Code" in d
-              and "rewrite" in d and "update the bridge" in d
+              and "rewrite" in d and "update the bridge" in d and motivo in d
               and (detalhe_proibido is None or detalhe_proibido not in d))
         c.check("launcher." + label, ok, str(r)[:260])
 
@@ -610,32 +610,48 @@ def parte_launcher(binario, work, c):
     caso_recusa("tamper_u_com_ascii", l_ascii_u, render_launcher(exe_ascii, entry_ascii, l_ascii_u, home_ascii, force_unicode=True))
     uma_u_menos = valid_uni.replace("chcp %t3_codepage% >nul\r\n", "", 1)
     caso_recusa("tamper_u_parcial", p, uma_u_menos)
-    caso_recusa("tamper_porcento_sozinho", p, valid.replace("%%", "%", 1))
-    caso_recusa("tamper_aspas_valor", p, render_launcher(e_ok, en_ok, os.path.join(base, 't3 "aspas".cmd'), h_ok))
-    caso_recusa("tamper_controle_valor", p, render_launcher(e_ok, en_ok, os.path.join(base, "t3\x01ctl.cmd"), h_ok))
-    caso_recusa("tamper_valor_vazio", p, render_launcher(e_ok, en_ok, l_ok, ""))
-    caso_recusa("tamper_utf8_invalido", p, valid.encode("utf-8") + b"\xff\xfe")
-    caso_recusa("tamper_exe_unc", p, render_launcher(r"\\srv\share\t3.exe", en_ok, l_ok, h_ok))
-    caso_recusa("tamper_exe_cmd", p, render_launcher(os.path.join(base, "outro.cmd"), en_ok, l_ok, h_ok))
-    caso_recusa("tamper_exe_bat", p, render_launcher(os.path.join(base, "outro.bat"), en_ok, l_ok, h_ok))
-    caso_recusa("tamper_exe_txt", p, render_launcher(os.path.join(base, "outro.txt"), en_ok, l_ok, h_ok))
-    caso_recusa("tamper_exe_relativo", p, render_launcher("t3.exe", en_ok, l_ok, h_ok))
-    caso_recusa("tamper_exe_chars", p, render_launcher(os.path.join(base, "bad|t3.exe"), en_ok, l_ok, h_ok))
-    caso_recusa("tamper_entry_relativo", p, render_launcher(e_ok, "bin.mjs", l_ok, h_ok))
-    caso_recusa("tamper_entry_unc", p, render_launcher(e_ok, r"\\srv\share\bin.mjs", l_ok, h_ok))
-    caso_recusa("tamper_entry_chars", p, render_launcher(e_ok, os.path.join(base, "bad|bin.mjs"), l_ok, h_ok))
+    caso_recusa("tamper_porcento_sozinho", p, valid.replace("%%USERPROFILE%%", "%USERPROFILE%%", 1), motivo="lone % sign")
+    caso_recusa("tamper_aspas_valor", p, render_launcher(e_ok, en_ok, os.path.join(base, 't3 "aspas".cmd'), h_ok), motivo="invalid value")
+    caso_recusa("tamper_controle_valor", p, render_launcher(e_ok, en_ok, os.path.join(base, "t3\x01ctl.cmd"), h_ok), motivo="invalid value")
+    caso_recusa("tamper_valor_vazio", p, render_launcher(e_ok, en_ok, l_ok, ""), motivo="invalid value")
+    caso_recusa("tamper_utf8_invalido", p, valid.encode("utf-8") + b"\xff\xfe", motivo="not valid UTF-8")
+    caso_recusa("tamper_exe_unc", p, render_launcher(r"\\srv\share\t3.exe", en_ok, l_ok, h_ok), motivo="executable must be an absolute Windows path")
+    caso_recusa("tamper_exe_cmd", p, render_launcher(os.path.join(base, "outro.cmd"), en_ok, l_ok, h_ok), motivo="executable cannot be a batch script")
+    caso_recusa("tamper_exe_bat", p, render_launcher(os.path.join(base, "outro.bat"), en_ok, l_ok, h_ok), motivo="executable cannot be a batch script")
+    caso_recusa("tamper_exe_txt", p, render_launcher(os.path.join(base, "outro.txt"), en_ok, l_ok, h_ok), motivo="executable must be a native")
+    caso_recusa("tamper_exe_relativo", p, render_launcher("t3.exe", en_ok, l_ok, h_ok), motivo="executable must be an absolute Windows path")
+    caso_recusa("tamper_exe_chars", p, render_launcher(os.path.join(base, "bad|t3.exe"), en_ok, l_ok, h_ok), motivo="executable path contains invalid characters")
+    caso_recusa("tamper_entry_relativo", p, render_launcher(e_ok, "bin.mjs", l_ok, h_ok), motivo="entry script must be")
+    caso_recusa("tamper_entry_unc", p, render_launcher(e_ok, r"\\srv\share\bin.mjs", l_ok, h_ok), motivo="entry script must be")
+    caso_recusa("tamper_entry_chars", p, render_launcher(e_ok, os.path.join(base, "bad|bin.mjs"), l_ok, h_ok), motivo="entry script must be")
     marcador = "MARCADOR-NO-CONTEUDO-4f2"
     caso_recusa("tamper_sem_vazar_conteudo", p,
                 valid.replace("@echo off\r\n", "@echo off\r\necho " + marcador + " > marcador.txt\r\n"),
                 detalhe_proibido=marcador)
-    caso_recusa("tamper_grande", p, valid + ("x" * 20000))
+    caso_recusa("tamper_grande", p, valid + ("x" * 20000), motivo="small regular file")
     # Cria o diretorio com extensao .cmd para a recusa por nao ser arquivo regular.
     d_cmd = os.path.join(base, "pasta.cmd")
     os.makedirs(d_cmd, exist_ok=True)
-    caso_recusa("tamper_diretorio", d_cmd)
+    caso_recusa("tamper_diretorio", d_cmd, motivo="small regular file")
+    # Executavel que e uma pasta e link simbolico no lugar do launcher.
+    exe_dir = os.path.join(base, "pasta.exe")
+    os.makedirs(exe_dir, exist_ok=True)
+    caso_recusa("tamper_exe_diretorio", p, render_launcher(exe_dir, en_ok, l_ok, h_ok), motivo="not a regular file")
+    alvo = os.path.join(base, "alvo_valido.cmd")
+    link = os.path.join(base, "link.cmd")
+    escrever_bytes(alvo, render_launcher(e_ok, en_ok, link, h_ok))
+    try:
+        os.symlink(alvo, link)
+        com_link = True
+    except OSError:
+        com_link = False
+    if com_link:
+        caso_recusa("tamper_link_simbolico", link, motivo="small regular file")
+    else:
+        c.info("launcher.tamper_link_simbolico: pulado, sem permissao para criar link simbolico")
     # .bat nunca e lido, mesmo com o conteudo exato do modelo.
     bat = os.path.join(base, "t3.bat")
-    caso_recusa("bat_sempre_recusado", bat, render_launcher(e_ok, en_ok, bat, h_ok))
+    caso_recusa("bat_sempre_recusado", bat, render_launcher(e_ok, en_ok, bat, h_ok), motivo="never writes .bat")
     # .cmd que nao e o modelo.
     outro = os.path.join(base, "outro_qualquer.cmd")
     caso_recusa("cmd_qualquer_recusado", outro, "@echo off\r\necho marcador\r\n")

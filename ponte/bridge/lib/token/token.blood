@@ -1262,19 +1262,8 @@ fn preparar_comando_cli(cfg: ConfigCli, args: Vec<str>) -> std.sys.Command
         fail ErroToken.novo("spawn", "caminho da CLI invalido ou nao absoluto")
     }
     let cmd: std.sys.Command = std.sys.command(target.program.clone())
-    let pi: u64 = 0u64
-    while pi < target.prefix_args.len() {
-        std.sys.arg(mut cmd, target.prefix_args.get(pi) ?? "".clone())
-        pi += 1u64
-    }
-    for a in args { std.sys.arg(mut cmd, a.clone()) }
-    let env: Vec<str> = env_minimo(cfg)
-    let ei: u64 = 0u64
-    while ei < target.env.len() {
-        env.push(target.env.get(ei) ?? "".clone())
-        ei += 1u64
-    }
-    cmd.env = Option.Some(env)
+    for a in launcher.arguments(target, args) { std.sys.arg(mut cmd, a.clone()) }
+    cmd.env = Option.Some(launcher.environment(target, env_minimo(cfg)))
     std.sys.timeout(mut cmd, cfg.prazo_ms * 1_000_000u64)
     cmd
 }

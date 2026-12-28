@@ -133,46 +133,54 @@ fn has_non_ascii(v: str) -> bool {
     false
 }
 
+// The four values T3 Code writes into the launcher, with '%' already decoded.
+struct LauncherValues {
+    executable: str,
+    entry: str,
+    launcher_path: str,
+    home: str,
+}
+
 // The template T3 Code renders, joined with CRLF and ending in CRLF. The four
 // codepage lines are present exactly when one of the values is non-ASCII.
-fn render(exe: str, entry: str, lpath: str, home: str) -> str {
-    let exe_e: str = encode_percent(exe.clone())
-    let entry_e: str = encode_percent(entry.clone())
-    let lpath_e: str = encode_percent(lpath.clone())
-    let home_e: str = encode_percent(home.clone())
-    let uni: bool = has_non_ascii(exe) || has_non_ascii(entry) || has_non_ascii(lpath) || has_non_ascii(home)
+fn render(v: LauncherValues) -> str {
+    let executable: str = encode_percent(v.executable.clone())
+    let entry: str = encode_percent(v.entry.clone())
+    let launcher_path: str = encode_percent(v.launcher_path.clone())
+    let home: str = encode_percent(v.home.clone())
+    let unicode: bool = has_non_ascii(executable) || has_non_ascii(entry) || has_non_ascii(launcher_path) || has_non_ascii(home)
     let out: str = ""
     out.push("@echo off\r\n")
     out.push("rem Written by T3 Code: runs the desktop app's bundled t3 CLI.\r\n")
     out.push("setlocal EnableExtensions DisableDelayedExpansion\r\n")
-    if uni {
+    if unicode {
         out.push("for /f \"tokens=2 delims=:.\" %%c in ('chcp') do set \"t3_codepage=%%c\"\r\n")
         out.push("chcp 65001 >nul\r\n")
     }
     out.push("set \"T3CODE_CLI_PATH=")
-    out.push(lpath_e)
+    out.push(launcher_path)
     out.push("\"\r\n")
     out.push("if not defined T3CODE_HOME set \"T3CODE_HOME=")
-    out.push(home_e)
+    out.push(home)
     out.push("\"\r\n")
     out.push("set \"ELECTRON_RUN_AS_NODE=1\"\r\n")
     out.push("set \"T3CODE_DESKTOP_CLI_LAUNCHER=1\"\r\n")
     out.push("if exist \"")
-    out.push(exe_e)
+    out.push(executable)
     out.push("\" goto run\r\n")
-    if uni {
+    if unicode {
         out.push("chcp %t3_codepage% >nul\r\n")
     }
     out.push("echo T3 Code has moved or been removed. Open the app once to update this command. 1>&2\r\n")
     out.push("exit /b 127\r\n")
     out.push(":run\r\n")
     out.push("\"")
-    out.push(exe_e)
+    out.push(executable)
     out.push("\" \"")
-    out.push(entry_e)
+    out.push(entry)
     out.push("\" %*\r\n")
     out.push("set \"t3_exit=%ERRORLEVEL%\"\r\n")
-    if uni {
+    if unicode {
         out.push("chcp %t3_codepage% >nul\r\n")
     }
     out.push("exit /b %t3_exit%\r\n")
@@ -203,98 +211,86 @@ fn entry_ok(p: str) -> bool {
     win_abs_path(p.clone()) && !win_bad_chars(p)
 }
 
-fn target_for(exe: str, entry: str, lpath: str) -> Target {
-    let prefix: Vec<str> = Vec.new()
-    prefix.push(entry.clone())
-    let env: Vec<str> = Vec.new()
-    env.push("T3CODE_CLI_PATH=${lpath}")
-    env.push("ELECTRON_RUN_AS_NODE=1")
-    env.push("T3CODE_DESKTOP_CLI_LAUNCHER=1")
-    Target { program: exe.clone(), prefix_args: prefix, env: env }
+fn mismatch() -> ResolveError {
+    refused("launcher .cmd does not match what T3 Code writes")
 }
 
-fn parse_launcher(text: str) -> Result<Target, ResolveError> needs { std.sys.Fs } {
-    let parts: Vec<str> = std.text.split(text.clone(), "\r\n")
-    let n: u64 = parts.len()
-    let cli_i: u64 = 0u64
-    let home_i: u64 = 0u64
-    let exist_i: u64 = 0u64
-    let run_i: u64 = 0u64
-    if n == 15u64 {
-        cli_i = 3u64
-        home_i = 4u64
-        exist_i = 7u64
-        run_i = 11u64
-    } else if n == 19u64 {
-        cli_i = 5u64
-        home_i = 6u64
-        exist_i = 9u64
-        run_i = 14u64
-    } else {
-        return Result.Err(refused("launcher .cmd does not match what T3 Code writes"))
+// One value of the launcher: the text between an exact prefix and suffix, decoded.
+fn field(line: str, prefix: str, suffix: str) -> str fails { ResolveError } {
+    match between(line, prefix, suffix) {
+        Option.Some(raw) => match decode_percent(raw) {
+            Option.Some(v) => v,
+            Option.None => fail refused("launcher .cmd has a lone % sign"),
+        },
+        Option.None => fail mismatch(),
     }
-    if (parts.get(n - 1u64) ?? "x".clone()) != "" {
-        return Result.Err(refused("launcher .cmd does not match what T3 Code writes"))
+}
+
+// The extracted values only count if rendering them again gives the same bytes.
+fn read_values(text: str) -> LauncherValues fails { ResolveError } {
+    let lines: Vec<str> = std.text.split(text.clone(), "\r\n")
+    // 15 pieces without the codepage lines, 19 with them.
+    let unicode: bool = lines.len() == 19u64
+    if !unicode && lines.len() != 15u64 { fail mismatch() }
+    let before: u64 = if unicode { 2u64 } else { 0u64 }
+    let after: u64 = if unicode { 3u64 } else { 0u64 }
+    let run_line: str = lines[11u64 + after].clone()
+    let pair: Vec<str> = std.text.split(run_line, "\" \"")
+    if pair.len() != 2u64 { fail mismatch() }
+    let v: LauncherValues = LauncherValues {
+        executable: field(pair[0u64].clone(), "\"", "")?,
+        entry: field(pair[1u64].clone(), "", "\" %*")?,
+        launcher_path: field(lines[3u64 + before].clone(), "set \"T3CODE_CLI_PATH=", "\"")?,
+        home: field(lines[4u64 + before].clone(), "if not defined T3CODE_HOME set \"T3CODE_HOME=", "\"")?,
     }
-    let cli_raw: str = match between(parts[cli_i].clone(), "set \"T3CODE_CLI_PATH=", "\"") {
-        Option.Some(v) => v,
-        Option.None => return Result.Err(refused("launcher .cmd does not match what T3 Code writes")),
+    if render(v) != text { fail mismatch() }
+    v
+}
+
+fn target_from(text: str) -> Target needs { std.sys.Fs } fails { ResolveError } {
+    let v: LauncherValues = read_values(text)?
+    if !valid_value(v.executable.clone()) || !valid_value(v.entry.clone()) || !valid_value(v.launcher_path.clone()) || !valid_value(v.home.clone()) {
+        fail refused("launcher .cmd has an invalid value (empty, control character or quote)")
     }
-    let home_raw: str = match between(parts[home_i].clone(), "if not defined T3CODE_HOME set \"T3CODE_HOME=", "\"") {
-        Option.Some(v) => v,
-        Option.None => return Result.Err(refused("launcher .cmd does not match what T3 Code writes")),
-    }
-    let exe_raw: str = match between(parts[exist_i].clone(), "if exist \"", "\" goto run") {
-        Option.Some(v) => v,
-        Option.None => return Result.Err(refused("launcher .cmd does not match what T3 Code writes")),
-    }
-    let inner: str = match between(parts[run_i].clone(), "\"", "\" %*") {
-        Option.Some(v) => v,
-        Option.None => return Result.Err(refused("launcher .cmd does not match what T3 Code writes")),
-    }
-    let pair: Vec<str> = std.text.split(inner, "\" \"")
-    if pair.len() != 2u64 {
-        return Result.Err(refused("launcher .cmd does not match what T3 Code writes"))
-    }
-    let exe: str = match decode_percent(exe_raw) {
-        Option.Some(v) => v,
-        Option.None => return Result.Err(refused("launcher .cmd has a lone % sign")),
-    }
-    let entry: str = match decode_percent(pair[1u64].clone()) {
-        Option.Some(v) => v,
-        Option.None => return Result.Err(refused("launcher .cmd has a lone % sign")),
-    }
-    let lpath: str = match decode_percent(cli_raw) {
-        Option.Some(v) => v,
-        Option.None => return Result.Err(refused("launcher .cmd has a lone % sign")),
-    }
-    let home: str = match decode_percent(home_raw) {
-        Option.Some(v) => v,
-        Option.None => return Result.Err(refused("launcher .cmd has a lone % sign")),
-    }
-    if render(exe.clone(), entry.clone(), lpath.clone(), home.clone()) != text {
-        return Result.Err(refused("launcher .cmd does not match what T3 Code writes"))
-    }
-    if !valid_value(exe.clone()) || !valid_value(entry.clone()) || !valid_value(lpath.clone()) || !valid_value(home.clone()) {
-        return Result.Err(refused("launcher .cmd has an invalid value (empty, control character or quote)"))
-    }
-    match executable_problem(exe.clone()) {
-        Option.Some(problem) => return Result.Err(refused("launcher .cmd ${problem}")),
+    match executable_problem(v.executable.clone()) {
+        Option.Some(problem) => fail refused("launcher .cmd ${problem}"),
         Option.None => (),
     }
-    if !entry_ok(entry.clone()) {
-        return Result.Err(refused("launcher .cmd entry script must be an absolute drive path"))
+    if !entry_ok(v.entry.clone()) {
+        fail refused("launcher .cmd entry script must be an absolute drive path")
     }
-    let stat_opt: Option<std.sys.Stat> = try {
-        Option.Some(std.sys.Fs.stat(exe.clone())?)
+    let kind: Option<std.sys.FileKind> = try {
+        Option.Some(std.sys.Fs.stat(v.executable.clone())?.kind)
     } catch {
         e => Option.None,
     };
-    if stat_opt is Option.None {
-        return Result.Err(not_found("T3 CLI executable named by the launcher was not found"))
+    match kind {
+        Option.Some(k) => {
+            if !(k is std.sys.FileKind.File) { fail refused("launcher .cmd executable is not a regular file") }
+        },
+        Option.None => fail not_found("T3 CLI executable named by the launcher was not found"),
     }
-    Result.Ok(target_for(exe, entry, lpath))
+    let prefix_args: Vec<str> = Vec.new()
+    prefix_args.push(v.entry.clone())
+    let env: Vec<str> = Vec.new()
+    env.push("T3CODE_CLI_PATH=${v.launcher_path}")
+    env.push("ELECTRON_RUN_AS_NODE=1")
+    env.push("T3CODE_DESKTOP_CLI_LAUNCHER=1")
+    Target { program: v.executable.clone(), prefix_args: prefix_args, env: env }
 }
+
+fn concat(first: Vec<str>, second: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for s in first { out.push(s.clone()) }
+    for s in second { out.push(s.clone()) }
+    out
+}
+
+// Full argument list: what the launcher puts first, then the caller's arguments.
+pub fn arguments(target: Target, args: Vec<str>) -> Vec<str> { concat(target.prefix_args.clone(), args) }
+
+// Full environment: the caller's minimal environment, then the launcher's entries.
+pub fn environment(target: Target, base: Vec<str>) -> Vec<str> { concat(base, target.env.clone()) }
 
 pub fn resolve(cli_path: str) -> Result<Target, ResolveError> needs { std.sys.Fs } {
     if !(std.os.target() is .Windows) {
@@ -316,7 +312,7 @@ pub fn resolve(cli_path: str) -> Result<Target, ResolveError> needs { std.sys.Fs
         return Result.Err(refused("launcher .cmd path contains invalid characters"))
     }
     let bytes_res: Result<std.bytes.Bytes, std.sys.IoError> = try {
-        Result.Ok(std.sys.Fs.read_regular_bounded(cli_path.clone(), MAX_LAUNCHER_BYTES)?)
+        Result.Ok(std.sys.Fs.read_regular_bounded_nofollow(cli_path.clone(), MAX_LAUNCHER_BYTES)?)
     } catch {
         e => Result.Err(e),
     };
@@ -338,5 +334,10 @@ pub fn resolve(cli_path: str) -> Result<Target, ResolveError> needs { std.sys.Fs
         Option.Some(v) => v,
         Option.None => return Result.Err(refused("T3 CLI launcher .cmd is not valid UTF-8")),
     };
-    parse_launcher(text)
+    let parsed: Result<Target, ResolveError> = try {
+        Result.Ok(target_from(text)?)
+    } catch {
+        e => Result.Err(e),
+    };
+    parsed
 }

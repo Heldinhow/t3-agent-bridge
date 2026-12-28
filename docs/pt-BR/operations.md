@@ -12,7 +12,7 @@ ponte <create|start|hold|login-mcp|issue-operate|renew-mcp|renew-operate|verify-
 
 Flags: `--name <sessão>` (padrão `installation.name`), `--home <dir>`, `--t3-home <dir>`, `--tmp <dir>`, `--prazo-ms <ms>` (timeout da CLI do T3 para issue/renew, padrão 30000), `--timeout-ms <ms>` (espera do callback OAuth, padrão 300000), `--hold-ms <ms>` (`hold`, padrão 60000), `--since <ISO UTC>` (obrigatório em `report`, `YYYY-MM-DDTHH:MM:SSZ` ou `YYYY-MM-DDTHH:MM:SS.mmmZ`). Em `run`, `issue-operate` e `renew-operate`, `--home`/`--t3-home`/`--tmp` omitidos assumem `HOME`/`USERPROFILE`, `T3CODE_HOME` ou `<home>/.t3`, e `<root>/tmp` (criado privado); flags explícitas sempre vencem.
 
-No Windows, `paths.t3_cli` usa o lançador padrão `t3.cmd` do T3 Code; outros `.cmd` e todo `.bat` são recusados, e se o T3 Code mudar o formato do lançador todo comando de CLI do T3 falha com erro claro até a ponte ser atualizada.
+No Windows, se uma atualização do T3 Code mudar o formato do `t3.cmd`, todo comando que usa a CLI do T3 falha com erro claro até a ponte ser atualizada. Avisos e respostas continuam funcionando enquanto os tokens atuais forem válidos.
 
 | Comando | O que faz |
 | --- | --- |

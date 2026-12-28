@@ -51,6 +51,6 @@ Run it alone with `PRONTO=1 bash tests/docs/provar.sh` after building the helper
 
 - Keep protocol behavior in `lib/protocol` and transport behavior in `app/http_api.blood` / `lib/command_folder`; new command types get their own handler file under `app/` and are wired in the protocol executor.
 - Never log, print or journal secrets, Bearer tokens, TOTP codes or raw command bodies; `t3.answer` journal hashes exclude the TOTP field.
-- File permissions and ownership checks are mandatory on every read/write (`lib/cfg/secure_fs`); tests cover POSIX and Windows ACL behavior.
+- File permissions and ownership checks are mandatory on every read/write of the bridge's own files (`lib/cfg/secure_fs`); tests cover POSIX and Windows ACL behavior. The T3 Code launcher is not one of them: it belongs to T3 Code and is trusted by its exact content (ADR 0002).
 - Do not add personal paths, real hosts, users or secrets to docs or tests; use `example.invalid` and placeholders.
 - Keep `docs/en` and `docs/pt-BR` equivalent in section structure and examples; run the docs test after changing either tree.

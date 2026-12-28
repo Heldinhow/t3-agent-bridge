@@ -7,7 +7,7 @@ This guide installs the bridge on the same machine where T3 Code runs, creates t
 ## Requirements
 
 - **T3 Code** running locally and reachable on loopback (`http://127.0.0.1:<port>` or `http://localhost:<port>`), with MCP `/mcp` (OAuth discovery/PKCE and the events extension) and the internal WebSocket (`/ws?orchestrationProtocol=2`). The bridge never opens T3's database.
-- **T3 CLI** at an absolute path. On Windows use the default T3 Code `t3.cmd` launcher; other `.cmd` files and any `.bat` are refused, and if T3 Code changes the launcher format the bridge shows a clear error until it is updated.
+- **T3 CLI** at an absolute path. On Windows use the default `t3.cmd` (see [configuration](configuration.md)).
 - **Build tools** (not needed with a prebuilt binary): `bash`, `git`, `curl`, `tar`, `sha256sum` or `shasum`. The prepare scripts download Blood 0.0.23, verify its SHA-256 and clone the pinned Blood source commit into ignored folders; Blood is not included in this repository.
 - **Runtime**: `curl` at `/usr/bin/curl` on macOS/Linux or `C:/Windows/System32/curl.exe` on Windows for webhooks and `http_inbox`.
 - **Python 3** only for the test suites.
@@ -207,10 +207,9 @@ Two tokens are stored in `ponte.sqlite`:
 
 `verify-stored` checks both tokens live against T3 and prints `VERIFY mcp=Accepted operate=Accepted operate_ws=ok` on success; otherwise it exits non-zero with `verify_failed`. The daemon needs an unexpired `mcp-read` token (it exits with `mcp_token_missing` otherwise). A missing/expired `t3-operate` does not stop the daemon: it logs `RUN status=alert kind=operate_token reason=missing|expired`, notices still flow, and commands that need operate fail with `no_token` (or `NO_TOKEN` in the legacy argv path).
 
-
 ## First start checklist
 
-1. `config.json` is private and valid; `paths.t3_cli` is an absolute T3 CLI path (on Windows, the default `t3.cmd` launcher; other `.cmd` files and any `.bat` are refused).
+1. `config.json` is private and valid; `paths.t3_cli` is an absolute T3 CLI path.
 2. Every enabled channel has its required secrets: `<id>.output` for webhook, `<id>.input` for `http_api`/`http_inbox` (32+ chars and unique for `http_api`), `<id>.totp` when `authenticator` is true.
 3. `ponte create <root>` ran once.
 4. `verify-stored <root>` printed all accepted/ok while the service was stopped.

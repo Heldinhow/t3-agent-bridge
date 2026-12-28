@@ -2704,10 +2704,13 @@ def parte_threads_launcher(c):
                 and len(chamadas_cli(marker1)) == 6 and len(chamadas_cli(marker2)) == 1,
                 r.text()[:180])
 
-        # 6. nada dos valores hostis vazou para log, registro ou respostas
+        # 6. nada dos valores hostis vazou para o log ou para o registro de comandos
         blob = ler(env.sc["log"]).encode()
+        registros = [d for p, d in arquivos_texto_sem_db(os.path.join(root, "journal"))]
+        c.check("launcher.registro_de_comandos_existe", len(registros) > 0, str(len(registros)))
+        blob += b"".join(registros)
         vazou = [m for m in marcadores_meta if m.encode("utf-8") in blob]
-        c.check("launcher.meta_sem_vazamento_log", len(vazou) == 0, str(vazou))
+        c.check("launcher.meta_sem_vazamento_log_registro", len(vazou) == 0, str(vazou))
     finally:
         rc, dt = env.stop()
         c.check("launcher.parada_limpa", rc == 0 and dt < 5.0, f"rc={rc} dt={dt:.2f}")

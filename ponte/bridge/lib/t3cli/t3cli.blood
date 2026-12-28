@@ -534,23 +534,7 @@ pub fn run_call(call: Call, timeout_ms: u64, cfg: Config, stop: std.tasks.Cancel
     } else {
         limit_ms
     }
-    let env: Vec<str> = environment(cfg.clone())
-    let ei: u64 = 0u64
-    while ei < target.env.len() {
-        env.push(target.env.get(ei) ?? "".clone())
-        ei += 1u64
-    }
-    let args_out: Vec<str> = Vec.new()
-    let pi: u64 = 0u64
-    while pi < target.prefix_args.len() {
-        args_out.push(target.prefix_args.get(pi) ?? "".clone())
-        pi += 1u64
-    }
-    let ai: u64 = 0u64
-    while ai < call.argv.len() {
-        args_out.push(call.argv.get(ai) ?? "".clone())
-        ai += 1u64
-    }
+    let env: Vec<str> = launcher.environment(target, environment(cfg.clone()))
     let cwd: str = if cfg.cwd.len > 0u64 { cfg.cwd.clone() } else { cfg.tmp.clone() }
     let stdin_bytes: Option<Vec<u8>> = match call.stdin.clone() {
         Option.Some(msg) => Option.Some(std.bytes.of_str(msg)),
@@ -558,7 +542,7 @@ pub fn run_call(call: Call, timeout_ms: u64, cfg: Config, stop: std.tasks.Cancel
     }
     let spec: runner.RunSpec = runner.RunSpec {
         program: target.program.clone(),
-        args: args_out.clone(),
+        args: launcher.arguments(target, call.argv.clone()),
         env: env,
         cwd: cwd,
         stdin: stdin_bytes,
