@@ -203,6 +203,11 @@ conta() {
   n=$(grep -c -a "$1" "$2" 2>/dev/null) || n=0
   echo "${n:-0}"
 }
+falhas() {
+  local n
+  n=$(grep -a -c -E 'CHECK FALHOU|RESULTADO GERAL: HA FALHAS' "$1" 2>/dev/null) || n=0
+  echo "${n:-0}"
+}
 if [ "$WIN" = "1" ]; then
   # Windows: command_folder pula a parte B (original ausente) e avisa_antes_de_matar -> 38 checks;
   # runner roda 14 checks exclusivos de Windows -> 53.
@@ -252,6 +257,24 @@ HTTP_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/http_api/saida.txt")
 HTTP_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/http_api/saida.txt")
 DOCS_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/docs/saida.txt")
 DOCS_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/docs/saida.txt")
+ST_FAIL=$(falhas "$BRIDGE/tests/store/saida.txt")
+CFG_FAIL=$(falhas "$BRIDGE/tests/cfg/saida.txt")
+TOK_FAIL=$(falhas "$BRIDGE/tests/token/saida.txt")
+APP_FAIL=$(falhas "$BRIDGE/tests/app/saida.txt")
+MB_FAIL=$(falhas "$BRIDGE/tests/command_folder/saida.txt")
+RN_FAIL=$(falhas "$BRIDGE/tests/runner/saida.txt")
+MCP_FAIL=$(falhas "$BRIDGE/tests/mcp/saida.txt")
+STATUS_FAIL=$(falhas "$BRIDGE/tests/status/saida.txt")
+T3CLI_FAIL=$(falhas "$BRIDGE/tests/t3cli/saida.txt")
+EV_FAIL=$(falhas "$BRIDGE/tests/events/saida.txt")
+OUT_FAIL=$(falhas "$BRIDGE/tests/outbox/saida.txt")
+WS_FAIL=$(falhas "$BRIDGE/tests/ws_t3/saida.txt")
+AR_FAIL=$(falhas "$BRIDGE/tests/arbiter/saida.txt")
+TOTP_FAIL=$(falhas "$BRIDGE/tests/totp/saida.txt")
+INBOX_FAIL=$(falhas "$BRIDGE/tests/http_inbox/saida.txt")
+PROTO_FAIL=$(falhas "$BRIDGE/tests/protocol/saida.txt")
+HTTP_FAIL=$(falhas "$BRIDGE/tests/http_api/saida.txt")
+DOCS_FAIL=$(falhas "$BRIDGE/tests/docs/saida.txt")
 TOTAL=$(( $(agora) - INICIO ))
 
 echo "=== resumo ==="
@@ -278,24 +301,24 @@ echo "http_inbox: rc=$R_INBOX checks=${INBOX_CHECKS} (min=47) geral_ok=${INBOX_O
 echo "http_api: rc=$R_HTTP checks=${HTTP_CHECKS} (min=130) geral_ok=${HTTP_OK} tempo=${T_HTTP}s"
 echo "docs:    rc=$R_DOCS checks=${DOCS_CHECKS} (min=30) geral_ok=${DOCS_OK} tempo=${T_DOCS}s"
 echo "tempo_total=${TOTAL}s"
-if [ "$R_STORE" = "0" ] && [ "$ST_PROVAS" = "17" ] && [ "$ST_OK" = "1" ] \
-   && [ "$R_CFG" = "0" ] && [ "$CFG_PARTES" = "7" ] && [ "$CFG_OK" = "1" ] \
-   && [ "$R_TOKEN" = "0" ] && [ "$TOK_OK" = "1" ] \
-   && [ "$R_APP" = "0" ] && [ "$APP_FALHAS" = "0" ] && [ "$APP_PARTES" = "10" ] && [ "$APP_OK" = "1" ] \
-   && [ "$R_MB" = "0" ] && [ "$MB_OK" = "1" ] && [ "$MB_CHECKS" -ge "$MB_MIN" ] \
-   && [ "$R_PROTO" = "0" ] && [ "$PROTO_OK" = "1" ] && [ "$PROTO_CHECKS" -ge 95 ] \
-   && [ "$R_RN" = "0" ] && [ "$RN_OK" = "1" ] && [ "$RN_CHECKS" -ge "$RN_MIN" ] \
-   && [ "$R_MCP" = "0" ] && [ "$MCP_OK" = "1" ] && [ "$MCP_CHECKS" -ge 73 ] \
-   && [ "$R_STATUS" = "0" ] && [ "$STATUS_OK" = "1" ] && [ "$STATUS_CHECKS" -ge 41 ] \
-   && [ "$R_T3CLI" = "0" ] && [ "$T3CLI_OK" = "1" ] && [ "$T3CLI_CHECKS" -ge 20 ] \
-   && [ "$R_EV" = "0" ] && [ "$EV_OK" = "1" ] && [ "$EV_CHECKS" -ge 178 ] \
-   && [ "$R_OUT" = "0" ] && [ "$OUT_OK" = "1" ] && [ "$OUT_CHECKS" -ge 30 ] \
-   && [ "$R_WS" = "0" ] && [ "$WS_OK" = "1" ] && [ "$WS_CHECKS" -ge 64 ] \
-   && [ "$R_AR" = "0" ] && [ "$AR_OK" = "1" ] && [ "$AR_CHECKS" -ge 87 ] \
-   && [ "$R_TOTP" = "0" ] && [ "$TOTP_OK" = "1" ] && [ "$TOTP_CHECKS" -ge 50 ] \
-   && [ "$R_INBOX" = "0" ] && [ "$INBOX_OK" = "1" ] && [ "$INBOX_CHECKS" -ge 47 ] \
-   && [ "$R_HTTP" = "0" ] && [ "$HTTP_OK" = "1" ] && [ "$HTTP_CHECKS" -ge 130 ] \
-   && [ "$R_DOCS" = "0" ] && [ "$DOCS_OK" = "1" ] && [ "$DOCS_CHECKS" -ge 30 ]; then
+if [ "$R_STORE" = "0" ] && [ "$ST_PROVAS" = "17" ] && [ "$ST_OK" -ge 1 ] && [ "$ST_FAIL" = "0" ] \
+   && [ "$R_CFG" = "0" ] && [ "$CFG_PARTES" = "7" ] && [ "$CFG_OK" -ge 1 ] && [ "$CFG_FAIL" = "0" ] \
+   && [ "$R_TOKEN" = "0" ] && [ "$TOK_OK" -ge 1 ] && [ "$TOK_FAIL" = "0" ] \
+   && [ "$R_APP" = "0" ] && [ "$APP_FALHAS" = "0" ] && [ "$APP_FAIL" = "0" ] && [ "$APP_PARTES" = "10" ] && [ "$APP_OK" -ge 1 ] \
+   && [ "$R_MB" = "0" ] && [ "$MB_OK" -ge 1 ] && [ "$MB_FAIL" = "0" ] && [ "$MB_CHECKS" -ge "$MB_MIN" ] \
+   && [ "$R_PROTO" = "0" ] && [ "$PROTO_OK" -ge 1 ] && [ "$PROTO_FAIL" = "0" ] && [ "$PROTO_CHECKS" -ge 95 ] \
+   && [ "$R_RN" = "0" ] && [ "$RN_OK" -ge 1 ] && [ "$RN_FAIL" = "0" ] && [ "$RN_CHECKS" -ge "$RN_MIN" ] \
+   && [ "$R_MCP" = "0" ] && [ "$MCP_OK" -ge 1 ] && [ "$MCP_FAIL" = "0" ] && [ "$MCP_CHECKS" -ge 73 ] \
+   && [ "$R_STATUS" = "0" ] && [ "$STATUS_OK" -ge 1 ] && [ "$STATUS_FAIL" = "0" ] && [ "$STATUS_CHECKS" -ge 41 ] \
+   && [ "$R_T3CLI" = "0" ] && [ "$T3CLI_OK" -ge 1 ] && [ "$T3CLI_FAIL" = "0" ] && [ "$T3CLI_CHECKS" -ge 20 ] \
+   && [ "$R_EV" = "0" ] && [ "$EV_OK" -ge 1 ] && [ "$EV_FAIL" = "0" ] && [ "$EV_CHECKS" -ge 178 ] \
+   && [ "$R_OUT" = "0" ] && [ "$OUT_OK" -ge 1 ] && [ "$OUT_FAIL" = "0" ] && [ "$OUT_CHECKS" -ge 30 ] \
+   && [ "$R_WS" = "0" ] && [ "$WS_OK" -ge 1 ] && [ "$WS_FAIL" = "0" ] && [ "$WS_CHECKS" -ge 64 ] \
+   && [ "$R_AR" = "0" ] && [ "$AR_OK" -ge 1 ] && [ "$AR_FAIL" = "0" ] && [ "$AR_CHECKS" -ge 87 ] \
+   && [ "$R_TOTP" = "0" ] && [ "$TOTP_OK" -ge 1 ] && [ "$TOTP_FAIL" = "0" ] && [ "$TOTP_CHECKS" -ge 50 ] \
+   && [ "$R_INBOX" = "0" ] && [ "$INBOX_OK" -ge 1 ] && [ "$INBOX_FAIL" = "0" ] && [ "$INBOX_CHECKS" -ge 47 ] \
+   && [ "$R_HTTP" = "0" ] && [ "$HTTP_OK" -ge 1 ] && [ "$HTTP_FAIL" = "0" ] && [ "$HTTP_CHECKS" -ge 130 ] \
+   && [ "$R_DOCS" = "0" ] && [ "$DOCS_OK" -ge 1 ] && [ "$DOCS_FAIL" = "0" ] && [ "$DOCS_CHECKS" -ge 30 ]; then
   echo "RESULTADO GERAL: TODOS OS CHECKS PASSARAM"
   exit 0
 else
