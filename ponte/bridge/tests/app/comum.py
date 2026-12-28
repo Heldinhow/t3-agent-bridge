@@ -395,8 +395,8 @@ def criar_config(root, port, cli_path):
         "paths": {"t3_cli": cli_path},
         "intervals": {"reconcile_s": 60},
         "limits": {
-            "mailbox_request_bytes": 524288,
-            "mailbox_output_bytes": 200000,
+            "command_request_bytes": 524288,
+            "command_output_bytes": 200000,
             "webhook_body_bytes": 1048576,
             "request_timeout_s": 600,
         },

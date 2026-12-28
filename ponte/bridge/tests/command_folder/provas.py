@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Provas do modulo mailbox (itens a, b, c, e, f, g)."""
+"""Provas do modulo command_folder (itens a, b, c, e, f, g)."""
 import concurrent.futures
 import hashlib
 import io
@@ -300,7 +300,7 @@ def parte_a(work):
             raw_bad_ok = False
     c.check("envelope.raw", raw_bad_ok)
 
-    # --- Mailbox.test_ping_round_trip_and_audit
+    # --- CommandFolder.test_ping_round_trip_and_audit
     d = mkdata(os.path.join(base, "ping"))
     inbox = os.path.join(d, "inbox")
     os.makedirs(inbox, mode=0o700, exist_ok=True)
@@ -323,9 +323,9 @@ def parte_a(work):
         dir_modes = all(dacl_aces(os.path.join(d, x)) == 3 for x in ("", "inbox", "outbox", "done"))
     else:
         dir_modes = all(stat.S_IMODE(os.stat(os.path.join(d, x)).st_mode) == 0o700 for x in ("", "inbox", "outbox", "done"))
-    c.check("mailbox.ping_round_trip", ok and modes_ok and dir_modes, f"ok={ok} modes={modes_ok} dirs={dir_modes} res={res}")
+    c.check("command_folder.ping_round_trip", ok and modes_ok and dir_modes, f"ok={ok} modes={modes_ok} dirs={dir_modes} res={res}")
 
-    # --- Mailbox.test_audit_keeps_no_output
+    # --- CommandFolder.test_audit_keeps_no_output
     d = mkdata(os.path.join(base, "audit"))
     t2 = os.path.join(base, "tools_audit")
     shutil.copytree(tools, t2)
@@ -338,13 +338,13 @@ def parte_a(work):
     audit_txt = open(os.path.join(d, "done", "s.result.json")).read()
     audit = json.loads(audit_txt)
     exp_sha = hashlib.sha256(res["stdout"].encode()).hexdigest()
-    c.check("mailbox.audit_no_output",
+    c.check("command_folder.audit_no_output",
             r.returncode == 0 and res and "SEGREDO" in res.get("stdout", "") and "SEGREDO" not in audit_txt
             and audit["stdout"]["bytes"] == len(res["stdout"].encode()) and audit["stdout"]["sha256"] == exp_sha
             and audit["stderr"]["bytes"] == len(res["stderr"].encode()),
             f"res={res} audit={audit}")
 
-    # --- Mailbox.test_an_id_never_runs_twice
+    # --- CommandFolder.test_an_id_never_runs_twice
     d = mkdata(os.path.join(base, "dup"))
     os.makedirs(os.path.join(d, "inbox"), mode=0o700)
     mkreq(d, "dup.json", {"argv": ["bridge-ping"]})
@@ -353,10 +353,10 @@ def parte_a(work):
     mkreq(d, "dup.json", {"argv": ["bridge-ping"]})
     r2 = run_bin(["accept-one", "--data", d, "--name", "dup.json"] + hflags(tools))
     o2 = json.loads(r2.stdout.strip())
-    c.check("mailbox.id_once", o1.get("accepted") is True and o2.get("accepted") is False and
+    c.check("command_folder.id_once", o1.get("accepted") is True and o2.get("accepted") is False and
             os.listdir(os.path.join(d, "inbox")) == [], f"{o1} {o2}")
 
-    # --- Mailbox.test_restart_reports_instead_of_repeating
+    # --- CommandFolder.test_restart_reports_instead_of_repeating
     d = mkdata(os.path.join(base, "restart"))
     os.makedirs(os.path.join(d, "inbox"), mode=0o700)
     mkreq(d, "cut.json", {"argv": W + ["send", "t1", "oi"]})
@@ -364,12 +364,12 @@ def parte_a(work):
     o = json.loads(r.stdout.strip())
     r = run_bin(["recover", "--data", d] + hflags(tools))
     res = outbox_json(d, "cut", 2)
-    c.check("mailbox.restart_interrupted",
+    c.check("command_folder.restart_interrupted",
             o.get("accepted") is True and res is not None and "interrupted" in (res.get("error") or "")
             and res.get("ok") is False and res.get("exit_code") is None,
             f"o={o} res={res}")
 
-    # --- Mailbox.test_hostile_entries
+    # --- CommandFolder.test_hostile_entries
     hroot = os.path.join(base, "hostile_root")
     os.makedirs(hroot, mode=0o700)
     d = mkdata(os.path.join(hroot, "data"))
@@ -402,9 +402,9 @@ def parte_a(work):
           and open(secret).read() == '{"argv": ["bridge-ping"]}'
           and sorted(os.listdir(hroot)) == ["data", "secret"]
           and esc is not None and esc.get("ok") is False and len(rej) == esperado_rej)
-    c.check("mailbox.hostile_entries", ok, f"o={o} rej={len(rej)} inbox={os.listdir(inbox)[:3]} esc={esc}")
+    c.check("command_folder.hostile_entries", ok, f"o={o} rej={len(rej)} inbox={os.listdir(inbox)[:3]} esc={esc}")
 
-    # --- Mailbox.test_half_written_request_gets_time_to_finish
+    # --- CommandFolder.test_half_written_request_gets_time_to_finish
     d = mkdata(os.path.join(base, "half"))
     os.makedirs(os.path.join(d, "inbox"), mode=0o700)
     mkreq(d, "slow.json", '{"argv": ["bri')
@@ -416,13 +416,13 @@ def parte_a(work):
     o2 = json.loads(r2.stdout.strip())
     res = outbox_json(d, "slow", 2)
     rec = open(os.path.join(d, "done", "slow.request.json"), "rb").read()
-    c.check("mailbox.half_written",
+    c.check("command_folder.half_written",
             o.get("accepted") is False and remains and o2.get("accepted") is False
             and res is not None and "not valid JSON" in (res.get("error") or "")
             and rec == b'{"argv": ["bri',
             f"o={o} remains={remains} o2={o2} res={res}")
 
-    # --- Mailbox.test_output_is_capped_while_reading
+    # --- CommandFolder.test_output_is_capped_while_reading
     d = mkdata(os.path.join(base, "cap"))
     t3 = os.path.join(base, "tools_cap")
     shutil.copytree(tools, t3)
@@ -432,12 +432,12 @@ def parte_a(work):
     mkreq(d, "cap.json", {"argv": R + ["health"], "timeout": 30})
     r = run_bin(["run-one", "--data", d, "--name", "cap.json"] + hflags(t3), timeout=30)
     res = outbox_json(d, "cap", 10)
-    c.check("mailbox.output_capped",
+    c.check("command_folder.output_capped",
             res is not None and len(res.get("stdout", "")) == 200000 and res.get("stderr") == "e"
             and res.get("truncated") is True and res.get("exit_code") == 0,
             f"res_len={None if res is None else len(res.get('stdout',''))} res_keys={None if res is None else list(res)[:4]}")
 
-    # --- Mailbox.test_timeout_stops_the_whole_process_group
+    # --- CommandFolder.test_timeout_stops_the_whole_process_group
     d = mkdata(os.path.join(base, "tout"))
     t4 = os.path.join(base, "tools_tout")
     shutil.copytree(tools, t4)
@@ -460,12 +460,12 @@ def parte_a(work):
     res = outbox_json(d, "t", 5)
     time.sleep(0.2)
     spid = int(open(pidf).read()) if os.path.exists(pidf) else 0
-    c.check("mailbox.timeout_group",
+    c.check("command_folder.timeout_group",
             res is not None and res.get("ok") is False and "timeout" in (res.get("error") or "")
             and spid > 0 and not pid_vivo(spid),
             f"res={res} pid={spid}")
 
-    # --- Mailbox.test_child_environment_and_no_shell
+    # --- CommandFolder.test_child_environment_and_no_shell
     d = mkdata(os.path.join(base, "env"))
     t5 = os.path.join(base, "tools_env")
     shutil.copytree(tools, t5)
@@ -486,7 +486,7 @@ def parte_a(work):
                 and argv_d == ["answer", "r1", "$(id); `id`"])
     except Exception:
         parsed = None
-    c.check("mailbox.child_env_no_shell", e_ok, f"res={res} parsed={parsed}")
+    c.check("command_folder.child_env_no_shell", e_ok, f"res={res} parsed={parsed}")
 
     # --- Daemon.test_waiting_call_does_not_block_and_is_not_repeated
     d = mkdata(os.path.join(base, "daemon_wait"))
@@ -528,7 +528,7 @@ def parte_a(work):
     finally:
         stop_daemon(p2)
 
-    # --- Daemon.test_only_one_daemon_serves_a_mailbox
+    # --- Daemon.test_only_one_daemon_serves_a_command_folder
     d = mkdata(os.path.join(base, "daemon_lock"))
     p, _ = start_daemon(d, tools, extra=[])
     try:
@@ -565,13 +565,13 @@ def parte_a(work):
         r = run_bin(["run-one", "--data", d, "--name", "loose.json"] + hflags(tools))
         cres = outbox_json(d, "loose", 2)
         req_arquivado = os.path.join(d, "done", "loose.request.json")
-        c.check("mailbox.dacl_herdada_do_inbox_aceita", cres is not None and cres.get("ok") is True
+        c.check("command_folder.dacl_herdada_do_inbox_aceita", cres is not None and cres.get("ok") is True
                 and os.listdir(os.path.join(d, "inbox")) == [] and dacl_aces(req_arquivado) == 3, f"res={cres} aces={dacl_aces(req_arquivado)}")
     else:
         os.chmod(pth, 0o644)
         r = run_bin(["run-one", "--data", d, "--name", "loose.json"] + hflags(tools))
         cres = outbox_json(d, "loose", 2)
-        c.check("mailbox.modo_0644_aceito", cres is not None and cres.get("ok") is True
+        c.check("command_folder.modo_0644_aceito", cres is not None and cres.get("ok") is True
                 and os.listdir(os.path.join(d, "inbox")) == [], f"res={cres}")
 
     # --- queda entre a resposta e a auditoria: a resposta boa fica
@@ -589,7 +589,7 @@ def parte_a(work):
     p, _ = start_daemon(d, tools, extra=[])
     stop_daemon(p)
     ruim = outbox_json(d, "ruim", 2)
-    c.check("mailbox.queda_entre_resposta_e_auditoria",
+    c.check("command_folder.queda_entre_resposta_e_auditoria",
             open(os.path.join(d, "outbox", "bom.json"), "rb").read() == resposta
             and os.path.exists(audit) and json.load(open(audit)) == antes
             and "interrupted" in ((ruim or {}).get("error") or ""), f"ruim={ruim}")

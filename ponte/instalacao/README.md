@@ -6,10 +6,10 @@ Nada aqui é executado automaticamente pelas provas.
 ## Conteúdo
 
 - `config.example.json`: configuração `version: 2` com 3 canais de exemplo
-  (Muse por mailbox + webhook no formato `muse`; Max com `http_inbox` + `standard-webhooks`
+  (Muse por command_folder + webhook no formato `muse`; Max com `http_inbox` + `standard-webhooks`
   no formato `max`; um canal desligado). Troque endereços, caminhos e nomes.
   No Windows, `paths.t3_cli` precisa ser um executável nativo absoluto (`.exe`/`.com`);
-  `.cmd`/`.bat` são recusados. Caminhos de mailbox também precisam ser absolutos no sistema.
+  `.cmd`/`.bat` são recusados. Caminhos de command_folder também precisam ser absolutos no sistema.
 - `com.ponte.blood.plist`: modelo de LaunchAgent do macOS, label própria `com.ponte.blood`
   (`RunAtLoad`, `KeepAlive`, `ThrottleInterval` 10, `Umask` 63, log em `ponte.log`).
   Os marcadores `__BIN__` e `__DATA__` são substituídos por `instalar-mac.sh`.
@@ -40,8 +40,8 @@ dígitos e o `ref`/`code` do pedido; sem `<id>.totp` válido a aprovação falha
 `RUN status=alert kind=totp_not_enrolled`. Gere o segredo (por exemplo 20 bytes aleatórios
 em base32, ou via `totp.enroll_random(raiz, id)` do módulo `lib/totp`), grave em
 `secrets/<id>.totp` com permissão privada e cadastre no aplicativo autenticador com
-`totp.otpauth_uri(install_name, id, segredo)`. A entrada `mailbox` não tem campo TOTP no
-envelope, então aprovar pela mailbox só funciona com `"authenticator": false` explícito
+`totp.otpauth_uri(install_name, id, segredo)`. A entrada `command_folder` não tem campo TOTP no
+envelope, então aprovar pelo command_folder só funciona com `"authenticator": false` explícito
 (como no canal Muse de instalação); negar continua funcionando com o autenticador ligado.
 Não há comando de produção de CLI para cadastrar TOTP; o cadastro é manual (ou pelas
 funções do módulo `lib/totp`). O canal nunca imprime o segredo em log nem em resposta.

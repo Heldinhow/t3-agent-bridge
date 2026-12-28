@@ -1,11 +1,11 @@
 Package {
-    name: "mailbox_tests"
-    entry: "mailbox_prova.main"
+    name: "command_folder_tests"
+    entry: "command_folder_prova.main"
     ffi: Ffi { symbols: [] }
     caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
     deps: [
         Dep { name: "cfg", source: .Path { path: "../../lib/cfg" }, caps: [.Clock, .Fs], allow_ffi: true }
         Dep { name: "runner", source: .Path { path: "../../lib/runner" }, caps: [.Process, .Clock, .Fs], allow_ffi: true }
-        Dep { name: "mailbox", source: .Path { path: "../../lib/mailbox" }, caps: [.Fs, .Clock, .Process, .Stdio, .Scheduler], allow_ffi: true }
+        Dep { name: "command_folder", source: .Path { path: "../../lib/command_folder" }, caps: [.Fs, .Clock, .Process, .Stdio, .Scheduler], allow_ffi: true }
     ]
 }

@@ -21,15 +21,15 @@ temporário ou o T3 isolado). O token nunca aparece em JSON, erro ou saída.
   `kind` é o nome do erro do `mcp` (`no_token`, `token_refused`,
   `malformed_response`, `unreachable`, `timeout`, ...); `detail` é sempre palavra
   fixa do `mcp`. Código de saída no comando: 3 para token, 4 para MCP/conexão.
-- `status.classify_argv(argv) -> mailbox.Classification`: aceita exatamente
+- `status.classify_argv(argv) -> command_folder.Classification`: aceita exatamente
   `["python3","hellt3r.py","schema"|"health"|"status"]` (sem executar Python).
-- `status.run_command(sub, base, opts, stop) -> mailbox.CommandResult`:
+- `status.run_command(sub, base, opts, stop) -> command_folder.CommandResult`:
   traduz `schema|health|status` para `Ran`/`Failed`.
   - `schema`: `Ran { ok:false, exit_code:2, stdout:<JSON schema_removed>, error:"schema_removed: ..." }`
     sem tocar o MCP.
   - `status`/`health`: sucesso `Ran { ok:true, exit_code:0, stdout:<JSON> }`;
     falha `Ran { ok:false, exit_code:3|4, stdout:<JSON de erro>, error:"<kind>: <detail>" }`.
-- `status.run_argv(argv, base, opts, stop) -> mailbox.CommandResult`: classifica
+- `status.run_argv(argv, base, opts, stop) -> command_folder.CommandResult`: classifica
   o argv antigo completo e executa; classificação inválida vira `Failed`.
 
 ## JSON de `status`

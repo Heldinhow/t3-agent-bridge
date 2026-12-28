@@ -4,7 +4,7 @@
 /tests/cfg/cfgprovar
 /tests/token/prova
 /tests/app/app_teste
-/tests/mailbox/mailbox_prova
+/tests/command_folder/command_folder_prova
 /tests/runner/runner_prova
 /tests/mcp/mcp_prova
 /tests/events/events_prova

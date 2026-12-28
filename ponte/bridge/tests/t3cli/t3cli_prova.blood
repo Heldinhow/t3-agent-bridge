@@ -67,9 +67,9 @@ fn u64_arg(args: Vec<str>, flag: str, fallback: u64) -> u64 {
     }
 }
 
-fn result_line(res: mailbox.CommandResult) -> str {
+fn result_line(res: command_folder.CommandResult) -> str {
     match res {
-        mailbox.CommandResult.Ran { ok, exit_code, stdout, stderr, truncated, error } => {
+        command_folder.CommandResult.Ran { ok, exit_code, stdout, stderr, truncated, error } => {
             let code_txt: str = match exit_code {
                 Option.Some(c) => "${c}",
                 Option.None => "-",
@@ -80,7 +80,7 @@ fn result_line(res: mailbox.CommandResult) -> str {
             }
             "RAN ok=${bool_txt(ok)} exit_code=${code_txt} truncated=${bool_txt(truncated)} error_b64=${err_txt} stdout_b64=${b64(stdout)} stderr_b64=${b64(stderr)}"
         },
-        mailbox.CommandResult.Failed { error } => "FAILED error=${clean(error)}",
+        command_folder.CommandResult.Failed { error } => "FAILED error=${clean(error)}",
     }
 }
 
@@ -97,11 +97,11 @@ fn hex_arg(tok: str) -> str {
     }
 }
 
-fn classify_txt(cl: mailbox.Classification) -> str {
+fn classify_txt(cl: command_folder.Classification) -> str {
     match cl {
-        mailbox.Classification.Quick { .. } => "quick".clone(),
-        mailbox.Classification.Waiting { .. } => "waiting".clone(),
-        mailbox.Classification.Refused { .. } => "refused".clone(),
+        command_folder.Classification.Quick { .. } => "quick".clone(),
+        command_folder.Classification.Waiting { .. } => "waiting".clone(),
+        command_folder.Classification.Refused { .. } => "refused".clone(),
     }
 }
 
@@ -134,12 +134,12 @@ fn cmd_build_batch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
             wrapped.push(call_args[j].clone())
             j += 1u64
         }
-        let cl: mailbox.Classification = t3cli.classify_argv(wrapped)
+        let cl: command_folder.Classification = t3cli.classify_argv(wrapped)
         let root = std.json.object()
         root.push("label", std.json.Value.Str { value: label })
         root.push("classify", std.json.Value.Str { value: classify_txt(cl.clone()) })
         match cl {
-            mailbox.Classification.Refused { reason } => root.push("refuse_reason", std.json.Value.Str { value: reason }),
+            command_folder.Classification.Refused { reason } => root.push("refuse_reason", std.json.Value.Str { value: reason }),
             _ => (),
         }
         match t3cli.build_call(call_args) {
@@ -170,11 +170,11 @@ fn cmd_build_batch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
 }
 
 fn cmd_classify_argv(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
-    let cl: mailbox.Classification = t3cli.classify_argv(args)
+    let cl: command_folder.Classification = t3cli.classify_argv(args)
     match cl {
-        mailbox.Classification.Quick { .. } => out("QUICK"),
-        mailbox.Classification.Waiting { .. } => out("WAITING"),
-        mailbox.Classification.Refused { reason } => out("REFUSED ${clean(reason)}"),
+        command_folder.Classification.Quick { .. } => out("QUICK"),
+        command_folder.Classification.Waiting { .. } => out("WAITING"),
+        command_folder.Classification.Refused { reason } => out("REFUSED ${clean(reason)}"),
     }
     0u8
 }
@@ -233,7 +233,7 @@ fn cmd_run(args: Vec<str>) -> u8
         max_output_bytes: u64_arg(flags.clone(), "--max-output", 200_000u64),
     }
     let timeout_ms: u64 = u64_arg(flags, "--timeout-ms", 120_000u64)
-    let res: mailbox.CommandResult = t3cli.run_argv(raw, timeout_ms, cfg)
+    let res: command_folder.CommandResult = t3cli.run_argv(raw, timeout_ms, cfg)
     out(result_line(res))
     0u8
 }

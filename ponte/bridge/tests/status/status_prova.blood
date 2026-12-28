@@ -100,9 +100,9 @@ fn opts_from_args(args: Vec<str>) -> mcp.ClientOptions {
     }
 }
 
-fn result_kind(res: mailbox.CommandResult) -> str {
+fn result_kind(res: command_folder.CommandResult) -> str {
     match res {
-        mailbox.CommandResult.Ran { ok, exit_code, stdout, stderr, truncated, error } => {
+        command_folder.CommandResult.Ran { ok, exit_code, stdout, stderr, truncated, error } => {
             let code_txt: str = match exit_code {
                 Option.Some(c) => "${c}",
                 Option.None => "-",
@@ -113,7 +113,7 @@ fn result_kind(res: mailbox.CommandResult) -> str {
             }
             "RAN ok=${bool_txt(ok)} exit_code=${code_txt} truncated=${bool_txt(truncated)} error_b64=${err_txt} stdout_b64=${b64(stdout)} stderr_b64=${b64(stderr)}"
         },
-        mailbox.CommandResult.Failed { error } => "FAILED error=${clean(error)}",
+        command_folder.CommandResult.Failed { error } => "FAILED error=${clean(error)}",
     }
 }
 
@@ -152,7 +152,7 @@ fn cmd_command(args: Vec<str>) -> u8
     let base: str = str_arg(args.clone(), "--base", "")
     let sub: str = str_arg(args.clone(), "--sub", "")
     let opts: mcp.ClientOptions = opts_from_args(args)
-    let res: mailbox.CommandResult = scope {
+    let res: command_folder.CommandResult = scope {
         let tok: std.tasks.CancelToken = std.tasks.scope_token()
         status.run_command(sub, base, opts, tok)
     }
@@ -161,11 +161,11 @@ fn cmd_command(args: Vec<str>) -> u8
 }
 
 fn cmd_classify(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
-    let res: mailbox.Classification = status.classify_argv(args)
+    let res: command_folder.Classification = status.classify_argv(args)
     match res {
-        mailbox.Classification.Quick { .. } => out("QUICK"),
-        mailbox.Classification.Waiting { .. } => out("WAITING"),
-        mailbox.Classification.Refused { reason } => out("REFUSED ${clean(reason)}"),
+        command_folder.Classification.Quick { .. } => out("QUICK"),
+        command_folder.Classification.Waiting { .. } => out("WAITING"),
+        command_folder.Classification.Refused { reason } => out("REFUSED ${clean(reason)}"),
     }
     0u8
 }

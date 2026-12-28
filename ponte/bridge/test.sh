@@ -1,6 +1,6 @@
 #!/bin/bash
 # Compila tudo e roda as provas dos módulos em macOS, Linux e Windows (Git Bash).
-# Cada módulo roda sozinho: store (bench), app (tempos de queda), mailbox (fila rápida/
+# Cada módulo roda sozinho: store (bench), app (tempos de queda), command_folder (fila rápida/
 # p95/CPU), runner (janelas de prazo/cancelamento), cfg (corridas de trava), token e mcp
 # (T3 isolado e latência) medem tempos ou disputam CPU; rodar em sequência evita que um
 # atrapalhe o outro. Saídas literais em tests/<módulo>/saida.txt.
@@ -53,7 +53,7 @@ cd "$BRIDGE" || exit 1
 "$BLOOD" build --release cli_runner.main -o "$BRIDGE_W/tests/token/cli_runner$EXT" || { echo "FALHOU build cli_runner token"; exit 1; }
 "$BLOOD" build --release cli_runner.main -o "$BRIDGE_W/tests/mcp/cli_runner$EXT" || { echo "FALHOU build cli_runner mcp"; exit 1; }
 "$BLOOD" build --release cli_runner.main -o "$BRIDGE_W/tests/status/cli_runner$EXT" || { echo "FALHOU build cli_runner status"; exit 1; }
-"$BLOOD" build --release mailbox_prova.main -o "$BRIDGE_W/tests/mailbox/mailbox_prova$EXT" || { echo "FALHOU build mailbox"; exit 1; }
+"$BLOOD" build --release command_folder_prova.main -o "$BRIDGE_W/tests/command_folder/command_folder_prova$EXT" || { echo "FALHOU build command_folder"; exit 1; }
 "$BLOOD" build --release t3cli_prova.main -o "$BRIDGE_W/tests/t3cli/t3cli_prova$EXT" || { echo "FALHOU build t3cli"; exit 1; }
 "$BLOOD" build --release status_prova.main -o "$BRIDGE_W/tests/status/status_prova$EXT" || { echo "FALHOU build status"; exit 1; }
 "$BLOOD" build --release runner_prova.main -o "$BRIDGE_W/tests/runner/runner_prova$EXT" || { echo "FALHOU build runner"; exit 1; }
@@ -83,12 +83,12 @@ R_APP=$?
 T_APP=$(( $(agora) - t0 ))
 [ "$R_APP" = "0" ] || cat "$BRIDGE/tests/app/saida.txt"
 
-echo "=== mailbox (sozinho: mede fila rapida/p95/CPU) ==="
+echo "=== command_folder (sozinho: mede fila rapida/p95/CPU) ==="
 t0=$(agora)
-PRONTO=1 bash "$BRIDGE/tests/mailbox/provar.sh" > "$TMP/mailbox.log" 2>&1
+PRONTO=1 bash "$BRIDGE/tests/command_folder/provar.sh" > "$TMP/command_folder.log" 2>&1
 R_MB=$?
 T_MB=$(( $(agora) - t0 ))
-[ "$R_MB" = "0" ] || cat "$BRIDGE/tests/mailbox/saida.txt"
+[ "$R_MB" = "0" ] || cat "$BRIDGE/tests/command_folder/saida.txt"
 
 echo "=== runner (sozinho: mede janelas de prazo/cancelamento) ==="
 t0=$(agora)
@@ -181,12 +181,12 @@ conta() {
   echo "${n:-0}"
 }
 if [ "$WIN" = "1" ]; then
-  # Windows: mailbox pula a parte B (original ausente) e avisa_antes_de_matar -> 38 checks;
+  # Windows: command_folder pula a parte B (original ausente) e avisa_antes_de_matar -> 38 checks;
   # runner roda 14 checks exclusivos de Windows -> 53.
   MB_MIN=38
   RN_MIN=53
 else
-  # macOS/Linux: mailbox 39 checks (parte B exige BRIDGE_ORIGINAL); runner 39 comuns (14 exclusivos de Windows ficam PULADO).
+  # macOS/Linux: command_folder 39 checks (parte B exige BRIDGE_ORIGINAL); runner 39 comuns (14 exclusivos de Windows ficam PULADO).
   MB_MIN=39
   RN_MIN=39
 fi
@@ -201,8 +201,8 @@ APP_CHECKS=$(awk '/^RESUMO /{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="check
 APP_FALHAS=$(awk '/^RESUMO /{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="check_falhou") s+=a[2]}} END{print s+0}' "$BRIDGE/tests/app/saida.txt" 2>/dev/null)
 APP_PARTES=$(conta '^PARTE .* OK$' "$BRIDGE/tests/app/saida.txt")
 APP_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/app/saida.txt")
-MB_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/mailbox/saida.txt")
-MB_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/mailbox/saida.txt")
+MB_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/command_folder/saida.txt")
+MB_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/command_folder/saida.txt")
 RN_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/runner/saida.txt")
 RN_OK=$(conta '^RESULTADO GERAL: TODOS OS CHECKS PASSARAM' "$BRIDGE/tests/runner/saida.txt")
 MCP_CHECKS=$(conta '^CHECK OK' "$BRIDGE/tests/mcp/saida.txt")
@@ -234,7 +234,7 @@ else
   echo "token:   rc=$R_TOKEN checks=${TOK_CHECKS} conv_pulada=nao geral_ok=${TOK_OK} tempo=${T_TOKEN}s"
 fi
 echo "app:     rc=$R_APP checks=${APP_CHECKS} falhas=${APP_FALHAS} partes=${APP_PARTES}/10 geral_ok=${APP_OK} tempo=${T_APP}s"
-echo "mailbox: rc=$R_MB checks=${MB_CHECKS} (min=${MB_MIN}) geral_ok=${MB_OK} tempo=${T_MB}s"
+echo "command_folder: rc=$R_MB checks=${MB_CHECKS} (min=${MB_MIN}) geral_ok=${MB_OK} tempo=${T_MB}s"
 echo "runner:  rc=$R_RN checks=${RN_CHECKS} (min=${RN_MIN}) geral_ok=${RN_OK} tempo=${T_RN}s"
 echo "mcp:     rc=$R_MCP checks=${MCP_CHECKS} (min=73) geral_ok=${MCP_OK} tempo=${T_MCP}s"
 echo "status:  rc=$R_STATUS checks=${STATUS_CHECKS} (min=41) geral_ok=${STATUS_OK} tempo=${T_STATUS}s"

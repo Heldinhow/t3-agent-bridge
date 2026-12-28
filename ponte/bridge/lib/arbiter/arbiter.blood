@@ -1168,7 +1168,7 @@ pub fn answer_question(
     }
 }
 
-// Entrada unica para o handler da mailbox: valida como parse_answer e roteia.
+// Entrada unica para o handler da command_folder: valida como parse_answer e roteia.
 pub fn answer_request(
     db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
     opts: ArbiterOptions,

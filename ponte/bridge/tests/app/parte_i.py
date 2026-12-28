@@ -174,7 +174,7 @@ def criar_config_i(root, port, cli_path, canais, installation="alpha-i"):
         "channels": canais,
         "paths": {"t3_cli": cli_path},
         "intervals": {"reconcile_s": 60},
-        "limits": {"mailbox_request_bytes": 524288, "mailbox_output_bytes": 200000,
+        "limits": {"command_request_bytes": 524288, "command_output_bytes": 200000,
                    "webhook_body_bytes": 1048576, "request_timeout_s": 600},
     }
     p = os.path.join(root, "config.json")
@@ -184,16 +184,16 @@ def criar_config_i(root, port, cli_path, canais, installation="alpha-i"):
     return p
 
 
-def canais_i(root, hookport, alpha_mailbox=True, beta_mailbox=True, gamma_inbox=False, gamma_url=None):
+def canais_i(root, hookport, alpha_command_folder=True, beta_command_folder=True, gamma_inbox=False, gamma_url=None):
     mb_a = plain(root + "/mb-alpha")
     mb_b = plain(root + "/mb-beta")
     ch = [
         {"id": "alpha", "enabled": True, "level": "important", "authenticator": False,
          "output": {"adapter": "webhook", "url": f"http://127.0.0.1:{hookport}/webhook/alpha", "auth": "bearer", "format": "muse"},
-         "input": {"adapter": "mailbox", "path": mb_a} if alpha_mailbox else None},
+         "input": {"adapter": "command_folder", "path": mb_a} if alpha_command_folder else None},
         {"id": "beta", "enabled": True, "level": "all", "authenticator": True,
          "output": {"adapter": "webhook", "url": f"http://127.0.0.1:{hookport}/webhook/beta", "auth": "standard-webhooks", "format": "canonical"},
-         "input": {"adapter": "mailbox", "path": mb_b} if beta_mailbox else None},
+         "input": {"adapter": "command_folder", "path": mb_b} if beta_command_folder else None},
         {"id": "gamma", "enabled": True, "level": "requests", "authenticator": True,
          "output": {"adapter": "webhook", "url": f"http://127.0.0.1:{hookport}/webhook/gamma", "auth": "bearer", "format": "max"}},
     ]
@@ -243,7 +243,7 @@ def inserir_token_db(db, nome, valor, issuer, escopo):
             os.chmod(p, 0o600)
 
 
-def preparar_root_i(base, work, nome, port, hookport, cli_path, canais, tokens, work_seg, alpha_mailbox=True, beta_mailbox=True, gamma_inbox=False, gamma_url=None):
+def preparar_root_i(base, work, nome, port, hookport, cli_path, canais, tokens, work_seg, alpha_command_folder=True, beta_command_folder=True, gamma_inbox=False, gamma_url=None):
     w = os.path.join(work, "i", nome)
     os.makedirs(w, exist_ok=True)
     root = os.path.join(w, "raiz")
@@ -254,7 +254,7 @@ def preparar_root_i(base, work, nome, port, hookport, cli_path, canais, tokens, 
     sec = preparar_root(root, base)
     for rel, val in tokens.get("secrets", {}).items():
         escrever_segredo(base, root, rel, val, work)
-    criar_config_i(root, port, cli_path, canais(alpha_mailbox=alpha_mailbox, beta_mailbox=beta_mailbox,
+    criar_config_i(root, port, cli_path, canais(alpha_command_folder=alpha_command_folder, beta_command_folder=beta_command_folder,
                                                 gamma_inbox=gamma_inbox, gamma_url=gamma_url) if callable(canais) else canais)
     r = c.rodar([base, "create", root], timeout=30)
     if r.returncode != 0 or "CREATE_OK" not in (r.stdout or ""):
@@ -533,8 +533,8 @@ def cenario_principal(a, cont, port, hook, work, t3base, project, op_tok, mcp_to
     p = None
     try:
         p = iniciar_daemon(a, sc, log, extra)
-        ok = wait_until(lambda: "RUN_OK channels=3 mailbox=2 inbox=1" in ler(log), 15.0)
-        cont.check("I1: daemon sobe com RUN_OK channels=3 mailbox=2 inbox=1", ok, ler(log)[-300:])
+        ok = wait_until(lambda: "RUN_OK channels=3 command_folder=2 inbox=1" in ler(log), 15.0)
+        cont.check("I1: daemon sobe com RUN_OK channels=3 command_folder=2 inbox=1", ok, ler(log)[-300:])
         # segunda instancia recusada pela trava
         r2 = c.rodar([a.base, "run", root] + base_args(sc), timeout=15)
         cont.check("I1: segundo processo recusado pela trava", r2.returncode != 0 and "already_locked" in c.texto(r2) and "RUN_OK" not in c.texto(r2), c.texto(r2)[-200:])
@@ -567,7 +567,7 @@ def cenario_principal(a, cont, port, hook, work, t3base, project, op_tok, mcp_to
         pend_out = pedido_mb(root, mall_alpha(sc), "pend-1", ["python3", "hellt3a.py", "pending"], 30)
         pend = json.loads(pend_out["stdout"]) if pend_out and pend_out.get("exit_code") == 0 else []
         item = next((x for x in pend if x.get("thread_id") == tid_app), None)
-        cont.check("I1: pending pela mailbox lista o pedido em forma antiga",
+        cont.check("I1: pending pelo command_folder lista o pedido em forma antiga",
                    item is not None and item.get("kind") == "approval" and item.get("provider_kind") == "command"
                    and item.get("answerable") is True and "created_at" in item and item.get("request_id")
                    and isinstance(item.get("choices"), list) and any(ch.get("answer") == "approve" for ch in item["choices"])
@@ -581,7 +581,7 @@ def cenario_principal(a, cont, port, hook, work, t3base, project, op_tok, mcp_to
 
         ans1 = pedido_mb(root, mall_alpha(sc), "ans-1", ["python3", "hellt3a.py", "answer", rid1, "approve", "--user-approved"], 40)
         s1 = json.loads(ans1["stdout"]) if ans1 and ans1.get("stdout") else {}
-        cont.check("I1: approve pela mailbox responde answered:true/decision accept em stdout",
+        cont.check("I1: approve pelo command_folder responde answered:true/decision accept em stdout",
                    ans1 is not None and ans1.get("exit_code") == 0 and ans1.get("ok") is True
                    and s1.get("answered") is True and s1.get("decision") == "accept" and s1.get("kind") == "approval"
                    and s1.get("request_id") == rid1 and s1.get("user_approved") is True and s1.get("thread_id") == tid_app and "outcome" in s1,
@@ -643,14 +643,14 @@ def cenario_principal(a, cont, port, hook, work, t3base, project, op_tok, mcp_to
         tid_deny = launch_msg(port, mcp_tok, project, "Negar I", "fakeacp", "fake-model", "pedido para negar")
         rs_deny = esperar_req(tid_deny, port, op_tok)
         rid2 = next((r.get("id") for r in rs_deny if r.get("status") == "pending"), "")
-        # espera pending via mailbox tambem (prova handler pending)
+        # espera pending via command_folder tambem (prova handler pending)
         pend2 = pedido_mb(root, mall_alpha(sc), "pend-2", ["python3", "hellt3a.py", "pending"], 30)
         pend2j = json.loads(pend2["stdout"]) if pend2 and pend2.get("exit_code") == 0 else []
         cont.check("I1: segundo pending aparece na lista", any(x.get("request_id") == rid2 for x in pend2j), str(pend2j)[:200])
         tool2 = tool_de(rid2)
         ans4 = pedido_mb(root, mall_alpha(sc), "ans-4", ["python3", "hellt3a.py", "answer", rid2, "deny", "--user-approved"], 40)
         s4 = json.loads(ans4["stdout"]) if ans4 and ans4.get("stdout") else {}
-        cont.check("I1: deny pela mailbox confirma decline", ans4 and ans4.get("exit_code") == 0 and s4.get("decision") == "decline",
+        cont.check("I1: deny pelo command_folder confirma decline", ans4 and ans4.get("exit_code") == 0 and s4.get("decision") == "decline",
                    str(ans4)[:200])
         cont.check("I1: projecao real resolved/decline", bool(wait_until(lambda: any(r.get("id") == rid2 and r.get("status") == "resolved" and r.get("decision") == "decline" for r in reqs_da_thread(port, op_tok, tid_deny)), 12, 0.2)), "")
         ag2 = [x for x in agent_lines(alog) if x.get("tool_call_id") == tool2 and x.get("event") == "permission_response"]
@@ -717,29 +717,29 @@ def cenario_principal(a, cont, port, hook, work, t3base, project, op_tok, mcp_to
                    and hook.count(lambda r: r["path"] == "/webhook/gamma" and isinstance(r["json"], dict) and r["json"].get("type") == "request.resolved") == t_res_gamma + 4,
                    f"alpha={hook.count(lambda r: r['path']=='/webhook/alpha' and isinstance(r['json'],dict) and r['json'].get('state')=='resolved')} beta={hook.count(lambda r: r['path']=='/webhook/beta' and isinstance(r['json'],dict) and r['json'].get('type')=='request.resolved')} gamma={hook.count(lambda r: r['path']=='/webhook/gamma' and isinstance(r['json'],dict) and r['json'].get('type')=='request.resolved')}")
 
-        # ---- 6) status/health/schema pela mailbox (MCP)
+        # ---- 6) status/health/schema pelo command_folder (MCP)
         st = pedido_mb(root, mall_alpha(sc), "cmd-status", ["python3", "hellt3r.py", "status"], 40)
         stj = json.loads(st["stdout"]) if st and st.get("exit_code") == 0 and st.get("stdout") else {}
-        cont.check("I1: status pela mailbox usa MCP e lista threads",
+        cont.check("I1: status pelo command_folder usa MCP e lista threads",
                    st is not None and st.get("exit_code") == 0 and stj.get("source") == "mcp"
                    and any(t.get("thread_id") == tid_app for t in stj.get("threads", [])), str(st)[:250])
         he = pedido_mb(root, mall_alpha(sc), "cmd-health", ["python3", "hellt3r.py", "health"], 40)
         hej = json.loads(he["stdout"]) if he and he.get("exit_code") == 0 and he.get("stdout") else {}
-        cont.check("I1: health pela mailbox responde ok pelo MCP", he and he.get("exit_code") == 0 and hej.get("ok") is True and hej.get("source") == "mcp", str(he)[:200])
+        cont.check("I1: health pelo command_folder responde ok pelo MCP", he and he.get("exit_code") == 0 and hej.get("ok") is True and hej.get("source") == "mcp", str(he)[:200])
         sch = pedido_mb(root, mall_alpha(sc), "cmd-schema", ["python3", "hellt3r.py", "schema"], 40)
         schj = json.loads(sch["stdout"]) if sch and sch.get("stdout") else {}
         cont.check("I1: schema e recusado com motivo e exit 2", sch is not None and sch.get("exit_code") == 2 and sch.get("ok") is False
                    and schj.get("error") == "schema_removed" and "removido" in schj.get("message", ""), str(sch)[:200])
 
-        # ---- 7) bridge-ping pela mailbox
+        # ---- 7) bridge-ping pelo command_folder
         ping = pedido_mb(root, mall_alpha(sc), "cmd-ping", ["bridge-ping"], 20)
         pingj = json.loads(ping["stdout"]) if ping and ping.get("stdout") else {}
         cont.check("I1: bridge-ping responde pong sem versao de python",
                    ping and ping.get("exit_code") == 0 and pingj.get("pong") is True and "python" not in (ping.get("stdout") or ""), str(ping)[:200])
-        # renew pela mailbox troca o token operar e o uso seguinte o rele do banco sem reiniciar
+        # renew pelo command_folder troca o token operar e o uso seguinte o rele do banco sem reiniciar
         ren = pedido_mb(root, mall_alpha(sc), "cmd-renew", ["python3", "hellt3a.py", "renew"], 45)
         renj = json.loads(ren["stdout"]) if ren and ren.get("stdout") else {}
-        cont.check("I1: renew pela mailbox troca o token operar sem imprimir segredo",
+        cont.check("I1: renew pelo command_folder troca o token operar sem imprimir segredo",
                    ren is not None and ren.get("exit_code") == 0 and renj.get("renewed") is True
                    and renj.get("kind") == "operate" and op_tok not in (ren.get("stdout") or ""), str(ren)[:250])
         pend_rel = pedido_mb(root, mall_alpha(sc), "cmd-pending-pos-renew", ["python3", "hellt3a.py", "pending"], 30)
@@ -761,7 +761,7 @@ def cenario_principal(a, cont, port, hook, work, t3base, project, op_tok, mcp_to
         cont.check("I1: parada graciosa por CTRL_BREAK/SIGTERM rc=0 SHUTDOWN_OK em < 2 s",
                    rc == 0 and "SHUTDOWN_OK" in txt and dt < 2.0, f"rc={rc} dt={dt:.3f} {txt[-200:]}")
         cont.check("I1: log tem RUN_OK e linhas RUN periodicas",
-                   "RUN_OK channels=3 mailbox=2 inbox=1" in txt and len(obs_lines) >= 2
+                   "RUN_OK channels=3 command_folder=2 inbox=1" in txt and len(obs_lines) >= 2
                    and all(int(x[2]) <= 3 for x in obs_lines), txt[:300])
         proib = [TOK_ALPHA, TOK_GAMMA, WHSEC_BETA, op_tok, mcp_tok, "Concluida I", "Aprovar I", "Negar I", "Pergunta I", "Externo I",
                  tid_app, tid_done, rid1, rid2, ridq, ridext]
@@ -794,7 +794,7 @@ def cenario_principal(a, cont, port, hook, work, t3base, project, op_tok, mcp_to
 def cenario_alerta(a, cont, hook, work):
     port = 49219
     sc = preparar_root_i(a.base, work, "alerta", port, hook.port, CLI_REAL,
-                         canais_i("/tmp/nao-mexe", hook.port, alpha_mailbox=False, beta_mailbox=False, gamma_inbox=False),
+                         canais_i("/tmp/nao-mexe", hook.port, alpha_command_folder=False, beta_command_folder=False, gamma_inbox=False),
                          {"secrets": {}, "db": []}, work)
     sc["t3home"] = os.path.join(work, "i", "alerta", "t3home")
     os.makedirs(sc["t3home"], exist_ok=True)
@@ -804,7 +804,7 @@ def cenario_alerta(a, cont, hook, work):
     escrever_segredo(a.base, root, "secrets/gamma.output", TOK_GAMMA, work)
     # T3 inacessivel (porta fechada) para gerar bridge.alert:unreachable
     criar_config_i(root, 49239, CLI_REAL,
-                   canais_i(root, hook.port, alpha_mailbox=False, beta_mailbox=False, gamma_inbox=False))
+                   canais_i(root, hook.port, alpha_command_folder=False, beta_command_folder=False, gamma_inbox=False))
     inserir_token_db(sc["db"], "mcp-read", "tok-alerta-mcp", "http://127.0.0.1:49239", "orchestration:read")
     log = os.path.join(sc["w"], "daemon.log")
     ini = len(hook.snap())
@@ -812,7 +812,7 @@ def cenario_alerta(a, cont, hook, work):
     try:
         p = iniciar_daemon(a, sc, log, ["--report-ms", "250", "--reconcile-ms", "500", "--retry-ms", "200",
                                         "--alert-ms", "250", "--tick-ms", "20", "--recover-ms", "500"])
-        ok0 = wait_until(lambda: "RUN_OK channels=3 mailbox=0 inbox=0" in ler(log), 15)
+        ok0 = wait_until(lambda: "RUN_OK channels=3 command_folder=0 inbox=0" in ler(log), 15)
         def alert_ok():
             rs = hook.snap()[ini:]
             a1 = any(r["path"] == "/webhook/alpha" and isinstance(r["json"], dict) and r["json"].get("event") == "run" and r["json"].get("state") == "alert" for r in rs)
@@ -841,13 +841,13 @@ def cenario_alerta(a, cont, hook, work):
 # ---------------------------------------------------------------- cenario canal pausado (segredo ausente)
 def cenario_pausado(a, cont, hook, work):
     sc = preparar_root_i(a.base, work, "pausado", 49219, hook.port, CLI_REAL,
-                         canais_i("/tmp/nao-mexe", hook.port, alpha_mailbox=False, beta_mailbox=False, gamma_inbox=False),
+                         canais_i("/tmp/nao-mexe", hook.port, alpha_command_folder=False, beta_command_folder=False, gamma_inbox=False),
                          {"secrets": {}, "db": []}, work)
     sc["t3home"] = os.path.join(work, "i", "pausado", "t3home")
     os.makedirs(sc["t3home"], exist_ok=True)
     root = sc["root"]
     # sem secrets/alpha.output e sem beta/gamma.output: os tres canais pausam
-    canais = canais_i(root, hook.port, alpha_mailbox=False, beta_mailbox=False, gamma_inbox=False)
+    canais = canais_i(root, hook.port, alpha_command_folder=False, beta_command_folder=False, gamma_inbox=False)
     canais = [canais[0]]
     criar_config_i(root, 49219, CLI_REAL, canais)
     inserir_token_db(sc["db"], "mcp-read", "tok-mcp-pausado", "http://127.0.0.1:49219", "orchestration:read")
@@ -861,7 +861,7 @@ def cenario_pausado(a, cont, hook, work):
         p = None
         txt = ler(log)
         cont.check("I2b: canal sem segredo pausa sozinho e avisa no stdout com motivo fixo",
-                   ok and "RUN_OK channels=1 mailbox=0 inbox=0" in txt and rc == 0 and "SHUTDOWN_OK" in txt and dt < 2.0,
+                   ok and "RUN_OK channels=1 command_folder=0 inbox=0" in txt and rc == 0 and "SHUTDOWN_OK" in txt and dt < 2.0,
                    f"ok={ok} rc={rc} dt={dt:.3f} {txt[-250:]}")
         cont.check("I2b: aviso de pausa nao vaza segredo nem caminho", root not in txt and "tok-mcp-pausado" not in txt, "")
     finally:
@@ -871,14 +871,14 @@ def cenario_pausado(a, cont, hook, work):
 # ---------------------------------------------------------------- cenario handler exec (issue/renew/t3cli)
 def cenario_exec(a, cont, port, hook, work, t3base, project, t3iso, mcp_tok, cli_real):
     sc = preparar_root_i(a.base, work, "exec", port, hook.port, cli_real,
-                         canais_i("/tmp/nao-mexe", hook.port, alpha_mailbox=False, beta_mailbox=False, gamma_inbox=False),
+                         canais_i("/tmp/nao-mexe", hook.port, alpha_command_folder=False, beta_command_folder=False, gamma_inbox=False),
                          {"secrets": {}, "db": []}, work)
     sc["t3home"] = t3base
     root = sc["root"]
     escrever_segredo(a.base, root, "secrets/alpha.output", TOK_ALPHA, work)
     escrever_segredo(a.base, root, "secrets/beta.output", WHSEC_BETA, work)
     escrever_segredo(a.base, root, "secrets/gamma.output", TOK_GAMMA, work)
-    criar_config_i(root, port, cli_real, canais_i(root, hook.port, alpha_mailbox=False, beta_mailbox=False, gamma_inbox=False))
+    criar_config_i(root, port, cli_real, canais_i(root, hook.port, alpha_command_folder=False, beta_command_folder=False, gamma_inbox=False))
     inserir_token_db(sc["db"], "mcp-read", mcp_tok, f"http://127.0.0.1:{port}", "orchestration:read")
 
     def ex(argv, ch="alpha", rid="exec-1", timeout=30000):
@@ -925,7 +925,7 @@ def cenario_exec(a, cont, port, hook, work, t3base, project, t3iso, mcp_tok, cli
     # CLI falsa para hellt3w (modo lido de arquivo; ambiente do t3cli e minimo)
     fake_marker = os.path.join(sc["w"], "cli-chamadas")
     fake, fake_dir, fake_marker, fake_mode = criar_fake_cli(work, "i3", a.base, fake_marker)
-    criar_config_i(root, port, fake, canais_i(root, hook.port, alpha_mailbox=False, beta_mailbox=False, gamma_inbox=False))
+    criar_config_i(root, port, fake, canais_i(root, hook.port, alpha_command_folder=False, beta_command_folder=False, gamma_inbox=False))
     with open(fake_mode, "w", encoding="utf-8") as f:
         json.dump({"exit": 0, "stdout": "{\"cli\":true}", "stderr": "aviso-cli"}, f)
     pr = subprocess.run([a.base, "exec", root, "--channel", "alpha", "--id", "req-w1", "--name", "alpha-i",
@@ -958,7 +958,7 @@ def cenario_exec(a, cont, port, hook, work, t3base, project, t3iso, mcp_tok, cli
 # ---------------------------------------------------------------- cenario sem token operar
 def cenario_sem_operar(a, cont, port, hook, work, t3base, project, op_tok, mcp_tok, alog):
     sc = preparar_root_i(a.base, work, "semoperar", port, hook.port, CLI_REAL,
-                         canais_i("/tmp/nao-mexe", hook.port, alpha_mailbox=True, beta_mailbox=False, gamma_inbox=False),
+                         canais_i("/tmp/nao-mexe", hook.port, alpha_command_folder=True, beta_command_folder=False, gamma_inbox=False),
                          {"secrets": {}, "db": []}, work)
     sc["t3home"] = t3base
     root = sc["root"]
@@ -966,7 +966,7 @@ def cenario_sem_operar(a, cont, port, hook, work, t3base, project, op_tok, mcp_t
     escrever_segredo(a.base, root, "secrets/beta.output", WHSEC_BETA, work)
     escrever_segredo(a.base, root, "secrets/gamma.output", TOK_GAMMA, work)
     criar_config_i(root, port, CLI_REAL,
-                   canais_i(root, hook.port, alpha_mailbox=True, beta_mailbox=False, gamma_inbox=False))
+                   canais_i(root, hook.port, alpha_command_folder=True, beta_command_folder=False, gamma_inbox=False))
     inserir_token_db(sc["db"], "mcp-read", mcp_tok, f"http://127.0.0.1:{port}", "orchestration:read")
     log = os.path.join(sc["w"], "daemon.log")
     p = None
@@ -974,7 +974,7 @@ def cenario_sem_operar(a, cont, port, hook, work, t3base, project, op_tok, mcp_t
         ini = len(hook.snap())
         p = iniciar_daemon(a, sc, log, ["--report-ms", "250", "--reconcile-ms", "400", "--retry-ms", "200",
                                         "--alert-ms", "500", "--tick-ms", "20", "--recover-ms", "500"])
-        ok0 = wait_until(lambda: "RUN_OK channels=3 mailbox=1 inbox=0" in ler(log), 15)
+        ok0 = wait_until(lambda: "RUN_OK channels=3 command_folder=1 inbox=0" in ler(log), 15)
         txt0 = ler(log)
         cont.check("I4: sobe sem token operar e avisa no log",
                    ok0 and "RUN status=alert kind=operate_token reason=missing" in txt0, txt0[-300:])
@@ -1016,7 +1016,7 @@ def cenario_sem_operar(a, cont, port, hook, work, t3base, project, op_tok, mcp_t
 def cenario_sem_mcp(a, cont, work):
     for nome, tok, exp in (("sem-mcp", None, 10**15), ("mcp-expirado", "tok-mcp-expirado", 1)):
         sc = preparar_root_i(a.base, work, nome, 49219, 49232, CLI_REAL,
-                             canais_i("/tmp/nao-mexe", 49232, alpha_mailbox=False, beta_mailbox=False, gamma_inbox=False),
+                             canais_i("/tmp/nao-mexe", 49232, alpha_command_folder=False, beta_command_folder=False, gamma_inbox=False),
                              {"secrets": {}, "db": []}, work)
         sc["t3home"] = os.path.join(work, "i", nome, "t3home")
         os.makedirs(sc["t3home"], exist_ok=True)
@@ -1025,7 +1025,7 @@ def cenario_sem_mcp(a, cont, work):
         escrever_segredo(a.base, root, "secrets/beta.output", WHSEC_BETA, work)
         escrever_segredo(a.base, root, "secrets/gamma.output", TOK_GAMMA, work)
         criar_config_i(root, 49219, CLI_REAL,
-                       canais_i(root, 49232, alpha_mailbox=False, beta_mailbox=False, gamma_inbox=False))
+                       canais_i(root, 49232, alpha_command_folder=False, beta_command_folder=False, gamma_inbox=False))
         if tok is not None:
             inserir_token_db(sc["db"], "mcp-read", tok, "http://127.0.0.1:49219", "orchestration:read")
             os.umask(0o077)
@@ -1061,7 +1061,7 @@ def cenario_sem_mcp(a, cont, work):
 def cenario_queda(a, cont, port, hook, work, t3base, project, op_tok, mcp_tok, alog):
     # ---- queda entre claim e envio
     sc = preparar_root_i(a.base, work, "queda-claim", port, hook.port, CLI_REAL,
-                         canais_i("/tmp/nao-mexe", hook.port, alpha_mailbox=True, beta_mailbox=False, gamma_inbox=False),
+                         canais_i("/tmp/nao-mexe", hook.port, alpha_command_folder=True, beta_command_folder=False, gamma_inbox=False),
                          {"secrets": {}, "db": []}, work)
     sc["t3home"] = t3base
     root = sc["root"]
@@ -1069,7 +1069,7 @@ def cenario_queda(a, cont, port, hook, work, t3base, project, op_tok, mcp_tok, a
     escrever_segredo(a.base, root, "secrets/beta.output", WHSEC_BETA, work)
     escrever_segredo(a.base, root, "secrets/gamma.output", TOK_GAMMA, work)
     criar_config_i(root, port, CLI_REAL,
-                   canais_i(root, hook.port, alpha_mailbox=True, beta_mailbox=False, gamma_inbox=False))
+                   canais_i(root, hook.port, alpha_command_folder=True, beta_command_folder=False, gamma_inbox=False))
     db = sc["db"]
     inserir_token_db(db, "mcp-read", mcp_tok, f"http://127.0.0.1:{port}", "orchestration:read")
     inserir_token_db(db, "t3-operate", op_tok, f"http://127.0.0.1:{port}", "orchestration:read orchestration:operate")
@@ -1137,7 +1137,7 @@ def cenario_queda(a, cont, port, hook, work, t3base, project, op_tok, mcp_tok, a
     # mcp-read localmente valido mas recusado pelo T3: os eventos nao fecham o pedido
     # durante o gate; o pedido e semeado no banco para o arbitro reivindicar.
     sc2 = preparar_root_i(a.base, work, "queda-envio", port, hook.port, CLI_REAL,
-                          canais_i("/tmp/nao-mexe", hook.port, alpha_mailbox=True, beta_mailbox=False, gamma_inbox=False),
+                          canais_i("/tmp/nao-mexe", hook.port, alpha_command_folder=True, beta_command_folder=False, gamma_inbox=False),
                           {"secrets": {}, "db": []}, work)
     sc2["t3home"] = t3base
     root2 = sc2["root"]
@@ -1145,7 +1145,7 @@ def cenario_queda(a, cont, port, hook, work, t3base, project, op_tok, mcp_tok, a
     escrever_segredo(a.base, root2, "secrets/beta.output", WHSEC_BETA, work)
     escrever_segredo(a.base, root2, "secrets/gamma.output", TOK_GAMMA, work)
     criar_config_i(root2, port, CLI_REAL,
-                   canais_i(root2, hook.port, alpha_mailbox=True, beta_mailbox=False, gamma_inbox=False))
+                   canais_i(root2, hook.port, alpha_command_folder=True, beta_command_folder=False, gamma_inbox=False))
     db2 = sc2["db"]
     inserir_token_db(db2, "mcp-read", "tok-mcp-recusado-queda-envio", f"http://127.0.0.1:{port}", "orchestration:read")
     inserir_token_db(db2, "t3-operate", op_tok, f"http://127.0.0.1:{port}", "orchestration:read orchestration:operate")
@@ -1222,7 +1222,7 @@ def cenario_queda(a, cont, port, hook, work, t3base, project, op_tok, mcp_tok, a
 # ---------------------------------------------------------------- queda no outbox (webhook recebido sem marcacao)
 def cenario_outbox_queda(a, cont, port, hook, work, t3base, project, op_tok, mcp_tok):
     sc = preparar_root_i(a.base, work, "outbox-queda", port, hook.port, CLI_REAL,
-                         canais_i("/tmp/nao-mexe", hook.port, alpha_mailbox=False, beta_mailbox=False, gamma_inbox=False),
+                         canais_i("/tmp/nao-mexe", hook.port, alpha_command_folder=False, beta_command_folder=False, gamma_inbox=False),
                          {"secrets": {}, "db": []}, work)
     sc["t3home"] = t3base
     root = sc["root"]
@@ -1230,7 +1230,7 @@ def cenario_outbox_queda(a, cont, port, hook, work, t3base, project, op_tok, mcp
     escrever_segredo(a.base, root, "secrets/beta.output", WHSEC_BETA, work)
     escrever_segredo(a.base, root, "secrets/gamma.output", TOK_GAMMA, work)
     # somente alpha para o aviso run.completed: remove beta/gamma da config
-    ch = [canais_i(root, hook.port, alpha_mailbox=False, beta_mailbox=False, gamma_inbox=False)[0]]
+    ch = [canais_i(root, hook.port, alpha_command_folder=False, beta_command_folder=False, gamma_inbox=False)[0]]
     ch[0]["level"] = "all"
     criar_config_i(root, port, CLI_REAL, ch)
     db = sc["db"]
@@ -1240,7 +1240,7 @@ def cenario_outbox_queda(a, cont, port, hook, work, t3base, project, op_tok, mcp
     try:
         p = iniciar_daemon(a, sc, log, ["--report-ms", "250", "--reconcile-ms", "400", "--retry-ms", "200",
                                         "--alert-ms", "500", "--tick-ms", "20", "--recover-ms", "500"])
-        wait_until(lambda: "RUN_OK channels=1 mailbox=0 inbox=0" in ler(log), 15)
+        wait_until(lambda: "RUN_OK channels=1 command_folder=0 inbox=0" in ler(log), 15)
         time.sleep(1.2)
         hook.hold_left["/webhook/alpha"] = 1
         hook.hold_hit.clear()
@@ -1303,13 +1303,13 @@ def cenario_producao(a, cont, port, hook, work, sc, t3base, project, op_tok, mcp
     p = None
     try:
         p = iniciar_daemon(a, sc, log, [], env=env, prod=True)
-        ok0 = wait_until(lambda: "RUN_OK channels=3 mailbox=2 inbox=1" in ler(log), 20)
+        ok0 = wait_until(lambda: "RUN_OK channels=3 command_folder=2 inbox=1" in ler(log), 20)
         cont.check("I7: ponte.exe run de producao sobe (BLOOD_THREADS=1)", ok0, ler(log)[-300:])
         r2 = subprocess.run([prod, "run", sc["root"]], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, env=env)
         cont.check("I7: segundo ponte.exe run recusado pela trava", r2.returncode != 0 and "already_locked" in c.texto(r2), c.texto(r2)[-200:])
         ping = pedido_mb(sc["root"], mall_alpha(sc), "prod-ping", ["bridge-ping"], 25)
         pj = json.loads(ping["stdout"]) if ping and ping.get("stdout") else {}
-        cont.check("I7: producao processa pedido da mailbox (bridge-ping)", ping is not None and ping.get("exit_code") == 0 and pj.get("pong") is True, str(ping)[:200])
+        cont.check("I7: producao processa pedido da command_folder (bridge-ping)", ping is not None and ping.get("exit_code") == 0 and pj.get("pong") is True, str(ping)[:200])
         tid = launch_msg(port, mcp_tok, project, "Producao I", "mockAcpDone", "mock-model", "concluida producao")
         st = esperar_thread(port, mcp_tok, tid, {"completed", "failed", "cancelled", "interrupted"})
         okc = wait_until(lambda: any(r["path"] == "/webhook/beta" and isinstance(r["json"], dict) and r["json"].get("type") == "run.completed"
@@ -1443,7 +1443,7 @@ def main():
         cenario_outbox_queda(a, cont, a.port, hook, work, t3base, project, op_tok, mcp_tok)
         # recria root main limpo? usamos o root do cenario principal se existir; senao um novo
         sc_prod = preparar_root_i(a.base, work, "prod", a.port, a.hook_port, CLI_REAL,
-                                  canais_i("/tmp/nao-mexe", a.hook_port, alpha_mailbox=True, beta_mailbox=True, gamma_inbox=True),
+                                  canais_i("/tmp/nao-mexe", a.hook_port, alpha_command_folder=True, beta_command_folder=True, gamma_inbox=True),
                                   {"secrets": {}, "db": []}, work)
         sc_prod["t3home"] = t3base
         rootp = sc_prod["root"]
@@ -1452,7 +1452,7 @@ def main():
         escrever_segredo(a.base, rootp, "secrets/gamma.output", TOK_GAMMA, work)
         escrever_segredo(a.base, rootp, "secrets/gamma.input", TOK_GAMMA_IN, work)
         criar_config_i(rootp, a.port, CLI_REAL,
-                       canais_i(rootp, a.hook_port, alpha_mailbox=True, beta_mailbox=True, gamma_inbox=True,
+                       canais_i(rootp, a.hook_port, alpha_command_folder=True, beta_command_folder=True, gamma_inbox=True,
                                 gamma_url=f"https://127.0.0.1:{a.inbox_port}/inbox/gamma"))
         inserir_token_db(sc_prod["db"], "mcp-read", mcp_tok, f"http://127.0.0.1:{a.port}", "orchestration:read")
         inserir_token_db(sc_prod["db"], "t3-operate", op_tok, f"http://127.0.0.1:{a.port}", "orchestration:read orchestration:operate")

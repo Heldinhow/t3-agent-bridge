@@ -27,8 +27,8 @@ DATA="${PONTE_BLOOD_DATA:-$HOME/Library/Application Support/ponte-blood}"
 AGENTS="$HOME/Library/LaunchAgents"
 PLIST="$AGENTS/com.ponte.blood.plist"
 
-mkdir -p "$DATA" "$DATA/bin" "$DATA/secrets" "$DATA/mailbox" "$AGENTS"
-chmod 700 "$DATA" "$DATA/secrets" "$DATA/mailbox"
+mkdir -p "$DATA" "$DATA/bin" "$DATA/secrets" "$DATA/commands" "$AGENTS"
+chmod 700 "$DATA" "$DATA/secrets" "$DATA/commands"
 chmod 700 "$DATA/bin"
 
 cp "$ORIGEM" "$DATA/bin/ponte"

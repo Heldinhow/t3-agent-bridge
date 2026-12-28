@@ -306,13 +306,13 @@ fn cmd_exec(args: Vec<str>) -> u8 needs {
     let opened: Result<(cfg.secure_fs.InstanceLock, u32, cfg.config.Config, store.Store), app.AppError> = app.open_session(root)
     match opened {
         .Ok((lk, old_umask, config, st)) => {
-            let res: Result<mailbox.CommandResult, app.AppError> = app.exec_command(root.clone(), config, app.AppOptions { name: str_or(args.clone(), "--name", "") }, move st, channel, id, argv, timeout_ms)
+            let res: Result<command_folder.CommandResult, app.AppError> = app.exec_command(root.clone(), config, app.AppOptions { name: str_or(args.clone(), "--name", "") }, move st, channel, id, argv, timeout_ms)
             app.finish_session_quiet(move lk, old_umask, Result.Ok(()))
             match res {
                 .Ok(cr) => {
                     let o = std.json.object()
                     match cr {
-                        mailbox.CommandResult.Ran { ok, exit_code, stdout, stderr, truncated, error } => {
+                        command_folder.CommandResult.Ran { ok, exit_code, stdout, stderr, truncated, error } => {
                             o.push("kind", std.json.Value.Str { value: "Ran".clone() })
                             o.push("ok", std.json.Value.Bool { value: ok })
                             match exit_code {
@@ -327,7 +327,7 @@ fn cmd_exec(args: Vec<str>) -> u8 needs {
                                 Option.None => o.push("error", std.json.Value.Null),
                             }
                         },
-                        mailbox.CommandResult.Failed { error } => {
+                        command_folder.CommandResult.Failed { error } => {
                             o.push("kind", std.json.Value.Str { value: "Failed".clone() })
                             o.push("ok", std.json.Value.Bool { value: false })
                             o.push("exit_code", std.json.Value.Null)

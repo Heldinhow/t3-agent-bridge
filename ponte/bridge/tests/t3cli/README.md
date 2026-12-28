@@ -5,7 +5,7 @@ Biblioteca: `lib/t3cli/t3cli.blood` (pacote `t3cli`). Prova: `tests/t3cli`.
 Porte fiel da allowlist e das validações de `hellt3w.py` (spec §3.4 e §6.4),
 executando a CLI configurada em `paths.t3_cli`. Nenhuma escrita no banco do T3,
 nenhum shell, nenhum Python executado: `python3 hellt3w.py ...` é apenas o padrão
-de argv antigo aceito pela mailbox.
+de argv antigo aceito pelo command_folder.
 
 ## API pública
 
@@ -26,7 +26,7 @@ de argv antigo aceito pela mailbox.
     regra do spec), mensagem não vazia/sem NUL/≤20000 chars, título não
     vazio/imprimível/≤200/não começa com `-`, ref `[A-Za-z0-9][A-Za-z0-9._/-]{0,99}`
     sem `..`/`//`/fim `/`, `.` ou `.lock`.
-- `t3cli.classify_argv(argv) -> mailbox.Classification` (puro): aceita
+- `t3cli.classify_argv(argv) -> command_folder.Classification` (puro): aceita
   `["python3","hellt3w.py", ...]`; `start/send --wait` vão para a fila
   `Waiting`, o resto para `Quick`; inválidos viram `Refused { reason }`.
 - `t3cli.Config { cli_path, home, t3_home, tmp, cwd, timeout_ms = 560000,
@@ -40,7 +40,7 @@ de argv antigo aceito pela mailbox.
   T3CODE_HOME/SystemRoot/windir/SystemDrive/OS/ComSpec/PATHEXT/PATH/
   XDG_CACHE_HOME`; POSIX: `HOME/T3CODE_HOME/PATH=/usr/bin:/bin/TMPDIR/LANG=C`).
   Nada do ambiente do usuário é herdado.
-- `t3cli.run_call(call, timeout_ms, cfg) -> mailbox.CommandResult`
+- `t3cli.run_call(call, timeout_ms, cfg) -> command_folder.CommandResult`
   (`needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys }`):
   executa por caminho absoluto, sem shell, via `runner.run`; `stdin` recebe só
   a mensagem de `start/send` (devnull nos demais); `cwd` é `cfg.cwd` ou `cfg.tmp`;
@@ -50,16 +50,16 @@ de argv antigo aceito pela mailbox.
   timeout -> `Ran { ok:false, error:"T3CLI_TIMEOUT: timeout after ...s" }`;
   falha ao iniciar -> `Failed { error:"T3CLI_NOT_FOUND: ..." }`; caminho
   inválido/.cmd -> `Failed { error:"T3CLI_REFUSED: ..." }`.
-- `t3cli.run_argv(argv, timeout_ms, cfg) -> mailbox.CommandResult`: aceita o
+- `t3cli.run_argv(argv, timeout_ms, cfg) -> command_folder.CommandResult`: aceita o
   argv antigo completo `["python3","hellt3w.py", ...]` e chama `run_call`.
 
 ## Limites e decisões
 
-- O limite de saída vem da mailbox (`max_output_bytes`); aqui só é capturado pelo
+- O limite de saída vem da command_folder (`max_output_bytes`); aqui só é capturado pelo
   `runner` com o limite configurado, sem truncar em argv/stdin.
 - O prazo padrão é 560 s (constante `t3cli.TIMEOUT_MS`). O chamador pode passar o
-  timeout do pedido da mailbox; vale o menor entre os dois, reproduzindo o prazo
-  interno antigo (560 s) e o prazo externo da mailbox.
+  timeout do pedido da command_folder; vale o menor entre os dois, reproduzindo o prazo
+  interno antigo (560 s) e o prazo externo da command_folder.
 - A regra de caminho absoluto de `project`/`add-project` é a do spec (começa em
   `/`), a mesma da ponte original no macOS; caminhos Windows com unidade não são
   aceitos nesses dois campos. O executável `paths.t3_cli`, ao contrário, segue o

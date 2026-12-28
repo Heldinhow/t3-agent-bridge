@@ -1,5 +1,5 @@
 Package {
-    name: "mailbox"
+    name: "command_folder"
     version: "0.1.0"
     src: "."
     // ffi vazio: a biblioteca nao chama C, mas o contrato do compilador exige ffi declarado

@@ -1,12 +1,12 @@
 namespace app
 
 // Daemon de producao (`ponte run <raiz>`): um processo, um Store compartilhado,
-// eventos + outbox + mailbox(s) + inbox HTTP + arbitro + recuperacao + limpeza.
+// eventos + outbox + pastas de comandos + inbox HTTP + arbitro + recuperacao + limpeza.
 // O mutex do banco so e preso em operacoes locais; nenhuma rede sob o mutex.
 
-struct MailSpec {
+struct CommandFolderSpec {
     pub channel: str,
-    pub mb: mailbox.Mailbox,
+    pub mb: command_folder.CommandFolder,
 }
 
 fn d_err(kind: str, detail: str) -> AppError {
@@ -86,18 +86,18 @@ fn d_connected(stats: view std.sync.Shared<std.sync.Mutex<events.StreamCounters>
     if count > 3u64 { 3u64 } else { count }
 }
 
-// Servico de comandos das mailboxes do daemon: mesmo handler para todos os canais.
+// Servico de comandos das pastas de comandos do daemon: mesmo handler para todos os canais.
 // O contexto fica em Shared/Mutex para poder cruzar as tarefas (fork/parallel_for).
-pub layer DaemonCommands(ctx_s: std.sync.Shared<std.sync.Mutex<CommandContext>>, move db: std.sync.Shared<std.sync.Mutex<store.Store>>): mailbox.ChannelHandler
+pub layer DaemonCommands(ctx_s: std.sync.Shared<std.sync.Mutex<CommandContext>>, move db: std.sync.Shared<std.sync.Mutex<store.Store>>): command_folder.ChannelHandler
     needs {
         std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random,
         std.sys.Process, std.sys.ProcSys, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
     } {
     defer release_shared_store(move db)
-    fn classify(argv: Vec<str>) -> mailbox.Classification {
+    fn classify(argv: Vec<str>) -> command_folder.Classification {
         classify(argv)
     }
-    fn run(channel: str, id: str, argv: Vec<str>, timeout_ms: u64) -> mailbox.CommandResult {
+    fn run(channel: str, id: str, argv: Vec<str>, timeout_ms: u64) -> command_folder.CommandResult {
         let c: CommandContext = std.sync.Shared.with_mutex<CommandContext, CommandContext>(ctx_s, |mut x: CommandContext| -> CommandContext { x.clone() })
         scope {
             let st: std.tasks.CancelToken = std.tasks.scope_token()
@@ -298,8 +298,8 @@ pub fn run_session(root: str, config: cfg.config.Config, opts: AppOptions, move 
         TokenState.Error { kind } => print_line("RUN status=alert kind=operate_token reason=${kind}\n"),
     }
 
-    // Mailboxes dos canais ligados (preparadas antes das tarefas: std.Unsafe fica na thread principal).
-    let mailboxes: Vec<MailSpec> = Vec.new()
+    // Pastas de comandos dos canais ligados (preparadas antes das tarefas: std.Unsafe fica na thread principal).
+    let command_folders: Vec<CommandFolderSpec> = Vec.new()
     let inboxes: Vec<http_inbox.InboxOptions> = Vec.new()
     let inbox_tmp: str = "".clone()
     let totp_ids: Vec<str> = Vec.new()
@@ -322,23 +322,23 @@ pub fn run_session(root: str, config: cfg.config.Config, opts: AppOptions, move 
         if ch.authenticator && secret_opt is Option.None { totp_missing += 1u64 }
         match ch.input {
             Option.Some(inp) => {
-                if inp.adapter == "mailbox" {
-                    let mopts: mailbox.MailboxOptions = mailbox.MailboxOptions {
+                if inp.adapter == "command_folder" {
+                    let mopts: command_folder.CommandFolderOptions = command_folder.CommandFolderOptions {
                         poll_ms: 500u64,
-                        max_request_bytes: config.limits.mailbox_request_bytes,
+                        max_request_bytes: config.limits.command_request_bytes,
                         partial_write_grace_ms: 5_000u64,
                         cleanup_age_days: Option.Some(30u64),
                     }
-                    let mbr: Result<mailbox.Mailbox, mailbox.MailboxError> = try {
-                        Result.Ok(mailbox.prepare(inp.path.clone(), mopts)?)
+                    let mbr: Result<command_folder.CommandFolder, command_folder.CommandFolderError> = try {
+                        Result.Ok(command_folder.prepare(inp.path.clone(), mopts)?)
                     } catch { e => Result.Err(e) }
-                    let mb: mailbox.Mailbox = match mbr {
+                    let mb: command_folder.CommandFolder = match mbr {
                         .Ok(v) => v,
-                        .Err(e) => return Result.Err(d_err("mailbox_error", e.code.clone())),
+                        .Err(e) => return Result.Err(d_err("command_folder_error", e.code.clone())),
                     }
-                    mailbox.recover(mb.clone())
-                    mailbox.cleanup(mb.clone())
-                    mailboxes.push(MailSpec { channel: ch.id.clone(), mb: mb.clone() })
+                    command_folder.recover(mb.clone())
+                    command_folder.cleanup(mb.clone())
+                    command_folders.push(CommandFolderSpec { channel: ch.id.clone(), mb: mb.clone() })
                 } else if inp.adapter == "http_inbox" {
                     if inbox_tmp.len == 0u64 {
                         match http_out.prepare_private_base("".clone()) {
@@ -413,11 +413,11 @@ pub fn run_session(root: str, config: cfg.config.Config, opts: AppOptions, move 
         test_gate_marker: opts.gate_marker.clone(),
     }
 
-    print_line("RUN_OK channels=${plan.sync_ids.len()} mailbox=${mailboxes.len()} inbox=${inboxes.len()}\n")
+    print_line("RUN_OK channels=${plan.sync_ids.len()} command_folder=${command_folders.len()} inbox=${inboxes.len()}\n")
 
-    let n_mail: u64 = mailboxes.len()
+    let n_cf: u64 = command_folders.len()
     let n_inbox: u64 = inboxes.len()
-    let mb_list_s: std.sync.Shared<std.sync.Mutex<Vec<MailSpec>>> = std.sync.Shared.new_mutex<Vec<MailSpec>>(mailboxes)
+    let cf_list_s: std.sync.Shared<std.sync.Mutex<Vec<CommandFolderSpec>>> = std.sync.Shared.new_mutex<Vec<CommandFolderSpec>>(command_folders)
     let inboxes_s: std.sync.Shared<std.sync.Mutex<Vec<http_inbox.InboxOptions>>> = std.sync.Shared.new_mutex<Vec<http_inbox.InboxOptions>>(inboxes)
     let ctx_s: std.sync.Shared<std.sync.Mutex<CommandContext>> = std.sync.Shared.new_mutex<CommandContext>(ctx)
     let handler_ctx: std.sync.Shared<std.sync.Mutex<CommandContext>> = ctx_s
@@ -448,18 +448,18 @@ pub fn run_session(root: str, config: cfg.config.Config, opts: AppOptions, move 
                     events.run_events_stats(db_ev, ev_opts.clone(), client, stop, st_ev)
                 }
             }
-            // Uma tarefa por mailbox e por inbox HTTP; tarefas lineares guardadas em Vec linear.
+            // Uma tarefa por command_folder e por inbox HTTP; tarefas lineares guardadas em Vec linear.
             let mb_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             let mbi: u64 = 0u64
-            while mbi < n_mail {
+            while mbi < n_cf {
                 let t: std.tasks.Task<(), std.tasks.NoError> = fork {
-                    let mspec: MailSpec = std.sync.Shared.with_mutex<Vec<MailSpec>, MailSpec>(mb_list_s, |mut v: Vec<MailSpec>| -> MailSpec {
-                        v.get(mbi) ?? MailSpec {
+                    let cfspec: CommandFolderSpec = std.sync.Shared.with_mutex<Vec<CommandFolderSpec>, CommandFolderSpec>(cf_list_s, |mut v: Vec<CommandFolderSpec>| -> CommandFolderSpec {
+                        v.get(mbi) ?? CommandFolderSpec {
                             channel: "".clone(),
-                            mb: mailbox.Mailbox { root: "".clone(), inbox: "".clone(), outbox: "".clone(), done: "".clone(), opts: mailbox.MailboxOptions {} },
+                            mb: command_folder.CommandFolder { root: "".clone(), inbox: "".clone(), outbox: "".clone(), done: "".clone(), opts: command_folder.CommandFolderOptions {} },
                         }
                     })
-                    mailbox.serve(mspec.mb, mspec.channel, stop)
+                    command_folder.serve(cfspec.mb, cfspec.channel, stop)
                 }
                 mb_tasks.push(move t)
                 mbi += 1u64
@@ -501,7 +501,7 @@ pub fn run_session(root: str, config: cfg.config.Config, opts: AppOptions, move 
         Result.Ok(())
     }
     std.tasks.CancelSource.close(move stop_src)
-    std.sync.Shared.release_mutex<Vec<MailSpec>>(move mb_list_s)
+    std.sync.Shared.release_mutex<Vec<CommandFolderSpec>>(move cf_list_s)
     std.sync.Shared.release_mutex<Vec<http_inbox.InboxOptions>>(move inboxes_s)
     std.sync.Shared.release_mutex<CommandContext>(move ctx_s)
     std.sync.Shared.release_mutex<outbox.OutboxStats>(move out_stats)
@@ -519,7 +519,7 @@ pub fn run_session(root: str, config: cfg.config.Config, opts: AppOptions, move 
     }
 }
 
-// Executa um argv do handler fora da mailbox (comando `exec` do binario de prova).
+// Executa um argv do handler fora da command_folder (comando `exec` do binario de prova).
 pub fn exec_command(
     root: str,
     config: cfg.config.Config,
@@ -529,7 +529,7 @@ pub fn exec_command(
     id: str,
     argv: Vec<str>,
     timeout_ms: u64,
-) -> Result<mailbox.CommandResult, AppError>
+) -> Result<command_folder.CommandResult, AppError>
     needs {
         std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random,
         std.sys.Process, std.sys.ProcSys, std.sys.TlsRoots, std.os.Libc, http.HostLookup,
@@ -579,7 +579,7 @@ pub fn exec_command(
         gate_send_ms: opts.gate_send_ms,
         gate_marker: opts.gate_marker.clone(),
     }
-    let res: mailbox.CommandResult = scope {
+    let res: command_folder.CommandResult = scope {
         let st: std.tasks.CancelToken = std.tasks.scope_token()
         run(shared, ctx, channel, id, argv, timeout_ms, st)
     }
