@@ -7,7 +7,7 @@ A ponte é escrita em **Blood** 0.0.23. A toolchain fixada e o fonte dela são b
 ## Estrutura do repositório
 
 - `ponte/bridge/app/` — CLI/daemon de produção: `main.blood`, `commands.blood`, `lifecycle.blood`, `daemon.blood`, `adapter.blood`, `observe.blood`, `http_api.blood`, `protocol_answer.blood`, `protocol_t3.blood`, `protocol_backend.blood`.
-- `ponte/bridge/lib/` — bibliotecas: `store`, `cfg`, `protocol`, `command_folder`, `http_inbox`, `http_out`, `outbox`, `events`, `ws_t3`, `arbiter`, `totp`, `token`, `mcp`, `runner`, `status`, `t3cli`.
+- `ponte/bridge/lib/` — bibliotecas: `store`, `cfg`, `protocol`, `command_folder`, `http_inbox`, `http_out`, `outbox`, `events`, `ws_t3`, `arbiter`, `totp`, `token`, `mcp`, `runner`, `status`, `launcher`, `t3cli`.
 - `ponte/bridge/tests/<módulo>/` — programas de teste, scripts e relatórios; `tests/docs` confere a documentação. Cada suíte escreve `saida.txt` (ignorado).
 - `ponte/bridge/test.sh` — compila todos os alvos e roda todas as suítes em sequência.
 - `ponte/ci/build.sh` — subconjunto de build/teste do CI que não precisa do T3 Code instalado; exige `RUNNER_TEMP` definido.

@@ -7,7 +7,7 @@ The bridge is written in **Blood** 0.0.23. The pinned toolchain and its source a
 ## Repository layout
 
 - `ponte/bridge/app/` — production CLI/daemon: `main.blood`, `commands.blood`, `lifecycle.blood`, `daemon.blood`, `adapter.blood`, `observe.blood`, `http_api.blood`, `protocol_answer.blood`, `protocol_t3.blood`, `protocol_backend.blood`.
-- `ponte/bridge/lib/` — libraries: `store`, `cfg`, `protocol`, `command_folder`, `http_inbox`, `http_out`, `outbox`, `events`, `ws_t3`, `arbiter`, `totp`, `token`, `mcp`, `runner`, `status`, `t3cli`.
+- `ponte/bridge/lib/` — libraries: `store`, `cfg`, `protocol`, `command_folder`, `http_inbox`, `http_out`, `outbox`, `events`, `ws_t3`, `arbiter`, `totp`, `token`, `mcp`, `runner`, `status`, `launcher`, `t3cli`.
 - `ponte/bridge/tests/<module>/` — test programs, scripts and reports; `tests/docs` checks documentation. Each suite writes `saida.txt` (ignored).
 - `ponte/bridge/test.sh` — compiles all targets and runs all suites sequentially.
 - `ponte/ci/build.sh` — CI build/test subset that does not need T3 Code installed; requires `RUNNER_TEMP` defined.
