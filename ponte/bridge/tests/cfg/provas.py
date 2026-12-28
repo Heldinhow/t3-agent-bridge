@@ -1011,13 +1011,18 @@ def part5(tmp):
     }
     need(load_ok(equivalente) == dvelho, "config antiga e nova devem produzir a mesma exibicao")
 
-    # config.example.json do instalador usa os nomes novos e carrega
+    # config.example.json do instalador usa http_api como principal, http_inbox como segundo e command_folder desligado
     exemplo_path = os.path.normpath(os.path.join(ROOT, "..", "..", "..", "instalacao", "config.example.json"))
     with open(exemplo_path, "r", encoding="utf-8") as f:
         exemplo_txt = f.read()
     need("mailbox" not in exemplo_txt, "config.example.json ainda cita mailbox")
     dex = load_ok(exemplo_txt)
-    need(dex["channels"][0]["input"] == {"adapter": "command_folder", "path": "/var/lib/ponte-blood/commands-muse"}, f"input do exemplo: {dex['channels'][0]['input']}")
+    need(dex.get("http_api") == {"port": 8173}, f"http_api do exemplo: {dex.get('http_api')}")
+    need(len(dex["channels"]) == 3, f"canais do exemplo: {len(dex['channels'])}")
+    ex_agent, ex_inbox, ex_folder = dex["channels"]
+    need(ex_agent["enabled"] is True and ex_agent["input"] == {"adapter": "http_api"}, f"canal http_api do exemplo: {ex_agent}")
+    need(ex_inbox["enabled"] is True and ex_inbox["input"] == {"adapter": "http_inbox", "url": "https://inbox.example.invalid/<oculto>", "max_poll_s": 2}, f"canal http_inbox do exemplo: {ex_inbox}")
+    need(ex_folder["enabled"] is False and ex_folder["input"] == {"adapter": "command_folder", "path": "/var/lib/ponte-blood/commands-folder"}, f"canal command_folder do exemplo: {ex_folder}")
     need(dex["limits"]["command_request_bytes"] == 524288 and dex["limits"]["command_output_bytes"] == 200000, f"limits do exemplo: {dex['limits']}")
     need("mailbox_request_bytes" not in dex["limits"] and "mailbox_output_bytes" not in dex["limits"], f"exemplo com limite antigo: {dex['limits']}")
 
