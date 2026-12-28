@@ -74,9 +74,12 @@ for PAR in "runner runner_prova.main" "cfg cfgprovar.main" "store store.teste.ma
   if grep -q "^${M} rc=0" "$OUT/resumo.txt"; then
     if [ "$S" = "events" ] || [ "$S" = "ws_t3" ] || [ "$S" = "arbiter" ]; then
       SEM_T3=1 PRONTO=1 bash "tests/$S/provar.sh" > "$OUT/prova-$S.log" 2>&1 < /dev/null; R=$?
-      cat "tests/$S/saida.txt" >> "$OUT/prova-$S.log"
     else
       PRONTO=1 bash "tests/$S/provar.sh" > "$OUT/prova-$S.log" 2>&1 < /dev/null; R=$?
+    fi
+    # Algumas suites so escrevem em saida.txt; junta ao log para a falha aparecer no CI.
+    if [ -f "tests/$S/saida.txt" ] && ! grep -aqE '^(RESULTADO GERAL|=== RESUMO GERAL|=== TODAS AS PARTES|=== ALGUMA PARTE|RESUMO )' "$OUT/prova-$S.log"; then
+      cat "tests/$S/saida.txt" >> "$OUT/prova-$S.log"
     fi
     [ $R = 0 ] || FALHAS=$((FALHAS+1))
     RESUMO=$(prova_resumo "$S" "$OUT/prova-$S.log")

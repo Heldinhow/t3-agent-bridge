@@ -584,6 +584,13 @@ def ler(path):
         return ""
 
 
+def ler_auditoria(path, timeout=12.0):
+    """A ponte grava o outbox antes da auditoria: espera o arquivo surgir."""
+    wait_until(lambda: os.path.isfile(path), timeout)
+    with open(path, "rb") as f:
+        return f.read()
+
+
 def wait_until(pred, timeout=12.0, step=0.05):
     fim = time.time() + timeout
     while time.time() < fim:
@@ -805,7 +812,7 @@ def parte_status(c):
         audit_path = os.path.join(mb, "done", reuse_id + ".result.json")
         req_path = os.path.join(mb, "done", reuse_id + ".request.json")
         out_before = open(out_path, "rb").read()
-        audit_before = open(audit_path, "rb").read()
+        audit_before = ler_auditoria(audit_path)
         req_before = open(req_path, "rb").read()
         rej_before = [x for x in os.listdir(os.path.join(mb, "done")) if x.startswith("rejected-")]
         escrever_pedido(mb, reuse_id, json.dumps({"id": reuse_id, "type": "t3.status"}))
@@ -814,7 +821,7 @@ def parte_status(c):
         c.check("folder.id_reaproveitado_argv_para_json_rejected",
                 isinstance(r_old, dict) and r_old.get("ok") is True and gone_reuse
                 and open(out_path, "rb").read() == out_before
-                and open(audit_path, "rb").read() == audit_before
+                and ler_auditoria(audit_path) == audit_before
                 and open(req_path, "rb").read() == req_before
                 and len(rej_after) == len(rej_before) + 1,
                 f"gone={gone_reuse} rej={rej_before}/{rej_after} out={open(out_path,'rb').read()[:80]!r}")
@@ -826,7 +833,7 @@ def parte_status(c):
         audit_rec = os.path.join(mb, "done", rec_id + ".result.json")
         req_rec = os.path.join(mb, "done", rec_id + ".request.json")
         o_b = open(out_rec, "rb").read()
-        a_b = open(audit_rec, "rb").read()
+        a_b = ler_auditoria(audit_rec)
         q_b = open(req_rec, "rb").read()
         rej_b = [x for x in os.listdir(os.path.join(mb, "done")) if x.startswith("rejected-")]
         escrever_pedido(mb, rec_id, json.dumps({"id": "outro-nome", "type": "t3.status"}))
@@ -835,7 +842,7 @@ def parte_status(c):
         c.check("folder.json_recusado_id_diferente_rejected_sem_tocar",
                 isinstance(r_rec, dict) and r_rec.get("ok") is True and gone_rec
                 and open(out_rec, "rb").read() == o_b
-                and open(audit_rec, "rb").read() == a_b
+                and ler_auditoria(audit_rec) == a_b
                 and open(req_rec, "rb").read() == q_b
                 and len(rej_a) == len(rej_b) + 1,
                 f"gone={gone_rec} rej={rej_b}/{rej_a}")
@@ -847,7 +854,7 @@ def parte_status(c):
         audit_inv = os.path.join(mb, "done", trunc_old + ".result.json")
         req_inv = os.path.join(mb, "done", trunc_old + ".request.json")
         oi_b = open(out_inv, "rb").read()
-        ai_b = open(audit_inv, "rb").read()
+        ai_b = ler_auditoria(audit_inv)
         qi_b = open(req_inv, "rb").read()
         rej_b2 = [x for x in os.listdir(os.path.join(mb, "done")) if x.startswith("rejected-")]
         bad_path = escrever_pedido(mb, trunc_old, '{"id":"reuse-invalid","type":"t3.status"')
@@ -857,7 +864,7 @@ def parte_status(c):
         c.check("folder.json_recusado_invalido_rejected_sem_tocar",
                 isinstance(r_inv0, dict) and r_inv0.get("ok") is True and gone_inv
                 and open(out_inv, "rb").read() == oi_b
-                and open(audit_inv, "rb").read() == ai_b
+                and ler_auditoria(audit_inv) == ai_b
                 and open(req_inv, "rb").read() == qi_b
                 and len(rej_a2) == len(rej_b2) + 1,
                 f"gone={gone_inv} rej={rej_b2}/{rej_a2} out={open(out_inv,'rb').read()[:80]!r}")
@@ -915,7 +922,7 @@ def parte_status(c):
                 and meta["hash"] == hashlib.sha256(raw_st.encode()).hexdigest(),
                 str(meta))
         audit_path = os.path.join(mb, "done", "new-status.result.json")
-        audit = json.loads(open(audit_path, encoding="utf-8").read())
+        audit = json.loads(ler_auditoria(audit_path))
         c.check("folder.auditoria_nova_sem_resultado",
                 set(audit.keys()) == {"id", "type", "hash", "ok", "finished_at"}
                 and audit["ok"] is True and "result" not in audit and "code" not in audit,
