@@ -294,7 +294,7 @@ fn protocol_outcome_response(outcome: protocol.Outcome) -> http.Outcome {
 }
 
 fn execute_command(channels: Vec<HttpApiChannel>, journal_root: str, req: http.Request) -> http.Outcome
-    needs { protocol.Executor, std.sys.Fs, std.sys.Clock } {
+    needs { protocol.Executor, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     let scan: HeaderScan = scan_headers(req.rx.view_of(), req.head)
     let ch_opt: Option<str> = match bearer_value(scan.auth.clone()) {
         Option.Some(tok) => match_channel(channels, tok),
@@ -689,7 +689,7 @@ pub fn HttpLane.workers(lane: HttpLane) -> u64 { http_lane_workers(lane) }
 fn handle_worker_command(
     channels: Vec<HttpApiChannel>, journal_root: str, lane: HttpLane,
     stop_daemon: std.tasks.CancelToken, mut req: http.Request,
-) -> http.Outcome needs { protocol.Executor, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+) -> http.Outcome needs { protocol.Executor, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     let scan: HeaderScan = scan_headers(req.rx.view_of(), req.head)
     let ch_opt: Option<str> = match bearer_value(scan.auth.clone()) {
         Option.Some(tok) => match_channel(channels, tok),
@@ -710,7 +710,7 @@ fn handle_worker_command(
 fn http_lane_worker(
     channels: Vec<HttpApiChannel>, journal_root: str, move lane: HttpLane,
     stop_daemon: std.tasks.CancelToken, stop: std.tasks.CancelToken,
-) needs { protocol.Executor, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+) needs { protocol.Executor, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     defer HttpLane.release(move lane)
     loop {
         if stop.is_cancelled() { break }
@@ -744,7 +744,7 @@ fn http_lane_worker(
 pub layer HttpApiExchange(
     channels: Vec<HttpApiChannel>, port: u16, max_request_bytes: u64,
     journal_root: str, stop: std.tasks.CancelToken, move lane: HttpLane,
-): http.Exchange needs { protocol.Executor, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+): http.Exchange needs { protocol.Executor, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     defer HttpLane.release(move lane)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(http.Method.Post, "/v1/commands", 1u32, http.BodyPlan.Worker {})?
@@ -809,7 +809,7 @@ pub fn serve_http_api(
 ) -> ()
     needs {
         protocol.Executor, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll,
-        std.tasks.Tasks, std.sys.Stdio
+        std.tasks.Tasks, std.sys.Stdio, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
     } {
     defer std.sys.Net.close_quiet(move listener)
     let lane: HttpLane = http_lane_new(HTTP_MAX_COMMANDS, HTTP_WORKERS)

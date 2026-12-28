@@ -855,7 +855,7 @@ pub fn accept_path(mb: CommandFolder, name: str) -> Option<Accepted>
 }
 
 fn execute_job_ch(mb: CommandFolder, channel: str, job: Accepted) -> bool
-    needs { ChannelHandler, protocol.Executor, std.sys.Fs, std.sys.Clock } {
+    needs { ChannelHandler, protocol.Executor, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     match job.json {
         Option.Some(j) => {
             let jr: str = journal_root_for(mb.clone())
@@ -872,7 +872,7 @@ fn execute_job_ch(mb: CommandFolder, channel: str, job: Accepted) -> bool
 }
 
 pub fn execute_job(mb: CommandFolder, job: Accepted) -> bool
-    needs { CommandHandler, protocol.Executor, std.sys.Fs, std.sys.Clock } {
+    needs { CommandHandler, protocol.Executor, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     provide { IgnoreChannel } {
         execute_job_ch(mb, "", job)
     }
@@ -1002,7 +1002,7 @@ fn audit_from_protocol_answer(mb: CommandFolder, id: str, meta: NewMeta) -> bool
 }
 
 fn recover_new_request(mb: CommandFolder, id: str, meta: NewMeta, channel: str)
-    needs { std.sys.Fs, std.sys.Clock, protocol.Executor } {
+    needs { std.sys.Fs, std.sys.Clock, protocol.Executor, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     let result_path: str = "${mb.done}/${id}.result.json"
     if exists_safe(result_path) { return () }
     let out_path: str = "${mb.outbox}/${id}.json"
@@ -1024,7 +1024,7 @@ fn recover_new_request(mb: CommandFolder, id: str, meta: NewMeta, channel: str)
     let _ = write_protocol_outcome(mb, outcome)
 }
 
-pub fn recover_channel(mb: CommandFolder, channel: str) needs { std.sys.Fs, std.sys.Clock, protocol.Executor } {
+pub fn recover_channel(mb: CommandFolder, channel: str) needs { std.sys.Fs, std.sys.Clock, protocol.Executor, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
         Result.Ok(std.sys.Fs.list(mb.done)?)
     } catch {
@@ -1055,7 +1055,7 @@ pub fn recover_channel(mb: CommandFolder, channel: str) needs { std.sys.Fs, std.
     }
 }
 
-pub fn recover(mb: CommandFolder) needs { std.sys.Fs, std.sys.Clock, protocol.Executor } {
+pub fn recover(mb: CommandFolder) needs { std.sys.Fs, std.sys.Clock, protocol.Executor, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     recover_channel(mb, "".clone())
 }
 
@@ -1125,7 +1125,7 @@ pub fn cleanup(mb: CommandFolder) needs { std.sys.Fs, std.sys.Clock, std.os.Libc
 // ---------- daemon: duas filas, sinais e encerramento ----------
 
 fn worker_loop(tok: std.tasks.CancelToken, ch: std.sync.Channel<Work>)
-    needs { CommandHandler, protocol.Executor, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    needs { CommandHandler, protocol.Executor, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     loop {
         if tok.is_cancelled() { break }
         let got: Result<Work, std.sync.RecvTimeoutError> = ch.recv_timeout(50_000_000u64)
@@ -1143,7 +1143,7 @@ fn worker_loop(tok: std.tasks.CancelToken, ch: std.sync.Channel<Work>)
 }
 
 fn worker_loop_ch(mb: CommandFolder, channel: str, tok: std.tasks.CancelToken, ch: std.sync.Channel<Work>)
-    needs { ChannelHandler, protocol.Executor, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    needs { ChannelHandler, protocol.Executor, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     loop {
         if tok.is_cancelled() { break }
         let got: Result<Work, std.sync.RecvTimeoutError> = ch.recv_timeout(50_000_000u64)
@@ -1163,7 +1163,7 @@ fn worker_loop_ch(mb: CommandFolder, channel: str, tok: std.tasks.CancelToken, c
 // Laco de uma pasta de comandos dentro do daemon: nao pega trava nem escuta sinais; para
 // quando `stop` cancela. O canal e repassado ao ChannelHandler.
 pub fn serve(mb: CommandFolder, channel: str, stop: std.tasks.CancelToken) -> ()
-    needs { ChannelHandler, protocol.Executor, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    needs { ChannelHandler, protocol.Executor, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     let quick_ch: std.sync.Channel<Work> = std.sync.Channel.unbounded<Work>()
     let wait_ch: std.sync.Channel<Work> = std.sync.Channel.unbounded<Work>()
     let poll_ms: u64 = mb.opts.poll_ms

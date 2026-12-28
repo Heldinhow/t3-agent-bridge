@@ -13,6 +13,7 @@ pub struct JournalError {
 }
 
 pub const JOURNAL_MIN_DAYS: u64 = 30u64
+const JOURNAL_RECORD_MAX_BYTES: u64 = 33_554_432u64
 const INTERRUPTED_MSG: str = "command interrupted before completion; not repeated"
 
 struct Record {
@@ -48,6 +49,25 @@ fn join_path(dir: str, leaf: str) -> str {
     } else {
         "${dir}/${leaf}"
     }
+}
+
+fn secure_dirs(journal_root: str, channel: str) -> bool
+    needs {
+        cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys,
+        cfg.secure_fs.WinSecSys, std.Unsafe
+    } {
+    let r1: Result<str, cfg.secure_fs.SecureError> = try {
+        Result.Ok(cfg.secure_fs.prepare_root(journal_root.clone())?)
+    } catch { e => Result.Err(e) };
+    match r1 {
+        Result.Ok(_) => (),
+        Result.Err(_) => return false,
+    }
+    let dir: str = join_path(journal_root, channel)
+    let r2: Result<str, cfg.secure_fs.SecureError> = try {
+        Result.Ok(cfg.secure_fs.prepare_root(dir)?)
+    } catch { e => Result.Err(e) };
+    r2.is_ok()
 }
 
 fn channel_ok(s: str) -> bool {
@@ -150,31 +170,30 @@ fn parse_record(text: str) -> RecordRead {
     }
 }
 
-fn read_record(path: str) -> RecordRead needs { std.sys.Fs } {
-    let raw_res: Result<Vec<u8>, std.sys.IoError> = try {
-        Result.Ok(std.sys.Fs.read(path)?)
+fn read_record(journal_root: str, channel: str, id: str) -> RecordRead
+    needs {
+        std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+    } {
+    let rel: str = "${channel}/${id}.json"
+    let txt_res: Result<str, cfg.secure_fs.SecureError> = try {
+        Result.Ok(cfg.secure_fs.read_secret(journal_root.clone(), rel, JOURNAL_RECORD_MAX_BYTES)?)
     } catch { e => Result.Err(e) };
-    match raw_res {
-        Result.Ok(raw) => {
-            let slice: [u8] = raw
-            let text_res: Result<str, std.Malformed> = try {
-                Result.Ok(std.text.from_utf8_slice(slice)?)
-            } catch { e => Result.Err(e) };
-            match text_res {
-                Result.Ok(text) => parse_record(text),
-                Result.Err(_) => RecordRead.Corrupt,
-            }
-        },
+    match txt_res {
+        Result.Ok(text) => parse_record(text),
         Result.Err(e) => {
-            if e.kind is std.sys.IoKind.NotFound { RecordRead.Missing } else { RecordRead.Corrupt }
+            if e.code == "missing" { RecordRead.Missing } else { RecordRead.Corrupt }
         },
     }
 }
 
-fn write_record(path: str, text: str) -> bool needs { std.sys.Fs } {
-    let b: [u8] = text
-    let r: Result<(), std.sys.IoError> = try {
-        std.sys.Fs.write_durable(path, b, std.os.SyncMode.Stable)?;
+fn write_record(journal_root: str, channel: str, id: str, text: str) -> bool
+    needs {
+        std.os.Libc, std.sys.Clock, cfg.secure_fs.AclSys,
+        cfg.secure_fs.WinSecSys, std.Unsafe
+    } {
+    let rel: str = "${channel}/${id}.json"
+    let r: Result<(), cfg.secure_fs.SecureError> = try {
+        cfg.secure_fs.write_secret(journal_root.clone(), rel, text)?;
         Result.Ok(())
     } catch { e => Result.Err(e) };
     r.is_ok()
@@ -242,15 +261,50 @@ enum LockOutcome {
     Failed,
 }
 
-fn acquire_lock(path: str) -> LockOutcome needs { std.sys.Fs } {
-    if !precreate_lock(path.clone()) { return LockOutcome.Failed }
+fn acquire_lock(journal_root: str, channel: str, id: str) -> LockOutcome
+    needs {
+        std.sys.Fs, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys,
+        cfg.secure_fs.WinSecSys, std.Unsafe
+    } {
+    if !secure_dirs(journal_root.clone(), channel.clone()) { return LockOutcome.Failed }
+    let dir: str = join_path(journal_root.clone(), channel.clone())
+    let path: str = join_path(dir, "${id}.lock")
+    let rel: str = "${channel}/${id}.lock"
+    let vr: Result<str, cfg.secure_fs.SecureError> = try {
+        Result.Ok(cfg.secure_fs.read_secret(journal_root.clone(), rel.clone(), 4096u64)?)
+    } catch { e => Result.Err(e) };
+    match vr {
+        Result.Ok(_) => (),
+        Result.Err(e) => {
+            if e.code != "missing" { return LockOutcome.Failed }
+            if !precreate_lock(path.clone()) { return LockOutcome.Failed }
+            let vr2: Result<str, cfg.secure_fs.SecureError> = try {
+                Result.Ok(cfg.secure_fs.read_secret(journal_root.clone(), rel.clone(), 4096u64)?)
+            } catch { e2 => Result.Err(e2) };
+            match vr2 {
+                Result.Ok(_) => (),
+                Result.Err(_) => return LockOutcome.Failed,
+            }
+        },
+    }
     let open_res: Result<std.os.Fd, std.sys.IoError> = try {
-        Result.Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreateNoFollow, 384u32)?)
+        Result.Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), std.sys.OpenHow.ReadWriteCreateNoFollow, 384u32)?)
     } catch { e => Result.Err(e) };
     let fd: std.os.Fd = match open_res {
         Result.Ok(v) => v,
         Result.Err(_) => return LockOutcome.Failed,
     };
+    let chk: Result<(), cfg.secure_fs.SecureError> = try {
+        cfg.secure_fs.check_secret_file(path.clone())?;
+        Result.Ok(())
+    } catch { e => Result.Err(e) };
+    match chk {
+        Result.Ok(_) => (),
+        Result.Err(_) => {
+            std.sys.Fs.close_quiet(move fd)
+            return LockOutcome.Failed
+        },
+    }
     let lk: Result<(), std.sys.IoError> = try {
         std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?;
         Result.Ok(())
@@ -264,8 +318,11 @@ fn acquire_lock(path: str) -> LockOutcome needs { std.sys.Fs } {
     }
 }
 
-fn busy_reply(rec_path: str, hash: str) -> Reply needs { std.sys.Fs } {
-    match read_record(rec_path) {
+fn busy_reply(journal_root: str, channel: str, id: str, hash: str) -> Reply
+    needs {
+        std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+    } {
+    match read_record(journal_root, channel, id) {
         RecordRead.Found { rec } => {
             if rec.hash != hash {
                 Reply.err("id_conflict".clone(), "id was already used with different content".clone())
@@ -283,36 +340,26 @@ fn busy_reply(rec_path: str, hash: str) -> Reply needs { std.sys.Fs } {
 // action; a queda do processo libera o lock do sistema e a proxima chamada ve
 // o estado accepted: consulta recover (desfecho real ja conhecido pelo arbitro)
 // e so grava interrupted quando nao ha como saber, sem repetir action.
-pub fn run_effect(
-    journal_root: str, channel: str, id: str, kind: str, hash: str, action: || -> Reply,
-) -> Reply needs { std.sys.Fs, std.sys.Clock } {
-    run_effect_recover(journal_root, channel, id, kind, hash, action, { => Option.None })
-}
-
 pub fn run_effect_recover(
     journal_root: str, channel: str, id: str, kind: str, hash: str,
     action: || -> Reply, recover: || -> Option<Reply>,
-) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+) -> Reply needs {
+    std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc,
+    cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+} {
     if !channel_ok(channel.clone()) || !safe_id(id.clone()) || hash.len == 0u64 {
         return Reply.err("journal_error".clone(), "invalid journal key".clone())
     }
-    if !ensure_dir(journal_root.clone()) {
+    if !secure_dirs(journal_root.clone(), channel.clone()) {
         return Reply.err("journal_error".clone(), "journal unavailable".clone())
     }
-    let dir: str = join_path(journal_root.clone(), channel.clone())
-    if !ensure_dir(dir.clone()) {
-        return Reply.err("journal_error".clone(), "journal unavailable".clone())
-    }
-    let paths: (str, str) = record_paths(journal_root, channel, id.clone())
-    let rec_path: str = paths.0
-    let lock_path: str = paths.1
-    let lock: LockOutcome = acquire_lock(lock_path)
+    let lock: LockOutcome = acquire_lock(journal_root.clone(), channel.clone(), id.clone())
     match lock {
-        LockOutcome.Busy => return busy_reply(rec_path, hash),
+        LockOutcome.Busy => return busy_reply(journal_root.clone(), channel.clone(), id.clone(), hash),
         LockOutcome.Failed => return Reply.err("journal_error".clone(), "journal lock unavailable".clone()),
         LockOutcome.Acquired { fd } => {
             defer std.sys.Fs.close_quiet(move fd)
-            let current: RecordRead = read_record(rec_path)
+            let current: RecordRead = read_record(journal_root.clone(), channel.clone(), id.clone())
             match current {
                 RecordRead.Corrupt => return Reply.err("journal_error".clone(), "journal record is corrupt".clone()),
                 RecordRead.Found { rec } => {
@@ -326,14 +373,14 @@ pub fn run_effect_recover(
                     match recover() {
                         Option.Some(reply) => {
                             let done: Record = done_record(rec, finished, reply.clone())
-                            if !write_record(rec_path, record_text(done)) {
+                            if !write_record(journal_root.clone(), channel.clone(), id.clone(), record_text(done)) {
                                 return Reply.err("journal_error".clone(), "journal result unavailable".clone())
                             }
                             return reply
                         },
                         Option.None => {
                             let done: Record = interrupted_record(rec, finished)
-                            let _ = write_record(rec_path, record_text(done))
+                            let _ = write_record(journal_root.clone(), channel.clone(), id.clone(), record_text(done))
                             return Reply.err("interrupted".clone(), INTERRUPTED_MSG.clone())
                         },
                     }
@@ -345,7 +392,7 @@ pub fn run_effect_recover(
                         started_at: started, finished_at: "".clone(), ok: false,
                         result: "".clone(), code: "".clone(), message: "".clone(),
                     };
-                    if !write_record(rec_path.clone(), record_text(base)) {
+                    if !write_record(journal_root.clone(), channel.clone(), id.clone(), record_text(base)) {
                         return Reply.err("journal_error".clone(), "journal record unavailable".clone())
                     }
                     let reply: Reply = action()
@@ -355,7 +402,7 @@ pub fn run_effect_recover(
                         started_at: base.started_at, finished_at: "".clone(), ok: false,
                         result: "".clone(), code: "".clone(), message: "".clone(),
                     }, finished, reply.clone())
-                    if !write_record(rec_path, record_text(done)) {
+                    if !write_record(journal_root.clone(), channel.clone(), id.clone(), record_text(done)) {
                         return Reply.err("journal_error".clone(), "journal result unavailable".clone())
                     }
                     return reply
@@ -369,15 +416,17 @@ pub fn run_effect_recover(
 // devolve o resultado gravado; accepted consulta o arbitro (recover_effect) e
 // so vira interrupted sem repetir quando nao ha desfecho conhecido.
 pub fn recover_record(journal_root: str, channel: str, id: str) -> Option<Outcome>
-    needs { std.sys.Fs, std.sys.Clock, Executor } {
+    needs {
+        std.sys.Fs, std.sys.Clock, Executor, cfg.secure_fs.UmaskSys, std.os.Libc,
+        cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+    } {
     if !channel_ok(channel.clone()) || !safe_id(id.clone()) { return Option.None }
-    let paths: (str, str) = record_paths(journal_root, channel, id.clone())
-    let rec_path: str = paths.0
-    let lock: LockOutcome = acquire_lock(paths.1)
+    if !secure_dirs(journal_root.clone(), channel.clone()) { return Option.None }
+    let lock: LockOutcome = acquire_lock(journal_root.clone(), channel.clone(), id.clone())
     match lock {
         LockOutcome.Failed => Option.None,
         LockOutcome.Busy => {
-            match read_record(rec_path) {
+            match read_record(journal_root.clone(), channel.clone(), id.clone()) {
                 RecordRead.Found { rec } => if rec.state == "done" {
                     let reply: Reply = reply_from_record(rec.clone())
                     Option.Some(outcome_from_record(id, rec, reply))
@@ -387,7 +436,7 @@ pub fn recover_record(journal_root: str, channel: str, id: str) -> Option<Outcom
         },
         LockOutcome.Acquired { fd } => {
             defer std.sys.Fs.close_quiet(move fd)
-            match read_record(rec_path.clone()) {
+            match read_record(journal_root.clone(), channel.clone(), id.clone()) {
                 RecordRead.Missing => Option.None,
                 RecordRead.Corrupt => Option.None,
                 RecordRead.Found { rec } => {
@@ -399,12 +448,12 @@ pub fn recover_record(journal_root: str, channel: str, id: str) -> Option<Outcom
                         match Executor.recover_effect(channel.clone(), id.clone(), rec.kind.clone()) {
                             Option.Some(reply) => {
                                 let done: Record = done_record(rec, finished, reply.clone())
-                                let _ = write_record(rec_path, record_text(done.clone()))
+                                let _ = write_record(journal_root.clone(), channel.clone(), id.clone(), record_text(done.clone()))
                                 Option.Some(outcome_from_record(id, done, reply))
                             },
                             Option.None => {
                                 let done: Record = interrupted_record(rec, finished)
-                                let _ = write_record(rec_path, record_text(done.clone()))
+                                let _ = write_record(journal_root.clone(), channel.clone(), id.clone(), record_text(done.clone()))
                                 let reply: Reply = Reply.err("interrupted".clone(), INTERRUPTED_MSG.clone())
                                 Option.Some(outcome_from_record(id, done, reply))
                             },

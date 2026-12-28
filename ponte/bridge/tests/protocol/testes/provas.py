@@ -474,6 +474,103 @@ def parte_journal(c):
             and "REMOVED 2" in (rcl2.stdout or ""),
             (rcl2.stdout or "") + f" old={os.path.exists(old_json)} mid={os.path.exists(mid_json)}")
 
+    # arquivos do diario inseguros (modo/symlink/hardlink/pasta) = journal_error sem executar
+    jalpha = os.path.join(base, "alpha")
+    raw_sec = '{"id":"sec-mode","type":"t3.answer","ref":"r_s","text":"x"}'
+    r_sec0, _, _ = handle(raw_sec, base, channel="alpha",
+                          extra=["--answer", "--marker", marker, "--reply-result", '{"answered":true}'])
+    rec_sec = os.path.join(jalpha, "sec-mode.json")
+    lines_sec = mlines()
+    ac.abrir_permissao(rec_sec)
+    r_sec1, _, _ = handle(raw_sec, base, channel="alpha",
+                          extra=["--answer", "--marker", marker, "--reply-result", '{"answered":true}'])
+    c.check("journal.registro_modo_inseguranca_journal_error",
+            isinstance(r_sec0, dict) and r_sec0.get("ok") is True
+            and isinstance(r_sec1, dict) and r_sec1.get("ok") is False
+            and r_sec1.get("error", {}).get("code") == "journal_error"
+            and mlines() == lines_sec,
+            f"r0={r_sec0} r1={r_sec1} lines={mlines()}/{lines_sec}")
+    if not WIN:
+        ac.restaurar_permissao(rec_sec)
+    else:
+        ac.restaurar_permissao(rec_sec)
+
+    raw_lk = '{"id":"sec-lock","type":"t3.answer","ref":"r_l","text":"x"}'
+    handle(raw_lk, base, channel="alpha",
+            extra=["--answer", "--marker", marker, "--reply-result", '{"answered":true}'])
+    lock_sec = os.path.join(jalpha, "sec-lock.lock")
+    lines_lk = mlines()
+    ac.abrir_permissao(lock_sec)
+    r_lk1, _, _ = handle(raw_lk, base, channel="alpha",
+                         extra=["--answer", "--marker", marker, "--reply-result", '{"answered":true}'])
+    c.check("journal.lock_modo_inseguranca_journal_error",
+            isinstance(r_lk1, dict) and r_lk1.get("ok") is False
+            and r_lk1.get("error", {}).get("code") == "journal_error"
+            and mlines() == lines_lk,
+            f"r={r_lk1} lines={mlines()}/{lines_lk}")
+    ac.restaurar_permissao(lock_sec)
+
+    # symlink/hardlink no registro e no lock apontando para arquivo valido fora do diario
+    outside = os.path.join(WORK, "journal-outside.json")
+    with open(outside, "w", encoding="utf-8", newline="\n") as f:
+        f.write('{"id":"sec-link","type":"t3.answer","hash":"h","state":"accepted","started_at":"x","finished_at":"","ok":false,"result":"","code":"","message":""}')
+    os.chmod(outside, 0o600)
+    out_before = open(outside, "rb").read()
+    rec_link = os.path.join(jalpha, "sec-link.json")
+    raw_link = '{"id":"sec-link","type":"t3.answer","ref":"r_x","text":"x"}'
+    lines_link = mlines()
+    if WIN:
+        os.link(outside, rec_link)
+    else:
+        os.symlink(outside, rec_link)
+    r_link, _, _ = handle(raw_link, base, channel="alpha",
+                          extra=["--answer", "--marker", marker, "--reply-result", '{"answered":true}'])
+    c.check("journal.registro_link_journal_error",
+            isinstance(r_link, dict) and r_link.get("ok") is False
+            and r_link.get("error", {}).get("code") == "journal_error"
+            and mlines() == lines_link and open(outside, "rb").read() == out_before,
+            f"r={r_link} lines={mlines()}/{lines_link} same={open(outside,'rb').read()==out_before}")
+
+    lock_link = os.path.join(jalpha, "sec-lock-link.lock")
+    raw_lock_link = '{"id":"sec-lock-link","type":"t3.answer","ref":"r_y","text":"x"}'
+    lines_lock_link = mlines()
+    if WIN:
+        os.link(outside, lock_link)
+    else:
+        os.symlink(outside, lock_link)
+    r_lock_link, _, _ = handle(raw_lock_link, base, channel="alpha",
+                               extra=["--answer", "--marker", marker, "--reply-result", '{"answered":true}'])
+    c.check("journal.lock_link_journal_error",
+            isinstance(r_lock_link, dict) and r_lock_link.get("ok") is False
+            and r_lock_link.get("error", {}).get("code") == "journal_error"
+            and mlines() == lines_lock_link and open(outside, "rb").read() == out_before,
+            f"r={r_lock_link} lines={mlines()}/{lines_lock_link}")
+
+    # hardlink (possivel nos dois sistemas) no registro
+    hard_rec = os.path.join(jalpha, "sec-hard.json")
+    os.link(outside, hard_rec)
+    raw_hard = '{"id":"sec-hard","type":"t3.answer","ref":"r_z","text":"x"}'
+    lines_hard = mlines()
+    r_hard, _, _ = handle(raw_hard, base, channel="alpha",
+                          extra=["--answer", "--marker", marker, "--reply-result", '{"answered":true}'])
+    c.check("journal.registro_hardlink_journal_error",
+            isinstance(r_hard, dict) and r_hard.get("ok") is False
+            and r_hard.get("error", {}).get("code") == "journal_error"
+            and mlines() == lines_hard and open(outside, "rb").read() == out_before,
+            f"r={r_hard} lines={mlines()}/{lines_hard}")
+
+    # pasta do canal com permissao aberta tambem recusa
+    lines_dir = mlines()
+    ac.abrir_permissao(jalpha, pasta=True)
+    r_dir, _, _ = handle(raw_sec, base, channel="alpha",
+                         extra=["--answer", "--marker", marker, "--reply-result", '{"answered":true}'])
+    c.check("journal.pasta_modo_inseguranca_journal_error",
+            isinstance(r_dir, dict) and r_dir.get("ok") is False
+            and r_dir.get("error", {}).get("code") == "journal_error"
+            and mlines() == lines_dir,
+            f"r={r_dir} lines={mlines()}/{lines_dir}")
+    ac.restaurar_permissao(jalpha, pasta=True)
+
 
 def plain(p):
     return p.replace("\\", "/")

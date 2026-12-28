@@ -154,7 +154,9 @@ fn cmd_cleanup_journal(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, 
 }
 
 fn cmd_handle(args: Vec<str>) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+    } {
     if args.len() < 4u64 { out_line("ERR usage"); return 2u8 }
     let journal_root: str = args[0].clone()
     let channel: str = args[1].clone()

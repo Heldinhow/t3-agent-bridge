@@ -647,18 +647,27 @@ fn outcome_from_reply(id: str, kind: str, hash: str, reply: Reply, parsed: bool)
 }
 
 pub fn process(journal_root: str, channel: str, raw: [u8], fallback_id: str) -> Outcome
-    needs { Executor, std.sys.Fs, std.sys.Clock } {
+    needs {
+        Executor, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc,
+        cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+    } {
     process_inner(journal_root, channel, raw, fallback_id, false)
 }
 
 // Variante da pasta: o nome do arquivo e o id do comando (regra atual).
 pub fn process_expected(journal_root: str, channel: str, raw: [u8], expected_id: str) -> Outcome
-    needs { Executor, std.sys.Fs, std.sys.Clock } {
+    needs {
+        Executor, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc,
+        cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+    } {
     process_inner(journal_root, channel, raw, expected_id, true)
 }
 
 fn process_inner(journal_root: str, channel: str, raw: [u8], expected_id: str, enforce: bool) -> Outcome
-    needs { Executor, std.sys.Fs, std.sys.Clock } {
+    needs {
+        Executor, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc,
+        cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+    } {
     let hash: str = sha256_hex(raw)
     let parsed: Result<Command, Failure> = parse(raw)
     match parsed {
