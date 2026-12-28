@@ -395,8 +395,12 @@ def porta_aberta(port, timeout=0.3):
 
 
 def porta_livre(port):
+    # Mesma opcao que a ponte usa no POSIX: conexoes em TIME_WAIT nao impedem reabrir;
+    # um servidor ainda escutando impede.
     s = socket.socket()
     try:
+        if not WIN:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind(("127.0.0.1", port))
         return True
     except OSError:
