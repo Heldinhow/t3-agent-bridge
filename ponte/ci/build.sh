@@ -69,6 +69,8 @@ prova_resumo() {
   esac
 }
 if [ "$(uname -s)" = Linux ] && sudo -n true 2>/dev/null; then
+  # Portas fixas dos testes: fora do sorteio das conexoes de saida, senao o bind falha as vezes.
+  sudo sysctl -w net.ipv4.ip_local_reserved_ports=49200-49999 || true
   sudo apt-get install -y -q acl lsof > "$OUT/apt.log" 2>&1 || true
   export PONTE_VOLUME_PEQUENO="$BASE/volume-pequeno"; mkdir -p "$PONTE_VOLUME_PEQUENO"
   sudo mount -t tmpfs -o "size=8m,mode=0700,uid=$(id -u),gid=$(id -g)" tmpfs "$PONTE_VOLUME_PEQUENO" || unset PONTE_VOLUME_PEQUENO
