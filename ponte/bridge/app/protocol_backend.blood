@@ -67,11 +67,12 @@ pub layer ProtocolRunner(
 ): protocol.Executor
     needs {
         std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random,
-        std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
+        std.sys.Process, std.sys.ProcSys, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
     } {
     defer release_shared_store(move db)
     fn implemented(kind: str) -> bool {
         kind == "t3.status" || kind == "t3.pending" || kind == "t3.answer"
+            || kind == "t3.start" || kind == "t3.send"
     }
     fn status(channel: str, id: str) -> protocol.Reply {
         let _ = channel
@@ -120,11 +121,13 @@ pub layer ProtocolRunner(
             protocol_answer_run(ctx_s, db, channel, id, cmd, stop)
         }
     }
-    fn start(_channel: str, _id: str, _cmd: protocol.Command) -> protocol.Reply {
-        protocol.Reply.err("unsupported_command".clone(), "command is not implemented".clone())
+    fn start(_channel: str, _id: str, cmd: protocol.Command) -> protocol.Reply {
+        let c: CommandContext = std.sync.Shared.with_mutex<CommandContext, CommandContext>(ctx_s, |mut x: CommandContext| -> CommandContext { x.clone() })
+        protocol_t3_start(c, cmd)
     }
-    fn send(_channel: str, _id: str, _cmd: protocol.Command) -> protocol.Reply {
-        protocol.Reply.err("unsupported_command".clone(), "command is not implemented".clone())
+    fn send(_channel: str, _id: str, cmd: protocol.Command) -> protocol.Reply {
+        let c: CommandContext = std.sync.Shared.with_mutex<CommandContext, CommandContext>(ctx_s, |mut x: CommandContext| -> CommandContext { x.clone() })
+        protocol_t3_send(c, cmd)
     }
     fn recover_effect(channel: str, id: str, kind: str) -> Option<protocol.Reply> {
         if kind != "t3.answer" { return Option.None }
