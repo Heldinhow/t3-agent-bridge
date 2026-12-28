@@ -1,0 +1,33 @@
+name: bridge
+# Linux a cada envio; Windows e macOS só em tags gate-*, porque consomem mais cota
+# (e o Windows já roda a suíte inteira na máquina de desenvolvimento).
+on:
+  push:
+    branches: [main]
+    tags: ['gate-*']
+    paths: ['ponte/bridge/**', 'ponte/ci/**', '.github/workflows/bridge.yml']
+permissions:
+  contents: read
+concurrency:
+  group: bridge-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(startsWith(github.ref, 'refs/tags/gate-') && '["ubuntu-latest","windows-latest","macos-latest"]' || '["ubuntu-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash ponte/ci/build.sh "$PWD/ci-out/${{ matrix.os }}"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.os }}
+          path: ci-out
+          retention-days: 5
