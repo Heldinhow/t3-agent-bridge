@@ -490,7 +490,7 @@ pub fn run_session(root: str, config: cfg.config.Config, opts: AppOptions, move 
                     mb: command_folder.CommandFolder { root: "".clone(), inbox: "".clone(), outbox: "".clone(), done: "".clone(), opts: command_folder.CommandFolderOptions {} },
                 }
             })
-            command_folder.recover_channel(cfspec.mb, cfspec.channel)
+            command_folder.recover_channel(cfspec.mb, cfspec.channel, stop)
             ri += 1u64
         }
         let n_http: u64 = if http_enabled { 1u64 } else { 0u64 }

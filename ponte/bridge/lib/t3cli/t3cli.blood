@@ -510,8 +510,8 @@ pub fn environment(cfg: Config) -> Vec<str> {
     env
 }
 
-pub fn run_call(call: Call, timeout_ms: u64, cfg: Config) -> command_folder.CommandResult
-    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys } {
+pub fn run_call(call: Call, timeout_ms: u64, cfg: Config, stop: std.tasks.CancelToken) -> command_folder.CommandResult
+    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks } {
     match validate_program(cfg.cli_path.clone()) {
         .Err(reason) => return command_folder.CommandResult.Failed { error: "T3CLI_REFUSED: ${reason}" },
         .Ok(_) => (),
@@ -540,7 +540,37 @@ pub fn run_call(call: Call, timeout_ms: u64, cfg: Config) -> command_folder.Comm
         max_output_bytes: cfg.max_output_bytes,
         kill_grace_ms: 3_000u64,
     }
-    let r: runner.RunResult = runner.run(spec)
+    let r: runner.RunResult = if stop.is_cancelled() {
+        runner.RunResult {
+            ok: false, exit_code: Option.None, stdout: "", stderr: "",
+            truncated: false, failure: Option.Some(runner.RunFailure.Cancelled),
+        }
+    } else {
+        scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token()
+            let watcher: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let running: bool = true
+                while running {
+                    if stop.is_cancelled() {
+                        tok.cancel()
+                        running = false
+                    } else {
+                        let slept: bool = try {
+                            std.tasks.sleep(std.time.millis(20i64))?;
+                            true
+                        } catch {
+                            std.tasks.Cancelled { .. } => false,
+                        };
+                        if !slept { running = false }
+                    }
+                }
+            }
+            let res: runner.RunResult = runner.run(spec)
+            tok.cancel()
+            let _ = std.tasks.Task.join_ok(move watcher)
+            res
+        }
+    };
     match r.failure {
         Option.Some(f) => match f {
             runner.RunFailure.Spawn { reason } => command_folder.CommandResult.Failed {
@@ -583,8 +613,8 @@ pub fn run_call(call: Call, timeout_ms: u64, cfg: Config) -> command_folder.Comm
     }
 }
 
-pub fn run_argv(argv: Vec<str>, timeout_ms: u64, cfg: Config) -> command_folder.CommandResult
-    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys } {
+pub fn run_argv(argv: Vec<str>, timeout_ms: u64, cfg: Config, stop: std.tasks.CancelToken) -> command_folder.CommandResult
+    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks } {
     if argv.len() < 2u64 || argv[0] != "python3" || argv[1] != "hellt3w.py" {
         return command_folder.CommandResult.Failed { error: "command not on the allowlist".clone() }
     }
@@ -596,6 +626,6 @@ pub fn run_argv(argv: Vec<str>, timeout_ms: u64, cfg: Config) -> command_folder.
     }
     match build_call(args) {
         .Err(reason) => command_folder.CommandResult.Failed { error: reason },
-        .Ok(call) => run_call(call, timeout_ms, cfg),
+        .Ok(call) => run_call(call, timeout_ms, cfg, stop),
     }
 }

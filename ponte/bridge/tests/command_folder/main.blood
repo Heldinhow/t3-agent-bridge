@@ -594,14 +594,17 @@ fn run_accept_one(args: Vec<str>, hcfg: HConfig) -> u8 needs { protocol.Executor
     }
 }
 
-fn run_run_one(args: Vec<str>, hcfg: HConfig) -> u8 needs { protocol.Executor, command_folder.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+fn run_run_one(args: Vec<str>, hcfg: HConfig) -> u8 needs { protocol.Executor, command_folder.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks } {
     let name: str = arg_val(args.clone(), "--name") ?? ""
     let mb_res = prepare_mb(args, hcfg)
     match mb_res {
         CommandFolder_or_err.Ok(mb) => {
             match command_folder.accept_path(mb, name) {
                 Option.Some(job) => {
-                    let _ = command_folder.execute_job(mb, job)
+                    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+                    let stop: std.tasks.CancelToken = src.token()
+                    let _ = command_folder.execute_job(mb, job, stop)
+                    std.tasks.CancelSource.close(move src)
                     let _ = out("{\"executed\":true}\n") ?? ()
                 },
                 Option.None => { let _ = out("{\"executed\":false}\n") ?? () },
@@ -645,11 +648,14 @@ fn run_accept_all(args: Vec<str>, hcfg: HConfig) -> u8 needs { protocol.Executor
     }
 }
 
-fn run_recover(args: Vec<str>, hcfg: HConfig) -> u8 needs { command_folder.CommandHandler, protocol.Executor, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+fn run_recover(args: Vec<str>, hcfg: HConfig) -> u8 needs { command_folder.CommandHandler, protocol.Executor, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks } {
     let mb_res = prepare_mb(args, hcfg)
     match mb_res {
         CommandFolder_or_err.Ok(mb) => {
-            command_folder.recover(mb)
+            let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+            let stop: std.tasks.CancelToken = src.token()
+            command_folder.recover(mb, stop)
+            std.tasks.CancelSource.close(move src)
             let _ = out("{\"recovered\":true}\n") ?? ()
             0u8
         },

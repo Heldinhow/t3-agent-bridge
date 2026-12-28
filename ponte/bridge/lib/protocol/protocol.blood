@@ -75,24 +75,24 @@ pub struct Outcome {
 // O protocolo nunca imprime comandos, respostas ou campos secretos.
 pub service Executor default Unsupported {
     fn implemented(kind: str) -> bool;
-    fn status(channel: str, id: str) -> Reply;
-    fn pending(channel: str, id: str) -> Reply;
-    fn answer(channel: str, id: str, cmd: Command) -> Reply;
-    fn start(channel: str, id: str, cmd: Command) -> Reply;
-    fn send(channel: str, id: str, cmd: Command) -> Reply;
+    fn status(channel: str, id: str, stop: std.tasks.CancelToken) -> Reply;
+    fn pending(channel: str, id: str, stop: std.tasks.CancelToken) -> Reply;
+    fn answer(channel: str, id: str, cmd: Command, stop: std.tasks.CancelToken) -> Reply;
+    fn start(channel: str, id: str, cmd: Command, stop: std.tasks.CancelToken) -> Reply;
+    fn send(channel: str, id: str, cmd: Command, stop: std.tasks.CancelToken) -> Reply;
     // Recupera o desfecho real de um efeito ja aceito quando o arbitro o conhece;
     // None mantem interrupted (sem repetir a acao).
-    fn recover_effect(channel: str, id: str, kind: str) -> Option<Reply>;
+    fn recover_effect(channel: str, id: str, kind: str, stop: std.tasks.CancelToken) -> Option<Reply>;
 }
 
 pub layer Unsupported: Executor {
     fn implemented(_kind: str) -> bool { false }
-    fn status(_channel: str, _id: str) -> Reply { Reply.err("unsupported_command".clone(), "command is not implemented".clone()) }
-    fn pending(_channel: str, _id: str) -> Reply { Reply.err("unsupported_command".clone(), "command is not implemented".clone()) }
-    fn answer(_channel: str, _id: str, _cmd: Command) -> Reply { Reply.err("unsupported_command".clone(), "command is not implemented".clone()) }
-    fn start(_channel: str, _id: str, _cmd: Command) -> Reply { Reply.err("unsupported_command".clone(), "command is not implemented".clone()) }
-    fn send(_channel: str, _id: str, _cmd: Command) -> Reply { Reply.err("unsupported_command".clone(), "command is not implemented".clone()) }
-    fn recover_effect(_channel: str, _id: str, _kind: str) -> Option<Reply> { Option.None }
+    fn status(_channel: str, _id: str, _stop: std.tasks.CancelToken) -> Reply { Reply.err("unsupported_command".clone(), "command is not implemented".clone()) }
+    fn pending(_channel: str, _id: str, _stop: std.tasks.CancelToken) -> Reply { Reply.err("unsupported_command".clone(), "command is not implemented".clone()) }
+    fn answer(_channel: str, _id: str, _cmd: Command, _stop: std.tasks.CancelToken) -> Reply { Reply.err("unsupported_command".clone(), "command is not implemented".clone()) }
+    fn start(_channel: str, _id: str, _cmd: Command, _stop: std.tasks.CancelToken) -> Reply { Reply.err("unsupported_command".clone(), "command is not implemented".clone()) }
+    fn send(_channel: str, _id: str, _cmd: Command, _stop: std.tasks.CancelToken) -> Reply { Reply.err("unsupported_command".clone(), "command is not implemented".clone()) }
+    fn recover_effect(_channel: str, _id: str, _kind: str, _stop: std.tasks.CancelToken) -> Option<Reply> { Option.None }
 }
 
 fn json_quote(s: str) -> str {
@@ -628,12 +628,12 @@ fn is_effect(kind: str) -> bool {
     kind == TYPE_ANSWER || kind == TYPE_START || kind == TYPE_SEND
 }
 
-fn dispatch(channel: str, cmd: Command) -> Reply needs { Executor } {
-    if cmd.kind == TYPE_STATUS { return Executor.status(channel, cmd.id.clone()) }
-    if cmd.kind == TYPE_PENDING { return Executor.pending(channel, cmd.id.clone()) }
-    if cmd.kind == TYPE_ANSWER { return Executor.answer(channel, cmd.id.clone(), cmd.clone()) }
-    if cmd.kind == TYPE_START { return Executor.start(channel, cmd.id.clone(), cmd.clone()) }
-    if cmd.kind == TYPE_SEND { return Executor.send(channel, cmd.id.clone(), cmd.clone()) }
+fn dispatch(channel: str, cmd: Command, stop: std.tasks.CancelToken) -> Reply needs { Executor } {
+    if cmd.kind == TYPE_STATUS { return Executor.status(channel, cmd.id.clone(), stop) }
+    if cmd.kind == TYPE_PENDING { return Executor.pending(channel, cmd.id.clone(), stop) }
+    if cmd.kind == TYPE_ANSWER { return Executor.answer(channel, cmd.id.clone(), cmd.clone(), stop) }
+    if cmd.kind == TYPE_START { return Executor.start(channel, cmd.id.clone(), cmd.clone(), stop) }
+    if cmd.kind == TYPE_SEND { return Executor.send(channel, cmd.id.clone(), cmd.clone(), stop) }
     Reply.err("unsupported_command".clone(), "command is not implemented".clone())
 }
 
@@ -646,27 +646,27 @@ fn outcome_from_reply(id: str, kind: str, hash: str, reply: Reply, parsed: bool)
     Outcome { id: id.clone(), kind: kind.clone(), hash: hash.clone(), response: response, ok: reply.ok, parsed: parsed }
 }
 
-pub fn process(journal_root: str, channel: str, raw: [u8], fallback_id: str) -> Outcome
+pub fn process(journal_root: str, channel: str, raw: [u8], fallback_id: str, stop: std.tasks.CancelToken) -> Outcome
     needs {
         Executor, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc,
-        cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+        cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks
     } {
-    process_inner(journal_root, channel, raw, fallback_id, false)
+    process_inner(journal_root, channel, raw, fallback_id, false, stop)
 }
 
 // Variante da pasta: o nome do arquivo e o id do comando (regra atual).
-pub fn process_expected(journal_root: str, channel: str, raw: [u8], expected_id: str) -> Outcome
+pub fn process_expected(journal_root: str, channel: str, raw: [u8], expected_id: str, stop: std.tasks.CancelToken) -> Outcome
     needs {
         Executor, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc,
-        cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+        cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks
     } {
-    process_inner(journal_root, channel, raw, expected_id, true)
+    process_inner(journal_root, channel, raw, expected_id, true, stop)
 }
 
-fn process_inner(journal_root: str, channel: str, raw: [u8], expected_id: str, enforce: bool) -> Outcome
+fn process_inner(journal_root: str, channel: str, raw: [u8], expected_id: str, enforce: bool, stop: std.tasks.CancelToken) -> Outcome
     needs {
         Executor, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc,
-        cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+        cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks
     } {
     let hash: str = sha256_hex(raw)
     let parsed: Result<Command, Failure> = parse(raw)
@@ -694,11 +694,12 @@ fn process_inner(journal_root: str, channel: str, raw: [u8], expected_id: str, e
             let reply: Reply = if is_effect(cmd.kind.clone()) {
                 run_effect_recover(
                     journal_root, channel, cmd.id.clone(), cmd.kind.clone(), cmd.hash.clone(),
-                    { => dispatch(channel.clone(), cmd.clone()) },
-                    { => Executor.recover_effect(channel.clone(), cmd.id.clone(), cmd.kind.clone()) },
+                    { => stop.is_cancelled() },
+                    { => dispatch(channel.clone(), cmd.clone(), stop) },
+                    { => Executor.recover_effect(channel.clone(), cmd.id.clone(), cmd.kind.clone(), stop) },
                 )
             } else {
-                dispatch(channel, cmd.clone())
+                dispatch(channel, cmd.clone(), stop)
             };
             outcome_from_reply(id, cmd.kind, cmd.hash, reply, true)
         },

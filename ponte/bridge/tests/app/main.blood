@@ -338,6 +338,8 @@ fn cmd_race_answer(args: Vec<str>) -> u8 needs {
                 gate_marker: "".clone(),
             }
             let db: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st)
+            let race_stop_src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+            let race_stop: std.tasks.CancelToken = race_stop_src.token()
             let ctx_s: std.sync.Shared<std.sync.Mutex<app.CommandContext>> = std.sync.Shared.new_mutex<app.CommandContext>(ctx)
             let out: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
             let _ = raw_vec
@@ -366,7 +368,7 @@ fn cmd_race_answer(args: Vec<str>) -> u8 needs {
                         let raw2: Vec<u8> = match raw_opt2 { Option.Some(v) => v, Option.None => Vec.new() }
                         let rawb: [u8] = raw2
                         let journal_root: str = "${root.clone()}/journal"
-                        let outcome: protocol.Outcome = protocol.process_expected(journal_root, "alpha".clone(), rawb, new_id.clone())
+                        let outcome: protocol.Outcome = protocol.process_expected(journal_root, "alpha".clone(), rawb, new_id.clone(), race_stop)
                         let line: str = "RACE_NEW id=${outcome.id} ok=${if outcome.ok { 1u64 } else { 0u64 }}"
                         std.sync.Shared.with_mutex<Vec<str>, ()>(out, |mut v: Vec<str>| -> () { v.push(line.clone()) })
                     }
@@ -419,6 +421,7 @@ fn cmd_race_answer(args: Vec<str>) -> u8 needs {
             }
             std.sync.Shared.release_mutex<app.CommandContext>(move ctx_s)
             std.sync.Shared.release_mutex_with<store.Store>(move db) { move v => store.close_store(move v) }
+            std.tasks.CancelSource.close(move race_stop_src)
             app.finish_session_quiet(move lk, old_umask, Result.Ok(()))
             0u8
         },

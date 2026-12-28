@@ -1065,6 +1065,9 @@ fn answer_approval_core(
     if call.channel.len() == 0u64 || call.answer_id.len() == 0u64 {
         return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), intended, ws_t3.CODE_USAGE.clone(), "channel ou answer_id vazio".clone())
     }
+    if stop.is_cancelled() {
+        return transport_result(call.request_id.clone(), "".clone(), "approval".clone(), intended.clone(), ws_t3.CODE_TRANSPORT.clone(), "cancelled".clone())
+    }
     let now: i64 = now_ms()
     // Duplicata do mesmo answer_id devolve o mesmo desfecho antes de TOTP/ref.
     match db_lookup_duplicate(db, call.channel.clone(), call.answer_id.clone()) {
@@ -1173,6 +1176,9 @@ pub fn answer_question(
     if call.channel.len() == 0u64 || call.answer_id.len() == 0u64 {
         return failed_result(call.request_id.clone(), "".clone(), "question".clone(), "answer".clone(), ws_t3.CODE_USAGE.clone(), "channel ou answer_id vazio".clone())
     }
+    if stop.is_cancelled() {
+        return transport_result(call.request_id.clone(), "".clone(), "question".clone(), "answer".clone(), ws_t3.CODE_TRANSPORT.clone(), "cancelled".clone())
+    }
     // A decisao gravada no claim guarda o texto original da resposta (prefixo
     // "answer:text:") para a recuperacao reenviar exatamente a mesma resposta com o
     // mesmo commandId, reconstruindo o mapa a partir do item da projecao. O desfecho
@@ -1254,6 +1260,9 @@ pub fn answer_request_with_totp(
         .Ok(p) => p,
         .Err(e) => return failed_result(request_id.clone(), "".clone(), "".clone(), "".clone(), e.code.clone(), e.detail.clone()),
     };
+    if stop.is_cancelled() {
+        return transport_result(request_id.clone(), "".clone(), "".clone(), "".clone(), ws_t3.CODE_TRANSPORT.clone(), "cancelled".clone())
+    }
     // Le a projecao (so leitura) para rotear pelo tipo do pedido, sem enviar nem
     // reivindicar antes. Serve para literal approve/deny em pergunta e para texto
     // livre em aprovacao (INVALID_APPROVAL_RESPONSE), como no hellt3a antigo.

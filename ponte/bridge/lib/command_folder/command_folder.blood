@@ -854,27 +854,27 @@ pub fn accept_path(mb: CommandFolder, name: str) -> Option<Accepted>
     }
 }
 
-fn execute_job_ch(mb: CommandFolder, channel: str, job: Accepted) -> bool
-    needs { ChannelHandler, protocol.Executor, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+fn execute_job_ch(mb: CommandFolder, channel: str, job: Accepted, stop: std.tasks.CancelToken) -> bool
+    needs { ChannelHandler, protocol.Executor, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks } {
     match job.json {
         Option.Some(j) => {
             let jr: str = journal_root_for(mb.clone())
-            let outcome: protocol.Outcome = protocol.process_expected(jr, channel.clone(), j.raw, job.id.clone())
-            if std.tasks.scope_cancelled() { return false }
+            let outcome: protocol.Outcome = protocol.process_expected(jr, channel.clone(), j.raw, job.id.clone(), stop)
+            if stop.is_cancelled() || std.tasks.scope_cancelled() { return false }
             write_protocol_outcome(mb, outcome)
         },
         Option.None => {
             let result: CommandResult = ChannelHandler.run(channel, job.id.clone(), job.argv.clone(), job.timeout_ms)
-            if std.tasks.scope_cancelled() { return false }
+            if stop.is_cancelled() || std.tasks.scope_cancelled() { return false }
             write_finish(mb, job.id, result)
         },
     }
 }
 
-pub fn execute_job(mb: CommandFolder, job: Accepted) -> bool
-    needs { CommandHandler, protocol.Executor, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+pub fn execute_job(mb: CommandFolder, job: Accepted, stop: std.tasks.CancelToken) -> bool
+    needs { CommandHandler, protocol.Executor, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks } {
     provide { IgnoreChannel } {
-        execute_job_ch(mb, "", job)
+        execute_job_ch(mb, "", job, stop)
     }
 }
 
@@ -1001,8 +1001,8 @@ fn audit_from_protocol_answer(mb: CommandFolder, id: str, meta: NewMeta) -> bool
     }
 }
 
-fn recover_new_request(mb: CommandFolder, id: str, meta: NewMeta, channel: str)
-    needs { std.sys.Fs, std.sys.Clock, protocol.Executor, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+fn recover_new_request(mb: CommandFolder, id: str, meta: NewMeta, channel: str, stop: std.tasks.CancelToken)
+    needs { std.sys.Fs, std.sys.Clock, protocol.Executor, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks } {
     let result_path: str = "${mb.done}/${id}.result.json"
     if exists_safe(result_path) { return () }
     let out_path: str = "${mb.outbox}/${id}.json"
@@ -1010,7 +1010,7 @@ fn recover_new_request(mb: CommandFolder, id: str, meta: NewMeta, channel: str)
         if audit_from_protocol_answer(mb.clone(), id.clone(), meta.clone()) { return () }
     }
     let jr: str = journal_root_for(mb.clone())
-    let rec: Option<protocol.Outcome> = protocol.recover_record(jr, channel.clone(), id.clone())
+    let rec: Option<protocol.Outcome> = protocol.recover_record(jr, channel.clone(), id.clone(), stop)
     let outcome: protocol.Outcome = match rec {
         Option.Some(o) => o,
         Option.None => {
@@ -1024,7 +1024,7 @@ fn recover_new_request(mb: CommandFolder, id: str, meta: NewMeta, channel: str)
     let _ = write_protocol_outcome(mb, outcome)
 }
 
-pub fn recover_channel(mb: CommandFolder, channel: str) needs { std.sys.Fs, std.sys.Clock, protocol.Executor, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+pub fn recover_channel(mb: CommandFolder, channel: str, stop: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Clock, protocol.Executor, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks } {
     let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
         Result.Ok(std.sys.Fs.list(mb.done)?)
     } catch {
@@ -1039,7 +1039,7 @@ pub fn recover_channel(mb: CommandFolder, channel: str) needs { std.sys.Fs, std.
                     if id.len() > 0u64 {
                         let req_path: str = "${mb.done}/${name}"
                         match read_new_meta(req_path) {
-                            Option.Some(meta) => recover_new_request(mb.clone(), id, meta, channel.clone()),
+                            Option.Some(meta) => recover_new_request(mb.clone(), id, meta, channel.clone(), stop),
                             Option.None => {
                                 let result_path: str = "${mb.done}/${id}.result.json"
                                 if !exists_safe(result_path) && !audit_from_answer(mb.clone(), id.clone()) {
@@ -1055,8 +1055,8 @@ pub fn recover_channel(mb: CommandFolder, channel: str) needs { std.sys.Fs, std.
     }
 }
 
-pub fn recover(mb: CommandFolder) needs { std.sys.Fs, std.sys.Clock, protocol.Executor, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
-    recover_channel(mb, "".clone())
+pub fn recover(mb: CommandFolder, stop: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Clock, protocol.Executor, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks } {
+    recover_channel(mb, "".clone(), stop)
 }
 
 fn stat_age_ns(path: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } {
@@ -1132,7 +1132,7 @@ fn worker_loop(tok: std.tasks.CancelToken, ch: std.sync.Channel<Work>)
         match got {
             .Ok(w) => {
                 if tok.is_cancelled() { break }
-                let _ = execute_job(w.mb, w.job)
+                let _ = execute_job(w.mb, w.job, tok)
             },
             .Err(e) => match e {
                 std.sync.RecvTimeoutError.Timeout => continue,
@@ -1142,15 +1142,15 @@ fn worker_loop(tok: std.tasks.CancelToken, ch: std.sync.Channel<Work>)
     }
 }
 
-fn worker_loop_ch(mb: CommandFolder, channel: str, tok: std.tasks.CancelToken, ch: std.sync.Channel<Work>)
+fn worker_loop_ch(mb: CommandFolder, channel: str, tok: std.tasks.CancelToken, stop: std.tasks.CancelToken, ch: std.sync.Channel<Work>)
     needs { ChannelHandler, protocol.Executor, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     loop {
-        if tok.is_cancelled() { break }
+        if tok.is_cancelled() || stop.is_cancelled() { break }
         let got: Result<Work, std.sync.RecvTimeoutError> = ch.recv_timeout(50_000_000u64)
         match got {
             .Ok(w) => {
-                if tok.is_cancelled() { break }
-                let _ = execute_job_ch(w.mb, channel.clone(), w.job)
+                if tok.is_cancelled() || stop.is_cancelled() { break }
+                let _ = execute_job_ch(w.mb, channel.clone(), w.job, stop)
             },
             .Err(e) => match e {
                 std.sync.RecvTimeoutError.Timeout => continue,
@@ -1172,8 +1172,8 @@ pub fn serve(mb: CommandFolder, channel: str, stop: std.tasks.CancelToken) -> ()
     let wait_ns: u64 = step_ms * 1_000_000u64
     scope {
         let scope_tok: std.tasks.CancelToken = std.tasks.scope_token()
-        let qt: std.tasks.Task<(), std.tasks.NoError> = fork { worker_loop_ch(mb.clone(), channel.clone(), scope_tok, quick_ch) }
-        let wt: std.tasks.Task<(), std.tasks.NoError> = fork { worker_loop_ch(mb.clone(), channel.clone(), scope_tok, wait_ch) }
+        let qt: std.tasks.Task<(), std.tasks.NoError> = fork { worker_loop_ch(mb.clone(), channel.clone(), scope_tok, stop, quick_ch) }
+        let wt: std.tasks.Task<(), std.tasks.NoError> = fork { worker_loop_ch(mb.clone(), channel.clone(), scope_tok, stop, wait_ch) }
         let next_scan: u64 = std.sys.Clock.now()
         let next_cleanup: u64 = std.u64.saturating_add(next_scan, 86_400_000_000_000u64)
         while !stop.is_cancelled() {
@@ -1267,7 +1267,9 @@ pub fn run_daemon(root: str, opts: CommandFolderOptions) -> u8
             return 1u8
         },
     };
-    recover(mb)
+    let run_stop_src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let run_stop: std.tasks.CancelToken = run_stop_src.token()
+    recover(mb, run_stop)
     cleanup(mb)
     let watcher_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
         let sigs: Vec<std.sys.Signal> = [std.sys.Signal.Term, std.sys.Signal.Int]
@@ -1279,7 +1281,10 @@ pub fn run_daemon(root: str, opts: CommandFolderOptions) -> u8
     };
     let watcher: std.sys.SignalWatcher = match move watcher_res {
         .Ok(v) => v,
-        .Err(_) => return 1u8,
+        .Err(_) => {
+            std.tasks.CancelSource.close(move run_stop_src)
+            return 1u8
+        },
     };
     defer std.sys.Signals.close(move watcher) ?? ()
     let _ = std.sys.Stdio.write_out("watching ${mb.inbox}\n") ?? ()
@@ -1365,5 +1370,6 @@ pub fn run_daemon(root: str, opts: CommandFolderOptions) -> u8
     }
     std.sync.Channel.release(move quick_ch)
     std.sync.Channel.release(move wait_ch)
+    std.tasks.CancelSource.close(move run_stop_src)
     0u8
 }

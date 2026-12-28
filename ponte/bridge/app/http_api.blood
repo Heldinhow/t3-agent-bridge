@@ -293,8 +293,10 @@ fn protocol_outcome_response(outcome: protocol.Outcome) -> http.Outcome {
     json_ok_response(status, outcome.response)
 }
 
-fn execute_command(channels: Vec<HttpApiChannel>, journal_root: str, req: http.Request) -> http.Outcome
-    needs { protocol.Executor, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+fn execute_command(
+    channels: Vec<HttpApiChannel>, journal_root: str, lane: HttpLane,
+    stop_daemon: std.tasks.CancelToken, mut req: http.Request,
+) -> http.Outcome needs { protocol.Executor, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     let scan: HeaderScan = scan_headers(req.rx.view_of(), req.head)
     let ch_opt: Option<str> = match bearer_value(scan.auth.clone()) {
         Option.Some(tok) => match_channel(channels, tok),
@@ -304,8 +306,11 @@ fn execute_command(channels: Vec<HttpApiChannel>, journal_root: str, req: http.R
         Option.Some(c) => c,
         Option.None => return gateway_outcome(401u16, "unauthorized", "missing or invalid bearer token"),
     }
+    if stop_daemon.is_cancelled() || HttpLane.is_shutting(lane) {
+        return gateway_outcome(503u16, "shutting_down", "bridge is shutting down")
+    }
     let raw: [u8] = req.body_bytes()
-    let out: protocol.Outcome = protocol.process(journal_root, channel, raw, "".clone())
+    let out: protocol.Outcome = protocol.process(journal_root, channel, raw, "".clone(), stop_daemon)
     protocol_outcome_response(out)
 }
 
@@ -391,7 +396,6 @@ priv linear struct HttpWorkItem {
 priv struct HttpLaneState {
     priv reactor_id: Option<u64>,
     priv wake: Option<http.OffloadWake>,
-    priv closed: bool,
     priv shutting: bool,
     priv shutting_at: u64,
     priv active: u64,
@@ -419,7 +423,7 @@ pub fn HttpLane.release(move lane: HttpLane) {
     std.sync.Shared.release_with<HttpLaneInner>(move inner, |move inn: HttpLaneInner| {
         let HttpLaneInner { max_resp: _, n_workers: _, work_ch, done_ch, state } = move inn
         let st: HttpLaneState = std.sync.Mutex.into_inner<HttpLaneState>(move state)
-        let HttpLaneState { reactor_id: _, wake, closed: _, shutting: _, shutting_at: _, active: _, max_commands: _ } = move st
+        let HttpLaneState { reactor_id: _, wake, shutting: _, shutting_at: _, active: _, max_commands: _ } = move st
         match move wake {
             Option.Some(w) => http.OffloadWake.release(move w),
             Option.None => (),
@@ -441,18 +445,13 @@ fn http_lane_new(max_commands: u64, n_workers: u64) -> HttpLane {
         work_ch: std.sync.Channel.unbounded<HttpWorkItem>(),
         done_ch: std.sync.Channel.unbounded<http.OffloadResult<http.Outcome>>(),
         state: std.sync.Mutex.new<HttpLaneState>(HttpLaneState {
-            reactor_id: Option.None, wake: Option.None, closed: false, shutting: false,
+            reactor_id: Option.None, wake: Option.None, shutting: false,
             shutting_at: 0u64, active: 0u64, max_commands: max_commands,
         }),
     }
     HttpLane { inner: std.sync.Shared.new<HttpLaneInner>(move inner) }
 }
 
-fn http_lane_is_closed(lane: HttpLane) -> bool {
-    std.sync.Shared.with<HttpLaneInner, bool>(lane.inner, |inn: HttpLaneInner| -> bool {
-        std.sync.Mutex.with<HttpLaneState, bool>(inn.state, |mut st: HttpLaneState| -> bool { st.closed })
-    })
-}
 
 fn http_lane_max_resp(lane: HttpLane) -> u64 {
     std.sync.Shared.with<HttpLaneInner, u64>(lane.inner, |inn: HttpLaneInner| -> u64 { inn.max_resp })
@@ -496,7 +495,7 @@ fn http_lane_shutdown_ready(lane: HttpLane, now_ms: u64) -> bool {
 
 priv fn http_lane_claim_state(state: std.sync.Mutex<HttpLaneState>, reactor_id: u64, mut pending: Option<http.OffloadWake>) -> bool from {} {
     std.sync.Mutex.with<HttpLaneState, bool>(state, |mut st: HttpLaneState| -> bool {
-        if st.closed || st.reactor_id is Option.Some(_) { return false }
+        if st.reactor_id is Option.Some(_) { return false }
         match std.mem.replace<Option<http.OffloadWake>>(mut pending, Option.None) {
             Option.Some(w) => {
                 match std.mem.replace<Option<http.OffloadWake>>(mut st.wake, Option.Some(move w)) {
@@ -545,7 +544,7 @@ enum LaneAdmit { Work, Shutting, Over, Closed }
 fn http_lane_admit(lane: HttpLane, reactor_id: u64) -> LaneAdmit {
     std.sync.Shared.with<HttpLaneInner, LaneAdmit>(lane.inner, |inn: HttpLaneInner| -> LaneAdmit {
         std.sync.Mutex.with<HttpLaneState, LaneAdmit>(inn.state, |mut st: HttpLaneState| -> LaneAdmit {
-            if st.closed || st.reactor_id != Option.Some(reactor_id) { return LaneAdmit.Closed }
+            if st.reactor_id != Option.Some(reactor_id) { return LaneAdmit.Closed }
             if st.shutting { return LaneAdmit.Shutting }
             if st.active >= st.max_commands { return LaneAdmit.Over }
             st.active += 1u64
@@ -681,31 +680,9 @@ fn http_lane_finish_work(lane: HttpLane, conn: http.ConnId, outcome: http.Outcom
 pub fn HttpLane.is_shutting(lane: HttpLane) -> bool { http_lane_is_shutting(lane) }
 pub fn HttpLane.mark_shutting(lane: HttpLane) { http_lane_mark_shutting(lane) }
 pub fn HttpLane.shutdown_ready(lane: HttpLane, now_ms: u64) -> bool { http_lane_shutdown_ready(lane, now_ms) }
-pub fn HttpLane.is_closed(lane: HttpLane) -> bool { http_lane_is_closed(lane) }
 pub fn HttpLane.max_response_bytes(lane: HttpLane) -> u64 { http_lane_max_resp(lane) }
 pub fn HttpLane.in_flight(lane: HttpLane) -> u64 { http_lane_in_flight(lane) }
 pub fn HttpLane.workers(lane: HttpLane) -> u64 { http_lane_workers(lane) }
-
-fn handle_worker_command(
-    channels: Vec<HttpApiChannel>, journal_root: str, lane: HttpLane,
-    stop_daemon: std.tasks.CancelToken, mut req: http.Request,
-) -> http.Outcome needs { protocol.Executor, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
-    let scan: HeaderScan = scan_headers(req.rx.view_of(), req.head)
-    let ch_opt: Option<str> = match bearer_value(scan.auth.clone()) {
-        Option.Some(tok) => match_channel(channels, tok),
-        Option.None => Option.None,
-    }
-    let channel: str = match ch_opt {
-        Option.Some(c) => c,
-        Option.None => return gateway_outcome(401u16, "unauthorized", "missing or invalid bearer token"),
-    }
-    if stop_daemon.is_cancelled() || HttpLane.is_shutting(lane) {
-        return gateway_outcome(503u16, "shutting_down", "bridge is shutting down")
-    }
-    let raw: [u8] = req.body_bytes()
-    let out: protocol.Outcome = protocol.process(journal_root, channel, raw, "".clone())
-    protocol_outcome_response(out)
-}
 
 fn http_lane_worker(
     channels: Vec<HttpApiChannel>, journal_root: str, move lane: HttpLane,
@@ -725,7 +702,7 @@ fn http_lane_worker(
                 let HttpWorkItem { meta, req, body } = move work
                 let _ = body
                 let conn: http.ConnId = meta.conn_id
-                let outcome: http.Outcome = handle_worker_command(channels.clone(), journal_root.clone(), lane, stop_daemon, mut req)
+                let outcome: http.Outcome = execute_command(channels.clone(), journal_root.clone(), lane, stop_daemon, mut req)
                 if req.rx.cap() > 0u64 { req.rx.zeroize() }
                 http_lane_finish_work(lane, conn, outcome)
             },
@@ -743,21 +720,25 @@ fn http_lane_worker(
 
 pub layer HttpApiExchange(
     channels: Vec<HttpApiChannel>, port: u16, max_request_bytes: u64,
-    journal_root: str, stop: std.tasks.CancelToken, move lane: HttpLane,
+    journal_root: str, move lane: HttpLane,
 ): http.Exchange needs { protocol.Executor, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     defer HttpLane.release(move lane)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(http.Method.Post, "/v1/commands", 1u32, http.BodyPlan.Worker {})?
     }
     fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        let shutting: bool = stop.is_cancelled() || HttpLane.is_shutting(lane)
+        let shutting: bool = HttpLane.is_shutting(lane)
         match check_request_head(channels.clone(), port, max_request_bytes, shutting, req) {
             Option.Some(resp) => http.ExchangeHeadVerdict.Reply(move resp),
             Option.None => http.ExchangeHeadVerdict.Proceed,
         }
     }
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        execute_command(channels.clone(), journal_root.clone(), req)
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let stop_now: std.tasks.CancelToken = src.token()
+        let out: http.Outcome = execute_command(channels.clone(), journal_root.clone(), lane, stop_now, mut req)
+        std.tasks.CancelSource.close(move src)
+        out
     }
 }
 
@@ -779,7 +760,7 @@ pub layer HttpApiTicker(stop: std.tasks.CancelToken, move lane: HttpLane): http.
 pub layer HttpWorkerLane(move lane: HttpLane): http.WorkerLane {
     defer HttpLane.release(move lane)
     fn is_active() -> bool { true }
-    fn is_closed() -> bool { http_lane_is_closed(lane) }
+    fn is_closed() -> bool { false }
     fn max_response_bytes() -> u64 { http_lane_max_resp(lane) }
     fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool {
         http_lane_claim(lane, reactor_id, move wake)
@@ -818,7 +799,7 @@ pub fn serve_http_api(
     let lane_layer: HttpLane = HttpLane.share(lane)
     let worker_src: std.tasks.CancelSource = std.tasks.CancelSource.new()
     provide {
-        HttpApiExchange(channels.clone(), port, max_request_bytes, journal_root.clone(), stop, move lane_ex),
+        HttpApiExchange(channels.clone(), port, max_request_bytes, journal_root.clone(), move lane_ex),
         HttpApiTicker(stop, move lane_tk),
         HttpWorkerLane(move lane_layer),
         http.SseHub.None,

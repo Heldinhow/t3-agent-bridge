@@ -766,6 +766,28 @@ def db_connect(db):
     return sqlite3.connect(db, timeout=10.0)
 
 
+def pid_vivo(pid):
+    if not pid:
+        return False
+    if WIN:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return False
+        code = ctypes.c_ulong(0)
+        ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+        k32.CloseHandle(h)
+        return bool(ok) and code.value == 259
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 def chmod_privados_db(db):
     if WIN:
         return
@@ -1810,6 +1832,106 @@ def parte_shutdown(c):
         env.close()
 
 
+def parte_shutdown_comando(c):
+    fake, mode, marker = criar_fake_t3cli("shutdown-cli")
+    sec = "x" * 36 + "SD1"
+    SECRETS.append(sec)
+
+    def canais(root):
+        prep_dir(os.path.join(root, "cmds"))
+        prep_dir(os.path.join(root, "cmds", "sd_folder"))
+        return [
+            {"id": "sd_http", "enabled": True, "level": "important", "authenticator": False,
+             "input": {"adapter": "http_api"}},
+            {"id": "sd_folder", "enabled": True, "level": "important", "authenticator": False,
+             "input": {"adapter": "command_folder", "path": plain(os.path.join(root, "cmds", "sd_folder"))}},
+        ]
+    limits = {"command_request_bytes": 524288, "command_output_bytes": 200000,
+              "webhook_body_bytes": 1048576, "request_timeout_s": 600}
+    env = Env("shutdown-cli", canais, {"secrets/sd_http.input": sec}, limits=limits, cli_path=fake)
+    th = None
+    try:
+        ok, txt = env.start()
+        c.check("shutdown_cli.daemon_sobe", ok, txt[-300:])
+        if not ok:
+            return
+        modo_cli(mode, exit=0, stdout=json.dumps({"threadId": "thr-shut"}), sleep_ms=60000)
+        root = env.sc["root"]
+        port = env.http_port
+        box = {}
+
+        def go_http():
+            try:
+                box["r"] = req_json(port, sec, {
+                    "id": "shut-http", "type": "t3.start", "project": "p1", "message": "m-shut"}, timeout=20)
+            except Exception as e:
+                box["r"] = e
+        th = threading.Thread(target=go_http)
+        th.start()
+        folder_dir = os.path.join(root, "cmds", "sd_folder")
+        inbox = os.path.join(folder_dir, "inbox")
+        tmpf = os.path.join(inbox, ".tmp-shut-folder")
+        with open(tmpf, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"id": "shut-folder", "type": "t3.start", "project": "p2", "message": "m-fold"}))
+        os.replace(tmpf, os.path.join(inbox, "shut-folder.json"))
+        started = wait_until(lambda: len(chamadas_cli(marker)) >= 2, 10.0, 0.05)
+        pids = [r.get("pid") for r in chamadas_cli(marker) if r.get("pid")]
+        c.check("shutdown_cli.cli_rodando", bool(started) and len(pids) >= 2, f"recs={len(chamadas_cli(marker))}")
+        t0 = time.time()
+        if WIN:
+            env.p.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            env.p.send_signal(signal.SIGTERM)
+        try:
+            rc = env.p.wait(timeout=6)
+        except subprocess.TimeoutExpired:
+            rc = -1
+            env.p.kill()
+            env.p.wait(timeout=2)
+        dt = time.time() - t0
+        try:
+            env.p._log.close()
+        except Exception:
+            pass
+        env.p = None
+        log = ler(env.sc["log"])
+        c.check("shutdown_cli.parada_limpa_em_5s",
+                rc == 0 and "SHUTDOWN_OK" in log and dt < 5.0,
+                f"rc={rc} dt={dt:.2f} log={log[-200:]}")
+        time.sleep(0.2)
+        vivos = [pid for pid in pids if pid_vivo(pid)]
+        c.check("shutdown_cli.arvore_cli_morta", len(pids) >= 2 and len(vivos) == 0,
+                f"pids={pids} vivos={vivos}")
+        jhttp = ler(os.path.join(root, "journal", "sd_http", "shut-http.json"))
+        jfold = ler(os.path.join(root, "journal", "sd_folder", "shut-folder.json"))
+        c.check("shutdown_cli.start_interrupted_registrado",
+                '"state":"done"' in jhttp and '"code":"interrupted"' in jhttp and "t3cli_cancelled" not in jhttp
+                and '"state":"done"' in jfold and '"code":"interrupted"' in jfold
+                and "t3cli_cancelled" not in jfold,
+                f"http={jhttp[:200]} fold={jfold[:200]}")
+        if th is not None:
+            th.join(timeout=5)
+        n_cli = len(chamadas_cli(marker))
+        env.sc["log"] = os.path.join(env.sc["w"], "daemon-2.log")
+        env.p = iniciar_daemon(env.sc)
+        ok2 = bool(esperar_run_ok(env.sc, ["http_api=1"]))
+        c.check("shutdown_cli.reinicia", ok2, ler(env.sc["log"])[-200:])
+        if ok2:
+            r = req_json(port, sec, {
+                "id": "shut-http", "type": "t3.start", "project": "p1", "message": "m-shut"}, timeout=10)
+            c.check("shutdown_cli.repetir_devolve_interrupted_sem_reexecutar",
+                    r.status == 200 and r.json().get("error", {}).get("code") == "interrupted"
+                    and len(chamadas_cli(marker)) == n_cli,
+                    f"{r.text()[:160]} n={len(chamadas_cli(marker))}/{n_cli}")
+    finally:
+        if th is not None:
+            th.join(timeout=5)
+        if env.p is not None:
+            rc2, dt2 = env.stop()
+            c.check("shutdown_cli.parada_final", rc2 == 0 and dt2 < 5.0, f"rc={rc2} dt={dt2:.2f}")
+        env.close()
+
+
 def parte_queda(c):
     canais = lambda root: [{"id": "beta_http", "enabled": True, "authenticator": True,
                             "input": {"adapter": "http_api"}}]
@@ -2480,6 +2602,7 @@ def main():
     parte_threads(c)
     parte_paths(c)
     parte_shutdown(c)
+    parte_shutdown_comando(c)
     parte_queda(c)
     return c.fim()
 

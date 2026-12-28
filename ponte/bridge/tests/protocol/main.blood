@@ -78,37 +78,37 @@ layer FakeExec(cfg: FakeCfg): protocol.Executor needs { std.sys.Fs, std.sys.Cloc
         if kind == "t3.send" { return cfg.send }
         false
     }
-    fn status(channel: str, id: str) -> protocol.Reply {
+    fn status(channel: str, id: str, _stop: std.tasks.CancelToken) -> protocol.Reply {
         let _ = channel
         let _ = id
         let r: str = if cfg.status_result.len > 0u64 { cfg.status_result.clone() } else { "{\"source\":\"fake\"}".clone() }
         protocol.Reply.ok(r)
     }
-    fn pending(channel: str, id: str) -> protocol.Reply {
+    fn pending(channel: str, id: str, _stop: std.tasks.CancelToken) -> protocol.Reply {
         let _ = channel
         let _ = id
         let r: str = if cfg.pending_result.len > 0u64 { cfg.pending_result.clone() } else { "[]".clone() }
         protocol.Reply.ok(r)
     }
-    fn answer(channel: str, id: str, cmd: protocol.Command) -> protocol.Reply {
+    fn answer(channel: str, id: str, cmd: protocol.Command, _stop: std.tasks.CancelToken) -> protocol.Reply {
         let _ = channel
         let _ = id
         let _ = cmd
         fake_action(cfg)
     }
-    fn start(channel: str, id: str, cmd: protocol.Command) -> protocol.Reply {
+    fn start(channel: str, id: str, cmd: protocol.Command, _stop: std.tasks.CancelToken) -> protocol.Reply {
         let _ = channel
         let _ = id
         let _ = cmd
         fake_action(cfg)
     }
-    fn send(channel: str, id: str, cmd: protocol.Command) -> protocol.Reply {
+    fn send(channel: str, id: str, cmd: protocol.Command, _stop: std.tasks.CancelToken) -> protocol.Reply {
         let _ = channel
         let _ = id
         let _ = cmd
         fake_action(cfg)
     }
-    fn recover_effect(_channel: str, _id: str, _kind: str) -> Option<protocol.Reply> {
+    fn recover_effect(_channel: str, _id: str, _kind: str, _stop: std.tasks.CancelToken) -> Option<protocol.Reply> {
         Option.None
     }
 }
@@ -155,7 +155,7 @@ fn cmd_cleanup_journal(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, 
 
 fn cmd_handle(args: Vec<str>) -> u8
     needs {
-        std.sys.Stdio, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+        std.sys.Stdio, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks
     } {
     if args.len() < 4u64 { out_line("ERR usage"); return 2u8 }
     let journal_root: str = args[0].clone()
@@ -182,13 +182,16 @@ fn cmd_handle(args: Vec<str>) -> u8
         reply_result: arg_val(args.clone(), "--reply-result") ?? "",
         reply_code: arg_val(args.clone(), "--reply-code") ?? "",
     };
+    let stop_src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let stop: std.tasks.CancelToken = stop_src.token()
     let outcome: protocol.Outcome = provide { FakeExec(cfg) } {
         if expected {
-            protocol.process_expected(journal_root.clone(), channel.clone(), raw, fallback.clone())
+            protocol.process_expected(journal_root.clone(), channel.clone(), raw, fallback.clone(), stop)
         } else {
-            protocol.process(journal_root.clone(), channel.clone(), raw, fallback.clone())
+            protocol.process(journal_root.clone(), channel.clone(), raw, fallback.clone(), stop)
         }
     };
+    std.tasks.CancelSource.close(move stop_src);
     out_line("RESPONSE ${outcome.response}");
     let parsed_txt: str = if outcome.parsed { "1" } else { "0" }
     let ok_txt: str = if outcome.ok { "1" } else { "0" }
@@ -234,7 +237,7 @@ fn cmd_parse_meta(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
 fn dispatch(args: Vec<str>) -> u8
     needs {
         std.sys.Stdio, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys, std.os.Libc,
-        cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+        cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks
     } {
     if args.len() == 0u64 { out_line("ERR usage"); return 2u8 }
     let cmd: str = args[0].clone()
@@ -262,7 +265,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         provide {
             std.sys.Host,
             std.os.Libc,
-            cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys
+            cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys,
+            std.tasks.PoolTasks
         } {
             dispatch(std.os.args())
         }

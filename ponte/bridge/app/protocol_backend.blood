@@ -1,8 +1,8 @@
 namespace app
 
 // Implementacao do protocol.Executor para o daemon: t3.status e t3.pending
-// usam os modulos status/ws_t3 e o Store compartilhado. Tipos com efeito entram
-// em arquivos proprios (ticket 3/5) e ligam aqui em implemented + metodo.
+// usam os modulos status/ws_t3 e o Store compartilhado. Os tipos com efeito
+// ficam em protocol_answer/protocol_t3 e ligam aqui em implemented + metodo.
 fn status_error_code(e: status.StatusError) -> str {
     if e.kind == "no_token" { return "no_token".clone() }
     if e.kind == "token_refused" { return "token_rejected".clone() }
@@ -74,30 +74,24 @@ pub layer ProtocolRunner(
         kind == "t3.status" || kind == "t3.pending" || kind == "t3.answer"
             || kind == "t3.start" || kind == "t3.send"
     }
-    fn status(channel: str, id: str) -> protocol.Reply {
+    fn status(channel: str, id: str, stop: std.tasks.CancelToken) -> protocol.Reply {
         let _ = channel
         let _ = id
         let c: CommandContext = std.sync.Shared.with_mutex<CommandContext, CommandContext>(ctx_s, |mut x: CommandContext| -> CommandContext { x.clone() })
-        let res: Result<str, status.StatusError> = scope {
-            let stop: std.tasks.CancelToken = std.tasks.scope_token()
-            provide { StoreTokenSource(db.share()) } {
-                status.status_json(c.config.t3_address.clone(), mcp.ClientOptions {}, stop)
-            }
-        }
+        let res: Result<str, status.StatusError> = provide { StoreTokenSource(db.share()) } {
+            status.status_json(c.config.t3_address.clone(), mcp.ClientOptions {}, stop)
+        };
         match res {
             Result.Ok(text) => protocol.Reply.ok(text),
             Result.Err(e) => protocol.Reply.err(status_error_code(e.clone()), e.detail.clone()),
         }
     }
-    fn pending(channel: str, id: str) -> protocol.Reply {
+    fn pending(channel: str, id: str, stop: std.tasks.CancelToken) -> protocol.Reply {
         let _ = id
         let c: CommandContext = std.sync.Shared.with_mutex<CommandContext, CommandContext>(ctx_s, |mut x: CommandContext| -> CommandContext { x.clone() })
-        let res: Result<Vec<ws_t3.PendingRequest>, ws_t3.WsError> = scope {
-            let stop: std.tasks.CancelToken = std.tasks.scope_token()
-            provide { OperateTokenSource(db.share()) } {
-                ws_t3.pending(c.config.t3_address.clone(), ws_t3.WsOptions {}, stop)
-            }
-        }
+        let res: Result<Vec<ws_t3.PendingRequest>, ws_t3.WsError> = provide { OperateTokenSource(db.share()) } {
+            ws_t3.pending(c.config.t3_address.clone(), ws_t3.WsOptions {}, stop)
+        };
         let list: Vec<ws_t3.PendingRequest> = match res {
             Result.Ok(v) => v,
             Result.Err(e) => return protocol.Reply.err(ws_error_code(e.code.clone()), e.detail.clone()),
@@ -115,25 +109,19 @@ pub layer ProtocolRunner(
         };
         protocol.Reply.ok(pending_list_json(list, refs))
     }
-    fn answer(channel: str, id: str, cmd: protocol.Command) -> protocol.Reply {
-        scope {
-            let stop: std.tasks.CancelToken = std.tasks.scope_token()
-            protocol_answer_run(ctx_s, db, channel, id, cmd, stop)
-        }
+    fn answer(channel: str, id: str, cmd: protocol.Command, stop: std.tasks.CancelToken) -> protocol.Reply {
+        protocol_answer_run(ctx_s, db, channel, id, cmd, stop)
     }
-    fn start(_channel: str, _id: str, cmd: protocol.Command) -> protocol.Reply {
+    fn start(_channel: str, _id: str, cmd: protocol.Command, stop: std.tasks.CancelToken) -> protocol.Reply {
         let c: CommandContext = std.sync.Shared.with_mutex<CommandContext, CommandContext>(ctx_s, |mut x: CommandContext| -> CommandContext { x.clone() })
-        protocol_t3_start(c, cmd)
+        protocol_t3_start(c, cmd, stop)
     }
-    fn send(_channel: str, _id: str, cmd: protocol.Command) -> protocol.Reply {
+    fn send(_channel: str, _id: str, cmd: protocol.Command, stop: std.tasks.CancelToken) -> protocol.Reply {
         let c: CommandContext = std.sync.Shared.with_mutex<CommandContext, CommandContext>(ctx_s, |mut x: CommandContext| -> CommandContext { x.clone() })
-        protocol_t3_send(c, cmd)
+        protocol_t3_send(c, cmd, stop)
     }
-    fn recover_effect(channel: str, id: str, kind: str) -> Option<protocol.Reply> {
+    fn recover_effect(channel: str, id: str, kind: str, stop: std.tasks.CancelToken) -> Option<protocol.Reply> {
         if kind != "t3.answer" { return Option.None }
-        scope {
-            let stop: std.tasks.CancelToken = std.tasks.scope_token()
-            protocol_answer_recover(ctx_s, db, channel, id, stop)
-        }
+        protocol_answer_recover(ctx_s, db, channel, id, stop)
     }
 }

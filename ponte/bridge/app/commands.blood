@@ -782,7 +782,7 @@ pub fn run(
             timeout_ms: t3cli.TIMEOUT_MS,
             max_output_bytes: ctx.config.limits.command_output_bytes,
         }
-        return t3cli.run_argv(argv.clone(), timeout_ms, cfg_cli)
+        return t3cli.run_argv(argv.clone(), timeout_ms, cfg_cli, stop)
     }
     command_folder.CommandResult.Failed { error: "command not on the allowlist".clone() }
 }
