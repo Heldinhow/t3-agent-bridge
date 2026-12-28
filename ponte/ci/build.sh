@@ -25,6 +25,11 @@ export BLOOD_PKG_OFFICIAL_REPO="$(nativo "$BASE/blood-repo")" BLOOD_PKG_CACHE="$
 cd "$RAIZ/ponte/bridge" || exit 1
 { blood --version; uname -a; blood pkg lock && blood check; } > "$OUT/check.log" 2>&1 || { cat "$OUT/check.log"; exit 1; }
 FALHAS=0; : > "$OUT/resumo.txt"
+# A ponte recusa pasta aberta a outros usuarios; no CI as pastas de prova nascem abertas.
+umask 077
+if [ -n "$EXT" ] && [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+  MSYS_NO_PATHCONV=1 icacls "$(cygpath -w "$PWD/tests")" /inheritance:r /grant:r "$(whoami):(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" > "$OUT/icacls.log" 2>&1 || exit 1
+fi
 while read -r M D; do
   blood build --release "$M" -o "$D$EXT" > "$OUT/$M.log" 2>&1 < /dev/null; R=$?
   [ $R = 0 ] || FALHAS=$((FALHAS+1))

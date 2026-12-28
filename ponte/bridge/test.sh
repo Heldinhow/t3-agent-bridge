@@ -5,6 +5,7 @@
 # (T3 isolado e latência) medem tempos ou disputam CPU; rodar em sequência evita que um
 # atrapalhe o outro. Saídas literais em tests/<módulo>/saida.txt.
 set -u
+umask 077
 
 SIS=$(uname -s)
 case "$SIS" in

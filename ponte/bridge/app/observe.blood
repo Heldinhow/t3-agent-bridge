@@ -247,6 +247,11 @@ pub fn observe_session(config: cfg.config.Config, opts: AppOptions, move st: sto
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
     let shared: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st)
     defer release_shared_store(move shared)
+    let held_signals: std.sys.SignalWatcher = match hold_stop_signals() {
+        .Ok(w) => move w,
+        .Err(e) => return Result.Err(e),
+    }
+    defer std.sys.Signals.close(move held_signals) ?? ()
 
     let plan: ChannelPlan = channel_plan(config.clone())
     let sync_res: Result<store.SyncChannelsResult, AppError> = shared_sync(shared, plan.sync_ids.clone())

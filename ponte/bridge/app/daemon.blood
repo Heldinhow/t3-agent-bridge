@@ -114,6 +114,25 @@ pub layer DaemonCommands(ctx_s: std.sync.Shared<std.sync.Mutex<CommandContext>>,
     }
 }
 
+// No Linux o sinal so chega ao SignalWatcher se estiver bloqueado em todas as
+// threads, e cada thread herda a mascara de quem a criou. Por isso a thread
+// principal abre este watcher antes de qualquer tarefa e o mantem ate o fim; quem
+// le os sinais e a tarefa watch_signals. Sem ele, SIGTERM mata o processo na hora.
+pub fn hold_stop_signals() -> Result<std.sys.SignalWatcher, AppError> needs { std.sys.Signals } {
+    let r: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+        let sigs: Vec<std.sys.Signal> = Vec.new()
+        if std.os.target_os() != 2u8 {
+            sigs.push(std.sys.Signal.Term)
+            sigs.push(std.sys.Signal.Int)
+        }
+        Result.Ok(std.sys.Signals.open(sigs)?)
+    } catch { e => Result.Err(e) }
+    match move r {
+        .Ok(w) => Result.Ok(move w),
+        .Err(_) => Result.Err(d_err("signal_error", "nao foi possivel escutar sinais")),
+    }
+}
+
 fn watch_signals(move ws: std.tasks.CancelSource, move watch_state: std.sync.Shared<std.sync.Mutex<u64>>) -> ()
     needs { std.sys.Signals, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     defer std.tasks.CancelSource.close(move ws)
@@ -282,6 +301,11 @@ pub fn run_session(root: str, config: cfg.config.Config, opts: AppOptions, move 
     } {
     let shared: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st)
     defer release_shared_store(move shared)
+    let held_signals: std.sys.SignalWatcher = match hold_stop_signals() {
+        .Ok(w) => move w,
+        .Err(e) => return Result.Err(e),
+    }
+    defer std.sys.Signals.close(move held_signals) ?? ()
 
     let plan: ChannelPlan = channel_plan(config.clone())
     match d_sync(shared, plan.sync_ids.clone()) {
