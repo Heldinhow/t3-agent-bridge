@@ -13,7 +13,7 @@
 | `http_api` | no | — | Only `port` (required integer 1024–65535). Required when any enabled channel has `input.adapter: "http_api"`. One port per bridge; opens only if an enabled channel uses `http_api`. |
 | `t3` | yes | — | Only `address`, which must be `http://127.0.0.1:<port>` or `http://localhost:<port>` (plain HTTP, explicit port, no userinfo, no path/query/fragment except an optional `/`). |
 | `channels` | yes | — | Array of up to **16** channels; ids must be unique. May be empty. |
-| `paths` | yes | — | Only `t3_cli`, required absolute path (POSIX starts with `/`; Windows drive-absolute `X:\...` or `X:/...` with no other `:`), no control/NUL, max 4096 chars. On Windows the runtime accepts only native `.exe`/`.com` files; `.cmd`/`.bat` are refused. |
+| `paths` | yes | — | Only `t3_cli`, required absolute path (POSIX starts with `/`; Windows drive-absolute `X:\...` or `X:/...` with no other `:`), no control/NUL, max 4096 chars. On Windows the runtime accepts native `.exe`/`.com` files and the default T3 Code `t3.cmd` launcher (read, never run); `.bat` and other `.cmd` files are refused. |
 | `intervals` | no | `{"reconcile_s":60}` | Only `reconcile_s`, integer 5–3600: MCP reconciliation interval. |
 | `limits` | no | see below | Only the four limit fields below. |
 

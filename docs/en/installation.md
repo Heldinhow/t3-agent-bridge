@@ -7,7 +7,7 @@ This guide installs the bridge on the same machine where T3 Code runs, creates t
 ## Requirements
 
 - **T3 Code** running locally and reachable on loopback (`http://127.0.0.1:<port>` or `http://localhost:<port>`), with MCP `/mcp` (OAuth discovery/PKCE and the events extension) and the internal WebSocket (`/ws?orchestrationProtocol=2`). The bridge never opens T3's database.
-- **T3 CLI** at an absolute native path. On Windows it must be a `.exe` or `.com`; `.cmd`/`.bat` are refused, so the standard `t3.cmd` shim does not work for CLI-backed features (see [operations](operations.md#known-limitations)).
+- **T3 CLI** at an absolute path. On Windows, thread commands accept the default T3 Code `t3.cmd` launcher (read, never run); `.bat` and any other `.cmd` are refused. Token issuance and renewal still require a native `.exe` or `.com` T3 CLI (see [operations](operations.md#known-limitations)).
 - **Build tools** (not needed with a prebuilt binary): `bash`, `git`, `curl`, `tar`, `sha256sum` or `shasum`. The prepare scripts download Blood 0.0.23, verify its SHA-256 and clone the pinned Blood source commit into ignored folders; Blood is not included in this repository.
 - **Runtime**: `curl` at `/usr/bin/curl` on macOS/Linux or `C:/Windows/System32/curl.exe` on Windows for webhooks and `http_inbox`.
 - **Python 3** only for the test suites.
@@ -207,11 +207,11 @@ Two tokens are stored in `ponte.sqlite`:
 
 `verify-stored` checks both tokens live against T3 and prints `VERIFY mcp=Accepted operate=Accepted operate_ws=ok` on success; otherwise it exits non-zero with `verify_failed`. The daemon needs an unexpired `mcp-read` token (it exits with `mcp_token_missing` otherwise). A missing/expired `t3-operate` does not stop the daemon: it logs `RUN status=alert kind=operate_token reason=missing|expired`, notices still flow, and commands that need operate fail with `no_token` (or `NO_TOKEN` in the legacy argv path).
 
-On Windows with only `t3.cmd`, `issue-operate` and `renew-operate` fail with `ERROR kind=token_error detail=spawn: caminho da CLI invalido ou nao absoluto`; there is no wrapper in this repository and no CLI to import an externally issued token. Webhook notices and `login-mcp` still work; without the operation token bridge-side approvals, answers, `t3.pending` and `verify-stored` cannot work.
+On Windows with only `t3.cmd`, `t3.start`/`t3.send` work through the launcher, but `issue-operate` and `renew-operate` still fail with `ERROR kind=token_error detail=spawn: caminho da CLI invalido ou nao absoluto`; there is no wrapper in this repository and no CLI to import an externally issued token. Webhook notices and `login-mcp` still work; without the operation token bridge-side approvals, answers, `t3.pending` and `verify-stored` cannot work.
 
 ## First start checklist
 
-1. `config.json` is private and valid; `paths.t3_cli` is a native absolute executable.
+1. `config.json` is private and valid; `paths.t3_cli` is an absolute T3 CLI path (a native executable, or the default `t3.cmd` launcher on Windows).
 2. Every enabled channel has its required secrets: `<id>.output` for webhook, `<id>.input` for `http_api`/`http_inbox` (32+ chars and unique for `http_api`), `<id>.totp` when `authenticator` is true.
 3. `ponte create <root>` ran once.
 4. `verify-stored <root>` printed all accepted/ok while the service was stopped.

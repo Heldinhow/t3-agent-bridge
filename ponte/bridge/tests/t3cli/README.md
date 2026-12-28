@@ -41,15 +41,20 @@ de argv antigo aceito pelo command_folder.
   XDG_CACHE_HOME`; POSIX: `HOME/T3CODE_HOME/PATH=/usr/bin:/bin/TMPDIR/LANG=C`).
   Nada do ambiente do usuário é herdado.
 - `t3cli.run_call(call, timeout_ms, cfg, stop) -> command_folder.CommandResult`
-  (`needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks }`):
-  executa por caminho absoluto, sem shell, via `runner.run`; `stdin` recebe só
-  a mensagem de `start/send` (devnull nos demais); `cwd` é `cfg.cwd` ou `cfg.tmp`;
-  prazo efetivo é `min(timeout_ms, cfg.timeout_ms)` (0 usa `cfg.timeout_ms`,
-  padrão 560 s); saída limitada por `max_output_bytes` (drena o excesso e marca
-  `truncated`); exit code da CLI repassado. Sucesso/violação de exit -> `Ran`;
-  timeout -> `Ran { ok:false, error:"T3CLI_TIMEOUT: timeout after ...s" }`;
-  falha ao iniciar -> `Failed { error:"T3CLI_NOT_FOUND: ..." }`; caminho
-  inválido/.cmd -> `Failed { error:"T3CLI_REFUSED: ..." }`.
+  (`needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Fs }`):
+  resolve o caminho por `lib/launcher` (no Windows o `t3.cmd` padrão do T3 Code é
+  lido e o executável nativo indicado é iniciado direto, com o script de entrada
+  primeiro e `T3CODE_CLI_PATH`, `ELECTRON_RUN_AS_NODE=1` e
+  `T3CODE_DESKTOP_CLI_LAUNCHER=1` no ambiente; `.bat` e outros `.cmd` são
+  recusados; nativos e POSIX passam como estão), executa por caminho absoluto,
+  sem shell, via `runner.run`; `stdin` recebe só a mensagem de `start/send`
+  (devnull nos demais); `cwd` é `cfg.cwd` ou `cfg.tmp`; prazo efetivo é
+  `min(timeout_ms, cfg.timeout_ms)` (0 usa `cfg.timeout_ms`, padrão 560 s); saída
+  limitada por `max_output_bytes` (drena o excesso e marca `truncated`); exit
+  code da CLI repassado. Sucesso/violação de exit -> `Ran`; timeout ->
+  `Ran { ok:false, error:"T3CLI_TIMEOUT: timeout after ...s" }`; launcher ausente
+  ou executável ausente -> `Failed { error:"T3CLI_NOT_FOUND: ..." }`; caminho
+  inválido, `.bat` ou launcher adulterado -> `Failed { error:"T3CLI_REFUSED: ..." }`.
 - `t3cli.run_argv(argv, timeout_ms, cfg, stop) -> command_folder.CommandResult`: aceita o
   argv antigo completo `["python3","hellt3w.py", ...]` e chama `run_call`.
 

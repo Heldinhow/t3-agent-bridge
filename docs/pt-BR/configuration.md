@@ -13,7 +13,7 @@ O `config.json` fica na raiz da ponte (`<ROOT>/config.json`), é JSON UTF-8, tem
 | `http_api` | não | — | Só `port` (inteiro obrigatório 1024–65535). Obrigatório quando algum canal ligado tem `input.adapter: "http_api"`. Uma porta por ponte; só abre se um canal ligado usar `http_api`. |
 | `t3` | sim | — | Só `address`, que deve ser `http://127.0.0.1:<porta>` ou `http://localhost:<porta>` (HTTP puro, porta explícita, sem usuário/senha, sem caminho/consulta/fragmento exceto uma `/` final opcional). |
 | `channels` | sim | — | Lista de até **16** canais; ids únicos. Pode estar vazia. |
-| `paths` | sim | — | Só `t3_cli`, caminho absoluto obrigatório (POSIX começa com `/`; Windows com unidade `X:\...` ou `X:/...` sem outro `:`), sem controle/NUL, máx. 4096 chars. No Windows o runtime aceita só `.exe`/`.com` nativos; `.cmd`/`.bat` são recusados. |
+| `paths` | sim | — | Só `t3_cli`, caminho absoluto obrigatório (POSIX começa com `/`; Windows com unidade `X:\...` ou `X:/...` sem outro `:`), sem controle/NUL, máx. 4096 chars. No Windows o runtime aceita arquivos nativos `.exe`/`.com` e o lançador padrão `t3.cmd` do T3 Code (lido, nunca executado); `.bat` e outros arquivos `.cmd` são recusados. |
 | `intervals` | não | `{"reconcile_s":60}` | Só `reconcile_s`, inteiro 5–3600: intervalo da reconciliação MCP. |
 | `limits` | não | veja abaixo | Só os quatro limites abaixo. |
 
