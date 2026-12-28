@@ -2,5 +2,6 @@ Package {
     name: "token"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "launcher", source: .Path { path: "../launcher" }, caps: [.Fs] }
     ]
 }

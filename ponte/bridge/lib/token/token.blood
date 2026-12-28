@@ -1244,15 +1244,37 @@ fn env_minimo(cfg: ConfigCli) -> Vec<str> {
     env
 }
 
-// Monta o comando da CLI (caminho, argumentos, ambiente minimo e prazo) ja validando o
-// caminho absoluto conforme o sistema.
-fn preparar_comando_cli(cfg: ConfigCli, args: Vec<str>) -> std.sys.Command fails { ErroToken } {
-    if !caminho_absoluto(cfg.caminho) {
+// Monta o comando da CLI (caminho, argumentos, ambiente minimo e prazo): resolve o
+// caminho configurado pelo lib/launcher a cada chamada (no Windows le o t3.cmd padrao
+// e inicia o executavel direto com o script de entrada primeiro e o ambiente extra) e
+// valida o caminho absoluto do programa conforme o sistema.
+fn preparar_comando_cli(cfg: ConfigCli, args: Vec<str>) -> std.sys.Command
+    needs { std.sys.Fs }
+    fails { ErroToken } {
+    let target: launcher.Target = match launcher.resolve(cfg.caminho.clone()) {
+        Result.Ok(t) => t,
+        Result.Err(e) => match e {
+            launcher.ResolveError.NotFound { detail } => fail ErroToken.novo("spawn", detail),
+            launcher.ResolveError.Refused { detail } => fail ErroToken.novo("spawn", detail),
+        },
+    }
+    if !caminho_absoluto(target.program.clone()) {
         fail ErroToken.novo("spawn", "caminho da CLI invalido ou nao absoluto")
     }
-    let cmd: std.sys.Command = std.sys.command(cfg.caminho)
+    let cmd: std.sys.Command = std.sys.command(target.program.clone())
+    let pi: u64 = 0u64
+    while pi < target.prefix_args.len() {
+        std.sys.arg(mut cmd, target.prefix_args.get(pi) ?? "".clone())
+        pi += 1u64
+    }
     for a in args { std.sys.arg(mut cmd, a.clone()) }
-    cmd.env = Option.Some(env_minimo(cfg))
+    let env: Vec<str> = env_minimo(cfg)
+    let ei: u64 = 0u64
+    while ei < target.env.len() {
+        env.push(target.env.get(ei) ?? "".clone())
+        ei += 1u64
+    }
+    cmd.env = Option.Some(env)
     std.sys.timeout(mut cmd, cfg.prazo_ms * 1_000_000u64)
     cmd
 }
@@ -1307,7 +1329,7 @@ pub fn io_failure_reason(kind: std.sys.IoKind) -> str {
 // Cada falha sai com motivo fixo (tipo): spawn, read_error, timeout, output_limit,
 // exit_<n>, signal_<n>, invalid_utf8. O detalhe e texto nosso, nunca da CLI.
 fn executar_cli(cfg: ConfigCli, args: Vec<str>, limite: u64) -> str
-    needs { std.sys.Process }
+    needs { std.sys.Process, std.sys.Fs }
     fails { ErroToken } {
     let cmd: std.sys.Command = preparar_comando_cli(cfg, args)?
     let child_opt: Option<std.sys.IoChild> = try {
@@ -1392,7 +1414,7 @@ fn executar_cli(cfg: ConfigCli, args: Vec<str>, limite: u64) -> str
 }
 
 pub fn issue_operate(cfg: ConfigCli, base: str) -> Registro
-    needs { std.sys.Process, std.sys.Clock }
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
     fails { ErroToken } {
     let origem: str = origem_loopback(base)?
     if !nome_sessao_valido(cfg.nome_sessao) {
@@ -1419,7 +1441,7 @@ priv struct LinhaSessao {
 // Erro traz um motivo fixo, sem dados da CLI: invalid_name, spawn, read_error, timeout,
 // output_limit, exit_<n>, signal_<n>, invalid_utf8, invalid_json ou invalid_session_id.
 fn listar_sessoes(cfg: ConfigCli) -> Result<Vec<str>, str>
-    needs { std.sys.Process } {
+    needs { std.sys.Process, std.sys.Fs } {
     if !nome_sessao_valido(cfg.nome_sessao) { return Result.Err("invalid_name") }
     let bruto: Result<str, str> = try {
         Result.Ok(executar_cli(cfg, args_listar_sessoes(), MAX_LISTA_BYTES)?)
@@ -1457,7 +1479,7 @@ fn listar_sessoes(cfg: ConfigCli) -> Result<Vec<str>, str>
 }
 
 fn tentar_sessoes(cfg: ConfigCli) -> Option<Vec<str>>
-    needs { std.sys.Process } {
+    needs { std.sys.Process, std.sys.Fs } {
     match listar_sessoes(cfg) {
         .Ok(v) => Option.Some(v),
         .Err(_) => Option.None,
@@ -1465,7 +1487,7 @@ fn tentar_sessoes(cfg: ConfigCli) -> Option<Vec<str>>
 }
 
 pub fn sessoes_operate(cfg: ConfigCli) -> Vec<str>
-    needs { std.sys.Process }
+    needs { std.sys.Process, std.sys.Fs }
     fails { ErroToken } {
     match listar_sessoes(cfg) {
         .Ok(v) => v,
@@ -1499,7 +1521,7 @@ pub enum OrphanReport {
 // Distingue lista obtida (com zero ou mais órfãs), falha ao listar e ausência de
 // registro salvo; mantém `orfas_operate` para compatibilidade.
 pub fn operate_orphans(cfg: ConfigCli) -> OrphanReport
-    needs { std.sys.Process, Armazenamento } {
+    needs { std.sys.Process, std.sys.Fs, Armazenamento } {
     if !nome_sessao_valido(cfg.nome_sessao) { return OrphanReport.ListFailed { reason: "invalid_name" } }
     let salvo: str = match sid_salvo_operate() {
         .Some(sid) => sid,
@@ -1523,7 +1545,7 @@ pub fn operate_orphans(cfg: ConfigCli) -> OrphanReport
 // Sessões ativas do nome configurado cujo id não é o do registro salvo. Sem registro
 // salvo legível (ou sem id nele), devolve vazio e não classifica nada.
 pub fn orfas_operate(cfg: ConfigCli) -> Vec<str>
-    needs { std.sys.Process, Armazenamento } {
+    needs { std.sys.Process, std.sys.Fs, Armazenamento } {
     if !nome_sessao_valido(cfg.nome_sessao) { return Vec.new() }
     let salvo: str = match sid_salvo_operate() {
         .Some(sid) => sid,
@@ -1547,7 +1569,7 @@ pub fn orfas_operate(cfg: ConfigCli) -> Vec<str>
 // Revoga as sessões órfãs confirmando cada uma pela lista. Nunca revoga o id
 // salvo; sem registro salvo legível, não faz nada.
 pub fn revogar_orfas(cfg: ConfigCli) -> Vec<str>
-    needs { std.sys.Process, Armazenamento } {
+    needs { std.sys.Process, std.sys.Fs, Armazenamento } {
     if !nome_sessao_valido(cfg.nome_sessao) { return Vec.new() }
     let salvo_opt: Option<str> = sid_salvo_operate()
     let revogadas: Vec<str> = Vec.new()
@@ -1570,7 +1592,7 @@ pub fn revogar_orfas(cfg: ConfigCli) -> Vec<str>
 }
 
 fn revogar_sessao_cli(cfg: ConfigCli, id: str) -> bool
-    needs { std.sys.Process } {
+    needs { std.sys.Process, std.sys.Fs } {
     if !sessao_id_valido(id) { return false }
     let enviou_ok: bool = try {
         let _ = executar_cli(cfg, args_revogar_sessao(id), MAX_TOKEN_BYTES)?
@@ -1587,7 +1609,7 @@ fn revogar_sessao_cli(cfg: ConfigCli, id: str) -> bool
 
 // Tenta revogar a sessão nova criada por uma emissão que falhou antes de salvar.
 fn descartar_nova(cfg: ConfigCli, antes: Option<Vec<str>>, antiga: Option<str>) -> str
-    needs { std.sys.Process } {
+    needs { std.sys.Process, std.sys.Fs } {
     let antes_vec: Vec<str> = match antes {
         .Some(v) => v,
         .None => return "lista de sessoes indisponivel; nova sessao pode ter ficado ativa",
@@ -1619,7 +1641,7 @@ fn descartar_nova(cfg: ConfigCli, antes: Option<Vec<str>>, antiga: Option<str>) 
 
 // Revoga pelo id da sessão do token novo já lido e validado, conferindo-o na lista.
 fn descartar_sid(cfg: ConfigCli, sid: Option<str>, antiga: Option<str>) -> str
-    needs { std.sys.Process } {
+    needs { std.sys.Process, std.sys.Fs } {
     let id_novo: str = match sid {
         .Some(v) => v,
         .None => return "token novo sem id de sessao; nada revogado",
@@ -1902,7 +1924,7 @@ pub fn verify(registro: Registro) -> Verificacao
 }
 
 pub fn renew_operate(cfg: ConfigCli, base: str) -> ResultadoRenovacao
-    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, Armazenamento }
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, Armazenamento }
     fails { ErroToken, ErroArmazenamento } {
     let origem: str = origem_loopback(base)?
     if !nome_sessao_valido(cfg.nome_sessao) {
