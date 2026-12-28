@@ -2,7 +2,11 @@
 
 **English** | [Português (Brasil)](README.pt-BR.md)
 
-A standalone bridge written in [Blood](https://github.com/anomalyco/blood) 0.0.23 that connects **T3 Code** to external agents. It watches T3 Code through T3's MCP event streams and sends **webhook notices** when a thread needs approval, finishes, fails or is cancelled. Agents send **JSON commands** back over a local **HTTP API** (default), a private local **command folder** (for agents that can only write files), or an **HTTP inbox** polled by the bridge (for agents on another machine). The bridge forwards answers to T3 over T3's internal WebSocket.
+**Get told when T3 Code needs you, and answer from anywhere your agent lives.**
+
+When a T3 Code thread asks for approval, asks a question, finishes or fails, the bridge sends a **webhook** to your agent or bot. Your agent asks you, then sends your answer back with one HTTP call, and the thread continues.
+
+It runs on your own computer next to T3 Code, as a separate program written in [Blood](https://github.com/anomalyco/blood). Agents on the same machine use the local **HTTP API**; there are alternatives for agents that can [only write files](docs/en/commands.md) or [run on another machine](docs/en/webhooks.md).
 
 > Setting things up with a coding agent? Point it at [`AGENT_SETUP_PROMPT.md`](AGENT_SETUP_PROMPT.md).
 

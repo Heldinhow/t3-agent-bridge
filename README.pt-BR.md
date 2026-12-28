@@ -2,7 +2,11 @@
 
 [English](README.md) | **Português (Brasil)**
 
-Uma ponte independente escrita em [Blood](https://github.com/anomalyco/blood) 0.0.23 que liga o **T3 Code** a agentes externos. Ela observa o T3 Code pelos streams de eventos MCP do T3 e envia **avisos por webhook** quando uma thread precisa de aprovação, termina, falha ou é cancelada. Os agentes mandam **comandos JSON** de volta por uma **HTTP API** local (padrão), por uma **pasta de comandos** privada local (para agentes que só sabem gravar arquivos) ou por uma **HTTP inbox** consultada pela ponte (para agentes em outra máquina). A ponte encaminha as respostas ao T3 pelo WebSocket interno do T3.
+**Saiba quando o T3 Code precisa de você e responda de onde o seu agente estiver.**
+
+Quando uma thread do T3 Code pede aprovação, faz uma pergunta, termina ou falha, a ponte manda um **webhook** para o seu agente ou bot. O agente pergunta a você, devolve a sua resposta com uma chamada HTTP, e a thread continua.
+
+Ela roda no seu próprio computador, ao lado do T3 Code, como um programa separado escrito em [Blood](https://github.com/anomalyco/blood). Agentes na mesma máquina usam a **HTTP API** local; há alternativas para agentes que [só gravam arquivos](docs/pt-BR/commands.md) ou que [rodam em outra máquina](docs/pt-BR/webhooks.md).
 
 > Vai configurar com um agente de código? Aponte-o para [`AGENT_SETUP_PROMPT.md`](AGENT_SETUP_PROMPT.md).
 
