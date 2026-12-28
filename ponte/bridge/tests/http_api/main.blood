@@ -176,7 +176,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys
         } {
             let args: Vec<str> = std.os.args()
-            if args.len() > 0u64 && (args[0] == "thread" || args[0] == "project" || args[0] == "auth") {
+            let fake_mode: bool = args.len() > 0u64 && (args[0] == "thread" || args[0] == "project" || args[0] == "auth")
+            if !fake_mode && args.len() > 1u64 {
+                fake_mode = args[1] == "thread" || args[1] == "project" || args[1] == "auth"
+            }
+            if fake_mode {
                 return fake_cli(args)
             }
             dispatch(args)

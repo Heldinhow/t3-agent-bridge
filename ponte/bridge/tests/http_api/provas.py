@@ -275,7 +275,7 @@ def inserir_token(db, nome, valor, issuer, escopo):
 
 def preparar_ambiente(nome, port_t3, http_port, canais_fn, segredos, http_api=True, mcp_tok=None, op_tok=None, limits=None, cli_path=None):
     w = os.path.join(WORK, nome)
-    shutil.rmtree(w, ignore_errors=True)
+    # Fresh WORK per run; keep pre-created files in the work folder (e.g. test launchers).
     os.makedirs(w, exist_ok=True)
     root = os.path.join(w, "raiz")
     home = os.path.join(w, "home")
@@ -2476,6 +2476,288 @@ def parte_threads(c):
                         pass
 
 
+def render_launcher_http(exe, entry, lpath, t3home):
+    vals = [exe, entry, lpath, t3home]
+    uni = any(ord(ch) > 127 for v in vals for ch in v)
+    ee = [v.replace("%", "%%") for v in vals]
+    exe_e, entry_e, lpath_e, home_e = ee
+    lines = [
+        "@echo off",
+        "rem Written by T3 Code: runs the desktop app's bundled t3 CLI.",
+        "setlocal EnableExtensions DisableDelayedExpansion",
+    ]
+    if uni:
+        lines += [
+            "for /f \"tokens=2 delims=:.\" %%c in ('chcp') do set \"t3_codepage=%%c\"",
+            "chcp 65001 >nul",
+        ]
+    lines += [
+        f"set \"T3CODE_CLI_PATH={lpath_e}\"",
+        f"if not defined T3CODE_HOME set \"T3CODE_HOME={home_e}\"",
+        "set \"ELECTRON_RUN_AS_NODE=1\"",
+        "set \"T3CODE_DESKTOP_CLI_LAUNCHER=1\"",
+        f"if exist \"{exe_e}\" goto run",
+    ]
+    if uni:
+        lines.append("chcp %t3_codepage% >nul")
+    lines += [
+        "echo T3 Code has moved or been removed. Open the app once to update this command. 1>&2",
+        "exit /b 127",
+        ":run",
+        f"\"{exe_e}\" \"{entry_e}\" %*",
+        "set \"t3_exit=%ERRORLEVEL%\"",
+    ]
+    if uni:
+        lines.append("chcp %t3_codepage% >nul")
+    lines.append("exit /b %t3_exit%")
+    return "\r\n".join(lines) + "\r\n"
+
+
+def escrever_launcher_http(path, texto):
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(texto)
+
+
+def parte_threads_launcher(c):
+    if not WIN:
+        c.info("launcher.windows: pulado fora do Windows; CLI nativa segue coberta em threads")
+        return
+    base = os.path.join(WORK, "launcher-base ç espaco %")
+    os.makedirs(base, exist_ok=True)
+    fake1, mode1, marker1 = criar_fake_t3cli("launcher1")
+    fake2, mode2, marker2 = criar_fake_t3cli("launcher2")
+    ldir = os.path.join(base, "bin % ç")
+    os.makedirs(ldir, exist_ok=True)
+    launcher_path = os.path.join(ldir, "t3.cmd")
+    lpath_win = os.path.normpath(launcher_path)
+    exe1 = os.path.normpath(fake1)
+    exe2 = os.path.normpath(fake2)
+    entry1 = os.path.normpath(os.path.join(ldir, "recursos ç %", "binário.mjs"))
+    entry2 = os.path.normpath(os.path.join(base, "segundo % ç", "outro.mjs"))
+    t3home_val = os.path.normpath(os.path.join(base, "t3 ç %"))
+    escrever_launcher_http(launcher_path, render_launcher_http(exe1, entry1, lpath_win, t3home_val))
+    secret = "l" * 36 + "L1"
+    SECRETS.append(secret)
+
+    def canais(root):
+        prep_dir(os.path.join(root, "cmds"))
+        prep_dir(os.path.join(root, "cmds", "launcher_folder"))
+        return [
+            {"id": "launcher_http", "enabled": True, "level": "important", "authenticator": False,
+             "input": {"adapter": "http_api"}},
+            {"id": "launcher_folder", "enabled": True, "level": "important", "authenticator": False,
+             "input": {"adapter": "command_folder", "path": plain(os.path.join(root, "cmds", "launcher_folder"))}},
+        ]
+
+    limits = {"command_request_bytes": 524288, "command_output_bytes": 200000,
+              "webhook_body_bytes": 1048576, "request_timeout_s": 10}
+    env = Env("launcher", canais, {"secrets/launcher_http.input": secret}, limits=limits,
+              cli_path=plain(launcher_path))
+    root = env.sc["root"]
+    esperado = env_esperado_min(plain(env.sc["home"]), plain(env.sc["home"]), plain(env.sc["tmp"]))
+    esperado["t3code_cli_path"] = lpath_win
+    esperado["electron_run_as_node"] = "1"
+    esperado["t3code_desktop_cli_launcher"] = "1"
+    port = env.http_port
+
+    def http(obj, timeout=20):
+        return req_json(port, secret, obj, timeout=timeout)
+
+    def com_argv_esperado(rec, entry, argv, stdin):
+        return (rec is not None and rec.get("argv") == [entry] + argv
+                and rec.get("stdin") == stdin and env_de_registro(rec) == esperado)
+
+    try:
+        ok, txt = env.start()
+        c.check("launcher.daemon_sobe", ok, txt[-300:])
+        if not ok:
+            return
+        proj = 'Projeto & 100% ^ "aspas" ! café'
+        title = 'Título & 100% ^ "x" ! ção'
+        msg = 'Mensagem & 100% ^ "aspas" ! café $HOME'
+        marcadores_meta = [proj, title, msg]
+
+        # 1. t3.start por HTTP API e pela pasta de comandos
+        modo_cli(mode1, stdout=json.dumps({"threadId": "thr-launch-h"}))
+        r = http({"id": "l-h-start", "type": "t3.start", "project": proj, "message": msg, "title": title})
+        recs = chamadas_cli(marker1)
+        c.check("launcher.http_start_ok",
+                r.status == 200 and com_thread_id(r.json(), "thr-launch-h") and len(recs) == 1,
+                f"status={r.status} body={r.text()[:200]}")
+        c.check("launcher.http_start_argv_env_meta",
+                len(recs) == 1 and com_argv_esperado(
+                    recs[0], entry1, ["thread", "start", proj, "-", "--title", title, "--json"], msg),
+                f"rec={str(recs[:1])[:320]} env={sorted(env_de_registro(recs[0]).keys()) if recs else []}")
+
+        modo_cli(mode1, stdout=json.dumps({"threadId": "thr-launch-f"}))
+        raw_f = json.dumps({"id": "l-f-start", "type": "t3.start", "project": proj,
+                            "message": msg, "title": title}, ensure_ascii=False)
+        rf = pedido_folder(root, "launcher_folder", "l-f-start", raw_f)
+        recs = chamadas_cli(marker1)
+        c.check("launcher.folder_start_ok",
+                com_thread_id(rf, "thr-launch-f") and len(recs) == 2, str(rf)[:200])
+        c.check("launcher.folder_start_argv_env_meta",
+                len(recs) == 2 and com_argv_esperado(
+                    recs[1], entry1, ["thread", "start", proj, "-", "--title", title, "--json"], msg),
+                f"rec={str(recs[1:2])[:320]}")
+
+        # 2. t3.send por HTTP API e pela pasta de comandos
+        modo_cli(mode1, stdout=json.dumps({}))
+        r = http({"id": "l-h-send", "type": "t3.send", "thread": "thread-launch-1", "message": msg})
+        recs = chamadas_cli(marker1)
+        c.check("launcher.http_send_ok",
+                r.status == 200 and com_thread_id(r.json(), "thread-launch-1") and len(recs) == 3,
+                f"status={r.status} body={r.text()[:200]}")
+        c.check("launcher.http_send_argv_env_meta",
+                len(recs) == 3 and com_argv_esperado(
+                    recs[2], entry1, ["thread", "send", "thread-launch-1", "-", "--json"], msg),
+                f"rec={str(recs[2:3])[:320]}")
+
+        rf = pedido_folder(root, "launcher_folder", "l-f-send",
+                           json.dumps({"id": "l-f-send", "type": "t3.send",
+                                       "thread": "thread-launch-1", "message": msg}, ensure_ascii=False))
+        recs = chamadas_cli(marker1)
+        c.check("launcher.folder_send_ok",
+                com_thread_id(rf, "thread-launch-1") and len(recs) == 4, str(rf)[:200])
+        c.check("launcher.folder_send_argv_env_meta",
+                len(recs) == 4 and com_argv_esperado(
+                    recs[3], entry1, ["thread", "send", "thread-launch-1", "-", "--json"], msg),
+                f"rec={str(recs[3:4])[:320]}")
+
+        # 2b. comandos de thread do formato antigo da pasta de comandos (argv hellt3w.py)
+        modo_cli(mode1, stdout=json.dumps({"threadId": "thr-legacy-1"}))
+        raw_ls = json.dumps({"id": "l-f-legacy-start",
+                             "argv": ["python3", "hellt3w.py", "start", "p1", msg, "--title", title]},
+                            ensure_ascii=False)
+        rl_start = pedido_folder(root, "launcher_folder", "l-f-legacy-start", raw_ls)
+        recs = chamadas_cli(marker1)
+        c.check("launcher.folder_legacy_start_ok",
+                isinstance(rl_start, dict) and rl_start.get("ok") is True
+                and "thr-legacy-1" in rl_start.get("stdout", "") and len(recs) == 5,
+                str(rl_start)[:220])
+        c.check("launcher.folder_legacy_start_argv_env_meta",
+                len(recs) == 5 and com_argv_esperado(
+                    recs[4], entry1, ["thread", "start", "p1", "-", "--title", title, "--json"], msg),
+                f"rec={str(recs[4:5])[:320]}")
+        raw_lsd = json.dumps({"id": "l-f-legacy-send",
+                              "argv": ["python3", "hellt3w.py", "send", "t1", msg]},
+                             ensure_ascii=False)
+        rl_send = pedido_folder(root, "launcher_folder", "l-f-legacy-send", raw_lsd)
+        recs = chamadas_cli(marker1)
+        c.check("launcher.folder_legacy_send_ok",
+                isinstance(rl_send, dict) and rl_send.get("ok") is True and len(recs) == 6,
+                str(rl_send)[:220])
+        c.check("launcher.folder_legacy_send_argv_env_meta",
+                len(recs) == 6 and com_argv_esperado(
+                    recs[5], entry1, ["thread", "send", "t1", "-", "--json"], msg),
+                f"rec={str(recs[5:6])[:320]}")
+
+        # 3. launcher reescrito para outro executavel e entrada, sem reiniciar
+        escrever_launcher_http(launcher_path, render_launcher_http(exe2, entry2, lpath_win, t3home_val))
+        modo_cli(mode2, stdout=json.dumps({"threadId": "thr-launch-2"}))
+        r = http({"id": "l-rewrite", "type": "t3.start", "project": "proj-2", "message": "m-rewrite"})
+        recs1 = chamadas_cli(marker1)
+        recs2 = chamadas_cli(marker2)
+        c.check("launcher.reescrito_pontua_outro_sem_reiniciar",
+                r.status == 200 and com_thread_id(r.json(), "thr-launch-2")
+                and len(recs1) == 6 and len(recs2) == 1
+                and com_argv_esperado(recs2[0], entry2, ["thread", "start", "proj-2", "-", "--json"], "m-rewrite"),
+                f"status={r.status} body={r.text()[:160]} recs1={len(recs1)} recs2={str(recs2[:1])[:240]}")
+
+        # 4. launcher adulterado que criaria marcador se executado: recusa clara e marcador ausente
+        marcador = os.path.join(base, "marcador_adulterado.txt")
+        try:
+            os.remove(marcador)
+        except OSError:
+            pass
+        valid2 = render_launcher_http(exe2, entry2, lpath_win, t3home_val)
+        cruel = valid2.replace("@echo off\r\n", "@echo off\r\necho EXECUTOU> \"%s\"\r\n" % marcador)
+        escrever_launcher_http(launcher_path, cruel)
+        r = http({"id": "l-tamper", "type": "t3.start", "project": "p", "message": "m"})
+        j = r.json() if r.status == 200 else {}
+        emsg = (j.get("error") or {}).get("message", "") if isinstance(j, dict) else ""
+        c.check("launcher.adulterado_recusa_clara_nada_executa",
+                r.status == 200 and j.get("ok") is False
+                and j.get("error", {}).get("code") == "t3cli_refused"
+                and "T3 Code" in emsg and ("rewrite" in emsg or "update the bridge" in emsg)
+                and not os.path.exists(marcador)
+                and len(chamadas_cli(marker1)) == 6 and len(chamadas_cli(marker2)) == 1,
+                f"status={r.status} body={r.text()[:220]} marcador={os.path.exists(marcador)}")
+
+        # 5. executavel do launcher ausente e launcher ausente
+        faltando_exe = os.path.join(base, "nao existe ç", "T3 Faltando.exe")
+        escrever_launcher_http(launcher_path, render_launcher_http(faltando_exe, entry2, lpath_win, t3home_val))
+        r = http({"id": "l-missing-exe", "type": "t3.start", "project": "p", "message": "m"})
+        c.check("launcher.executavel_ausente_not_found",
+                r.status == 200 and r.json().get("ok") is False
+                and r.json().get("error", {}).get("code") == "t3cli_not_found"
+                and len(chamadas_cli(marker1)) == 6 and len(chamadas_cli(marker2)) == 1,
+                r.text()[:180])
+        try:
+            os.remove(launcher_path)
+        except OSError:
+            pass
+        r = http({"id": "l-missing-launcher", "type": "t3.start", "project": "p", "message": "m"})
+        c.check("launcher.ausente_not_found",
+                r.status == 200 and r.json().get("ok") is False
+                and r.json().get("error", {}).get("code") == "t3cli_not_found"
+                and len(chamadas_cli(marker1)) == 6 and len(chamadas_cli(marker2)) == 1,
+                r.text()[:180])
+
+        # 6. nada dos valores hostis vazou para log, registro ou respostas
+        blob = ler(env.sc["log"]).encode()
+        vazou = [m for m in marcadores_meta if m.encode("utf-8") in blob]
+        c.check("launcher.meta_sem_vazamento_log", len(vazou) == 0, str(vazou))
+    finally:
+        rc, dt = env.stop()
+        c.check("launcher.parada_limpa", rc == 0 and dt < 5.0, f"rc={rc} dt={dt:.2f}")
+        env.close()
+
+    # 7. .bat com conteudo que criaria marcador se executado e sempre recusado
+    fake_b, mode_b, marker_b = criar_fake_t3cli("launcher-bat")
+    bat_dir = os.path.join(base, "pasta bat % ç")
+    os.makedirs(bat_dir, exist_ok=True)
+    bat_path = os.path.join(bat_dir, "t3.bat")
+    marcador_b = os.path.join(bat_dir, "marcador_bat.txt")
+    try:
+        os.remove(marcador_b)
+    except OSError:
+        pass
+    bat_text = render_launcher_http(os.path.normpath(fake_b),
+                                    os.path.normpath(os.path.join(bat_dir, "bin.mjs")),
+                                    os.path.normpath(bat_path),
+                                    os.path.normpath(os.path.join(bat_dir, "t3home")))
+    bat_text = bat_text.replace("@echo off\r\n", "@echo off\r\necho EXECUTOU> \"%s\"\r\n" % marcador_b)
+    escrever_launcher_http(bat_path, bat_text)
+    bat_secret = "b" * 36 + "LB1"
+    SECRETS.append(bat_secret)
+
+    def canais_bat(root):
+        return [{"id": "bat_http", "enabled": True, "level": "important", "authenticator": False,
+                 "input": {"adapter": "http_api"}}]
+
+    env_bat = Env("launcher-bat", canais_bat, {"secrets/bat_http.input": bat_secret},
+                  cli_path=plain(bat_path))
+    try:
+        ok_b, txt_b = env_bat.start()
+        c.check("launcher.bat_daemon_sobe", ok_b, txt_b[-200:])
+        if ok_b:
+            r = req_json(env_bat.http_port, bat_secret,
+                         {"id": "l-bat", "type": "t3.start", "project": "p", "message": "m"})
+            j = r.json() if r.status == 200 else {}
+            emsg = (j.get("error") or {}).get("message", "") if isinstance(j, dict) else ""
+            c.check("launcher.bat_recusado_nada_executa",
+                    r.status == 200 and j.get("ok") is False
+                    and j.get("error", {}).get("code") == "t3cli_refused"
+                    and ".bat" in emsg and "T3 Code" in emsg
+                    and not os.path.exists(marcador_b) and len(chamadas_cli(marker_b)) == 0,
+                    f"status={r.status} body={r.text()[:200]} marcador={os.path.exists(marcador_b)}")
+        rc_b, dt_b = env_bat.stop()
+        c.check("launcher.bat_parada_limpa", rc_b == 0 and dt_b < 5.0, f"rc={rc_b} dt={dt_b:.2f}")
+    finally:
+        env_bat.close()
+
+
 def parte_paths(c):
     ac = _carregar("http_api_app_comum_paths", os.path.join(AQUI, "..", "app", "comum.py"))
     fake, mode, marker = criar_fake_t3cli("paths")
@@ -2604,6 +2886,7 @@ def main():
     parte_hostil(c)
     parte_comandos(c)
     parte_threads(c)
+    parte_threads_launcher(c)
     parte_paths(c)
     parte_shutdown(c)
     parte_shutdown_comando(c)

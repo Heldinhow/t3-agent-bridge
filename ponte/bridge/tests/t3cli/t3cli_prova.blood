@@ -259,7 +259,7 @@ fn flags_before(args: Vec<str>) -> Vec<str> {
 }
 
 fn cmd_run(args: Vec<str>) -> u8
-    needs { std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks } {
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, std.sys.Fs } {
     let flags: Vec<str> = flags_before(args.clone())
     let raw: Vec<str> = raw_after(args)
     let cfg: t3cli.Config = t3cli.Config {
