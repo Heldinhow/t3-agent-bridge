@@ -347,6 +347,31 @@ def parte_journal(c):
             and mlines() == lines_before_totp + 1 and b"111111" not in rec_totp and b"222222" not in rec_totp,
             f"a={resp_ta} b={resp_tb} ha={hash_a} hb={hash_b} lines={mlines()}/{lines_before_totp} rec={rec_totp[:160]}")
 
+    # hash canonico: ordem de chaves e espacos nao viram conflito em t3.start/t3.send
+    canon_start_a = '{"id":"canon-st","type":"t3.start","project":"p1","message":"m","title":"T"}'
+    canon_start_b = '{ "type" : "t3.start", "title" : "T", "message" : "m", "id" : "canon-st", "project" : "p1" }'
+    lines_before_canon = mlines()
+    rst_a, mst_a, _ = handle(canon_start_a, base, channel="alpha",
+                             extra=["--start", "--marker", marker, "--reply-result", '{"thread_id":"t1"}'])
+    rst_b, mst_b, _ = handle(canon_start_b, base, channel="alpha",
+                             extra=["--start", "--marker", marker, "--reply-result", '{"thread_id":"t1"}'])
+    canon_send_a = '{"id":"canon-sd","type":"t3.send","thread":"t1","message":"m"}'
+    canon_send_b = '{"message":"m","thread":"t1","id":"canon-sd","type":"t3.send"}'
+    rsd_a, msd_a, _ = handle(canon_send_a, base, channel="alpha",
+                             extra=["--send", "--marker", marker, "--reply-result", '{"thread_id":"t1","sent":true}'])
+    rsd_b, msd_b, _ = handle(canon_send_b, base, channel="alpha",
+                             extra=["--send", "--marker", marker, "--reply-result", '{"thread_id":"t1","sent":true}'])
+    hst_a = mst_a.split()[2] if mst_a else ""
+    hst_b = mst_b.split()[2] if mst_b else ""
+    hsd_a = msd_a.split()[2] if msd_a else ""
+    hsd_b = msd_b.split()[2] if msd_b else ""
+    c.check("journal.hash_canonico_start_send",
+            isinstance(rst_a, dict) and rst_a.get("ok") is True and rst_b == rst_a
+            and isinstance(rsd_a, dict) and rsd_a.get("ok") is True and rsd_b == rsd_a
+            and hst_a != "" and hst_a == hst_b and hsd_a != "" and hsd_a == hsd_b
+            and mlines() == lines_before_canon + 2,
+            f"st={rst_a}/{rst_b} ha={hst_a}/{hst_b} sd={rsd_a}/{rsd_b} hs={hsd_a}/{hsd_b} lines={mlines()}/{lines_before_canon}")
+
     # concorrencia: primeiro segura o lock, demais recebem in_progress
     race_raw = '{"id":"race1","type":"t3.answer","ref":"r_race","text":"disputa"}'
     race_marker = os.path.join(WORK, "race-marker.txt")

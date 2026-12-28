@@ -170,6 +170,71 @@ fn hash_answer_without_totp(keys: buf<str>, values: buf<std.json.Value>) -> str 
     sha256_hex(b)
 }
 
+// Forma canonica de t3.start/t3.send: tipo e campos em ordem fixa, sem
+// espacos supérfluos, para que reordenar chaves nao vire conflito de id.
+fn hash_start_canonical(keys: buf<str>, values: buf<std.json.Value>) -> str {
+    let out: str = "{\"type\":\"t3.start\",\"id\":"
+    match get_last(keys.clone(), values.clone(), "id") {
+        Option.Some(std.json.Value.Str { value }) => out.push(json_quote(value)),
+        _ => out.push("\"\""),
+    }
+    out.push(",\"project\":")
+    match get_last(keys.clone(), values.clone(), "project") {
+        Option.Some(std.json.Value.Str { value }) => out.push(json_quote(value)),
+        _ => out.push("\"\""),
+    }
+    out.push(",\"message\":")
+    match get_last(keys.clone(), values.clone(), "message") {
+        Option.Some(std.json.Value.Str { value }) => out.push(json_quote(value)),
+        _ => out.push("\"\""),
+    }
+    match get_last(keys.clone(), values.clone(), "title") {
+        Option.Some(std.json.Value.Str { value }) => {
+            out.push(",\"title\":")
+            out.push(json_quote(value))
+        },
+        _ => (),
+    }
+    match get_last(keys.clone(), values.clone(), "worktree") {
+        Option.Some(std.json.Value.Str { value }) => {
+            out.push(",\"worktree\":")
+            out.push(json_quote(value))
+        },
+        _ => (),
+    }
+    match get_last(keys.clone(), values.clone(), "branch") {
+        Option.Some(std.json.Value.Str { value }) => {
+            out.push(",\"branch\":")
+            out.push(json_quote(value))
+        },
+        _ => (),
+    }
+    out.push("}")
+    let b: [u8] = out
+    sha256_hex(b)
+}
+
+fn hash_send_canonical(keys: buf<str>, values: buf<std.json.Value>) -> str {
+    let out: str = "{\"type\":\"t3.send\",\"id\":"
+    match get_last(keys.clone(), values.clone(), "id") {
+        Option.Some(std.json.Value.Str { value }) => out.push(json_quote(value)),
+        _ => out.push("\"\""),
+    }
+    out.push(",\"thread\":")
+    match get_last(keys.clone(), values.clone(), "thread") {
+        Option.Some(std.json.Value.Str { value }) => out.push(json_quote(value)),
+        _ => out.push("\"\""),
+    }
+    out.push(",\"message\":")
+    match get_last(keys.clone(), values.clone(), "message") {
+        Option.Some(std.json.Value.Str { value }) => out.push(json_quote(value)),
+        _ => out.push("\"\""),
+    }
+    out.push("}")
+    let b: [u8] = out
+    sha256_hex(b)
+}
+
 fn is_alnum(c: u8) -> bool {
     (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
 }
@@ -503,6 +568,10 @@ pub fn parse(raw: [u8]) -> Result<Command, Failure> {
             }
             let hash: str = if kind == TYPE_ANSWER {
                 hash_answer_without_totp(keys.clone(), values.clone())
+            } else if kind == TYPE_START {
+                hash_start_canonical(keys.clone(), values.clone())
+            } else if kind == TYPE_SEND {
+                hash_send_canonical(keys.clone(), values.clone())
             } else {
                 sha256_hex(raw)
             };
