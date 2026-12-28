@@ -378,6 +378,44 @@ pub fn run_session(root: str, config: cfg.config.Config, opts: AppOptions, move 
         print_line("RUN status=alert kind=totp_not_enrolled count=${totp_missing}\n")
     }
 
+    // http_api: valida segredos e abre a porta 127.0.0.1 antes de qualquer tarefa.
+    // Sem canal ligado usando http_api, o bloco presente nao abre porta nenhuma.
+    let http_fd_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1u64)
+    defer http_fd_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+    let http_channels: Vec<HttpApiChannel> = Vec.new()
+    let http_enabled: bool = false
+    let http_port: u16 = 0u16
+    match config.http_api {
+        Option.Some(h) => {
+            match load_http_api_channels(root.clone(), config.clone()) {
+                Result.Ok(list) => if list.len() > 0u64 {
+                    let p16: u16 = h.port.to_u16()
+                    match bind_http_api(p16) {
+                        Result.Ok(fd) => {
+                            match http_fd_ch.try_send(move fd) {
+                                Result.Ok(_) => {
+                                    http_channels = list
+                                    http_enabled = true
+                                    http_port = p16
+                                },
+                                Result.Err(err) => {
+                                    match move err {
+                                        std.sync.SendError.Full { item } => std.sys.Net.close_quiet(move item),
+                                        std.sync.SendError.Closed { item } => std.sys.Net.close_quiet(move item),
+                                    }
+                                    return Result.Err(d_err("http_api_port", "porta ${p16} indisponivel".clone()))
+                                },
+                            }
+                        },
+                        Result.Err(msg) => return Result.Err(d_err("http_api_port", msg)),
+                    }
+                },
+                Result.Err(e) => return Result.Err(d_err(e.code.clone(), e.message.clone())),
+            }
+        },
+        Option.None => (),
+    }
+
     let out_channels: Vec<outbox.ChannelSend> = outbox.config_channels(config.clone(), root.clone())
     let out_opts: outbox.OutboxOptions = outbox.options_for_config(config.clone())
     let out_stats_val: outbox.OutboxStats = outbox.new_stats(out_channels.clone())
@@ -455,7 +493,8 @@ pub fn run_session(root: str, config: cfg.config.Config, opts: AppOptions, move 
             command_folder.recover_channel(cfspec.mb, cfspec.channel)
             ri += 1u64
         }
-        print_line("RUN_OK channels=${plan.sync_ids.len()} command_folder=${n_cf} inbox=${n_inbox}\n")
+        let n_http: u64 = if http_enabled { 1u64 } else { 0u64 }
+        print_line("RUN_OK channels=${plan.sync_ids.len()} command_folder=${n_cf} inbox=${n_inbox} http_api=${n_http}\n")
         scope {
             let watch_task: std.tasks.Task<(), std.tasks.NoError> = fork {
                 let ws: std.tasks.CancelSource = stop_src.share()
@@ -481,6 +520,23 @@ pub fn run_session(root: str, config: cfg.config.Config, opts: AppOptions, move 
                     events.run_events_stats(db_ev, ev_opts.clone(), client, stop, st_ev)
                 }
             }
+            // Tarefa do servidor HTTP local (se configurado e com canal ligado). A porta ja
+            // esta aberta desde antes das tarefas; so atende depois da recuperacao do diario.
+            let http_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            if http_enabled {
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let chs: Vec<HttpApiChannel> = http_channels.clone()
+                    let jr: str = journal_root.clone()
+                    let maxb: u64 = config.limits.command_request_bytes
+                    let port_h: u16 = http_port
+                    match http_fd_ch.try_recv() {
+                        Result.Ok(fd) => serve_http_api(chs, jr, maxb, port_h, move fd, stop),
+                        Result.Err(_) => (),
+                    }
+                }
+                http_tasks.push_linear(move t)
+            }
+
             // Uma tarefa por command_folder e por inbox HTTP; tarefas lineares guardadas em Vec linear.
             let mb_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             let mbi: u64 = 0u64
@@ -530,6 +586,7 @@ pub fn run_session(root: str, config: cfg.config.Config, opts: AppOptions, move 
             let _ = std.tasks.Task.join_ok(move ev_task)
             for t in move mb_tasks { let _ = std.tasks.Task.join_ok(move t) }
             for t in move in_tasks { let _ = std.tasks.Task.join_ok(move t) }
+            for t in move http_tasks { let _ = std.tasks.Task.join_ok(move t) }
         }
         Result.Ok(())
     }
