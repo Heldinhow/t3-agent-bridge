@@ -1,0 +1,507 @@
+// Porte fiel da allowlist e das regras de hellt3w.py (spec secao 3.4): valida e
+// monta o argv da CLI `t3` sem shell, com a mensagem somente no stdin. A validacao
+// e pura; a execucao usa runner.run com caminho absoluto, ambiente minimo (mesma
+// politica de token.env_minimo), cwd neutro, prazo de 560 s e captura limitada.
+// O nucleo nao conhece bot, pessoa ou maquina: "python3 hellt3w.py" e apenas o
+// padrao de argv antigo aceito, nunca executado.
+namespace t3cli
+
+pub const TIMEOUT_MS: u64 = 560_000u64
+pub const MAX_MESSAGE_CHARS: u64 = 20_000u64
+pub const MAX_TITLE_CHARS: u64 = 200u64
+pub const MAX_PATH_CHARS: u64 = 500u64
+pub const USAGE: str = "usage: hellt3w.py start|send|show|list|add-project ..."
+
+@derive(std.Eq, std.Show)
+pub struct Call {
+    pub command: str,
+    pub argv: Vec<str>,
+    pub stdin: Option<str>,
+    pub wait: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Config {
+    pub cli_path: str,
+    pub home: str,
+    pub t3_home: str,
+    pub tmp: str,
+    pub cwd: str,
+    pub timeout_ms: u64 = 560_000u64,
+    pub max_output_bytes: u64 = 200_000u64,
+}
+
+// ---------------------------------------------------------------------
+// Validacao pura
+// ---------------------------------------------------------------------
+
+fn char_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _c in s.chars() { n += 1u64 }
+    n
+}
+
+fn is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8
+}
+
+fn trimmed_empty(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        if !is_ws(b[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn has_nul(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] == 0u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+// Imprimivel: bytes de controle ASCII (incluindo NUL) recusados; UTF-8 valido
+// com bytes >= 0x80 passa, como no porte da mailbox comparado com o original.
+fn printable(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c < 32u8 || c == 127u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn is_alnum(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+}
+
+fn match_identifier(s: str) -> bool {
+    let b: [u8] = s
+    if b.len == 0u64 || char_count(s) > 200u64 { return false }
+    if !is_alnum(b[0]) { return false }
+    let i: u64 = 1u64
+    while i < b.len {
+        let c: u8 = b[i]
+        let ok: bool = is_alnum(c) || c == 58u8 || c == 37u8 || c == 46u8 || c == 95u8 || c == 45u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+// Regra do spec para caminho de projeto/add-project: comeca com "/", imprimivel,
+// ate 500 caracteres. O original era macOS; o porte mantem a mesma regra.
+fn match_absolute_path(s: str) -> bool {
+    if s.len == 0u64 || char_count(s) > MAX_PATH_CHARS { return false }
+    let b: [u8] = s
+    if b[0] != 47u8 { return false }
+    printable(s)
+}
+
+fn match_project(s: str) -> bool {
+    match_identifier(s) || match_absolute_path(s)
+}
+
+fn match_git_ref(s: str) -> bool {
+    let b: [u8] = s
+    if b.len == 0u64 || char_count(s) > 100u64 { return false }
+    if !is_alnum(b[0]) { return false }
+    let i: u64 = 1u64
+    while i < b.len {
+        let c: u8 = b[i]
+        let ok: bool = is_alnum(c) || c == 46u8 || c == 95u8 || c == 47u8 || c == 45u8
+        if !ok { return false }
+        i += 1u64
+    }
+    if s.contains("..") || s.contains("//") { return false }
+    if s.ends_with("/") || s.ends_with(".") || s.ends_with(".lock") { return false }
+    true
+}
+
+fn title_ok(s: str) -> bool {
+    !trimmed_empty(s) && printable(s) && char_count(s) <= MAX_TITLE_CHARS && !s.starts_with("-")
+}
+
+fn message_err(s: str) -> Option<str> {
+    if has_nul(s) { return Option.Some("message is empty or invalid".clone()) }
+    if trimmed_empty(s) { return Option.Some("message is empty or invalid".clone()) }
+    if char_count(s) > MAX_MESSAGE_CHARS { return Option.Some("message is over 20000 characters".clone()) }
+    Option.None
+}
+
+fn opt_take(args: Vec<str>, at: u64, name: str) -> Result<(str, u64), str> {
+    if at >= args.len() { return Result.Err("${name} needs a value") }
+    Result.Ok((args[at].clone(), at + 1u64))
+}
+
+// ---------------------------------------------------------------------
+// build_call: args depois de "hellt3w.py"
+// ---------------------------------------------------------------------
+
+pub fn build_call(args: Vec<str>) -> Result<Call, str> {
+    if args.len() == 0u64 { return Result.Err(USAGE.clone()) }
+    let command: str = args[0].clone()
+    let rest: Vec<str> = Vec.new()
+    let k: u64 = 1u64
+    while k < args.len() {
+        rest.push(args[k].clone())
+        k += 1u64
+    }
+    if command == "start" {
+        if rest.len() < 2u64 { return Result.Err("start needs a project and a message".clone()) }
+        let project: str = rest[0].clone()
+        let message: str = rest[1].clone()
+        if !match_project(project) { return Result.Err("project must be an id or an absolute path".clone()) }
+        match message_err(message.clone()) {
+            Option.Some(e) => return Result.Err(e),
+            Option.None => (),
+        }
+        let tail: Vec<str> = Vec.new()
+        let j: u64 = 2u64
+        while j < rest.len() { tail.push(rest[j].clone()); j += 1u64 }
+        let argv_out: Vec<str> = Vec.new()
+        argv_out.push("thread".clone())
+        argv_out.push("start".clone())
+        argv_out.push(project)
+        argv_out.push("-".clone())
+        let has_title: bool = false
+        let has_worktree: bool = false
+        let has_branch: bool = false
+        let has_wait: bool = false
+        let i: u64 = 0u64
+        while i < tail.len() {
+            let name: str = tail[i].clone()
+            if name == "--title" {
+                if has_title { return Result.Err("--title given twice".clone()) }
+                match opt_take(tail.clone(), i + 1u64, "--title") {
+                    .Err(e) => return Result.Err(e),
+                    .Ok(pair) => {
+                        if !title_ok(pair.0) { return Result.Err("invalid title".clone()) }
+                        argv_out.push("--title".clone())
+                        argv_out.push(pair.0)
+                        has_title = true
+                        i = pair.1
+                    },
+                }
+            } else if name == "--worktree" {
+                if has_worktree { return Result.Err("--worktree given twice".clone()) }
+                match opt_take(tail.clone(), i + 1u64, "--worktree") {
+                    .Err(e) => return Result.Err(e),
+                    .Ok(pair) => {
+                        if !match_git_ref(pair.0) { return Result.Err("invalid git ref".clone()) }
+                        argv_out.push("--worktree".clone())
+                        argv_out.push(pair.0)
+                        has_worktree = true
+                        i = pair.1
+                    },
+                }
+            } else if name == "--branch" {
+                if has_branch { return Result.Err("--branch given twice".clone()) }
+                match opt_take(tail.clone(), i + 1u64, "--branch") {
+                    .Err(e) => return Result.Err(e),
+                    .Ok(pair) => {
+                        if !match_git_ref(pair.0) { return Result.Err("invalid git ref".clone()) }
+                        argv_out.push("--branch".clone())
+                        argv_out.push(pair.0)
+                        has_branch = true
+                        i = pair.1
+                    },
+                }
+            } else if name == "--wait" {
+                if has_wait { return Result.Err("--wait given twice".clone()) }
+                argv_out.push("--wait".clone())
+                has_wait = true
+                i += 1u64
+            } else {
+                return Result.Err("argument not allowed".clone())
+            }
+        }
+        if has_branch && !has_worktree { return Result.Err("--branch needs --worktree".clone()) }
+        argv_out.push("--json".clone())
+        return Result.Ok(Call { command: "start".clone(), argv: argv_out, stdin: Option.Some(message), wait: has_wait })
+    }
+    if command == "send" {
+        if rest.len() < 2u64 { return Result.Err("send needs a thread id and a message".clone()) }
+        let thread: str = rest[0].clone()
+        let message: str = rest[1].clone()
+        if !match_identifier(thread) { return Result.Err("invalid thread id".clone()) }
+        match message_err(message.clone()) {
+            Option.Some(e) => return Result.Err(e),
+            Option.None => (),
+        }
+        let has_wait: bool = false
+        let i: u64 = 2u64
+        while i < rest.len() {
+            let name: str = rest[i].clone()
+            if name != "--wait" { return Result.Err("argument not allowed".clone()) }
+            if has_wait { return Result.Err("--wait given twice".clone()) }
+            has_wait = true
+            i += 1u64
+        }
+        let argv_out: Vec<str> = Vec.new()
+        argv_out.push("thread".clone())
+        argv_out.push("send".clone())
+        argv_out.push(thread)
+        argv_out.push("-".clone())
+        if has_wait { argv_out.push("--wait".clone()) }
+        argv_out.push("--json".clone())
+        return Result.Ok(Call { command: "send".clone(), argv: argv_out, stdin: Option.Some(message), wait: has_wait })
+    }
+    if command == "show" {
+        if rest.len() != 1u64 { return Result.Err("show needs exactly a thread id".clone()) }
+        if !match_identifier(rest[0]) { return Result.Err("invalid thread id".clone()) }
+        let argv_out: Vec<str> = Vec.new()
+        argv_out.push("thread".clone())
+        argv_out.push("show".clone())
+        argv_out.push(rest[0].clone())
+        argv_out.push("--json".clone())
+        return Result.Ok(Call { command: "show".clone(), argv: argv_out, stdin: Option.None, wait: false })
+    }
+    if command == "list" {
+        if rest.len() != 1u64 { return Result.Err("list needs exactly a project".clone()) }
+        if !match_project(rest[0]) { return Result.Err("project must be an id or an absolute path".clone()) }
+        let argv_out: Vec<str> = Vec.new()
+        argv_out.push("thread".clone())
+        argv_out.push("list".clone())
+        argv_out.push("--project".clone())
+        argv_out.push(rest[0].clone())
+        argv_out.push("--json".clone())
+        return Result.Ok(Call { command: "list".clone(), argv: argv_out, stdin: Option.None, wait: false })
+    }
+    if command == "add-project" {
+        if rest.len() == 0u64 || !match_absolute_path(rest[0]) {
+            return Result.Err("add-project needs an absolute path".clone())
+        }
+        let argv_out: Vec<str> = Vec.new()
+        argv_out.push("project".clone())
+        argv_out.push("add".clone())
+        argv_out.push(rest[0].clone())
+        let has_title: bool = false
+        let i: u64 = 1u64
+        while i < rest.len() {
+            let name: str = rest[i].clone()
+            if name != "--title" { return Result.Err("argument not allowed".clone()) }
+            if has_title { return Result.Err("--title given twice".clone()) }
+            match opt_take(rest.clone(), i + 1u64, "--title") {
+                .Err(e) => return Result.Err(e),
+                .Ok(pair) => {
+                    if !title_ok(pair.0) { return Result.Err("invalid title".clone()) }
+                    argv_out.push("--title".clone())
+                    argv_out.push(pair.0)
+                    has_title = true
+                    i = pair.1
+                },
+            }
+        }
+        return Result.Ok(Call { command: "add-project".clone(), argv: argv_out, stdin: Option.None, wait: false })
+    }
+    Result.Err(USAGE.clone())
+}
+
+// Classificacao pura do argv antigo completo da mailbox.
+pub fn classify_argv(argv: Vec<str>) -> mailbox.Classification {
+    if argv.len() >= 2u64 && argv[0] == "python3" && argv[1] == "hellt3w.py" {
+        let args: Vec<str> = Vec.new()
+        let i: u64 = 2u64
+        while i < argv.len() {
+            args.push(argv[i].clone())
+            i += 1u64
+        }
+        match build_call(args) {
+            .Ok(call) => {
+                if call.wait {
+                    return mailbox.Classification.Waiting { forced_timeout_ms: Option.None }
+                }
+                return mailbox.Classification.Quick { forced_timeout_ms: Option.None }
+            },
+            .Err(reason) => return mailbox.Classification.Refused { reason: reason },
+        }
+    }
+    mailbox.Classification.Refused { reason: "command not on the allowlist".clone() }
+}
+
+// ---------------------------------------------------------------------
+// Execucao
+// ---------------------------------------------------------------------
+
+fn lower_ascii(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+fn ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len < suffix.len { return false }
+    let ini: u64 = s.len - suffix.len
+    let i: u64 = 0u64
+    while i < suffix.len {
+        if lower_ascii(s.byte(ini + i)) != lower_ascii(suffix.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn win_abs_path(p: str) -> bool {
+    if p.len < 3u64 { return false }
+    let b: [u8] = p
+    if !is_alnum(b[0]) { return false }
+    if b[1] != 58u8 { return false }
+    b[2] == 92u8 || b[2] == 47u8
+}
+
+fn win_bad_chars(p: str) -> bool {
+    let b: [u8] = p
+    let i: u64 = 2u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c < 32u8 || c == 34u8 || c == 60u8 || c == 62u8 || c == 124u8 || c == 63u8 || c == 42u8 || c == 58u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// Regra por sistema para o executavel configurado em paths.t3_cli.
+pub fn validate_program(path: str) -> Result<(), str> {
+    if has_nul(path) { return Result.Err("program contains NUL".clone()) }
+    if std.os.target() is .Windows {
+        if !win_abs_path(path) { return Result.Err("program must be an absolute Windows path".clone()) }
+        if win_bad_chars(path) { return Result.Err("program path contains invalid characters".clone()) }
+        if ends_with_ci(path, ".cmd") || ends_with_ci(path, ".bat") {
+            return Result.Err("batch scripts (.bat/.cmd) are not allowed; configure a native .exe wrapper".clone())
+        }
+        if !(ends_with_ci(path, ".exe") || ends_with_ci(path, ".com")) {
+            return Result.Err("program must be a native .exe or .com file".clone())
+        }
+        return Result.Ok(())
+    }
+    if path.len == 0u64 || path.byte(0u64) != 47u8 {
+        return Result.Err("program must be an absolute path".clone())
+    }
+    Result.Ok(())
+}
+
+// Mesmo ambiente minimo de token.env_minimo, sem herdar nada do usuario.
+pub fn environment(cfg: Config) -> Vec<str> {
+    let env: Vec<str> = Vec.new()
+    if std.os.target() is .Windows {
+        env.push("HOME=${cfg.home}")
+        env.push("USERPROFILE=${cfg.home}")
+        env.push("APPDATA=${cfg.home}/AppData/Roaming")
+        env.push("LOCALAPPDATA=${cfg.home}/AppData/Local")
+        env.push("TEMP=${cfg.tmp}")
+        env.push("TMP=${cfg.tmp}")
+        env.push("T3CODE_HOME=${cfg.t3_home}")
+        env.push("SystemRoot=C:\\Windows")
+        env.push("windir=C:\\Windows")
+        env.push("SystemDrive=C:")
+        env.push("OS=Windows_NT")
+        env.push("ComSpec=C:\\Windows\\System32\\cmd.exe")
+        env.push("PATHEXT=.COM;.EXE;.BAT;.CMD")
+        env.push("PATH=C:\\Windows\\System32;C:\\Windows")
+        env.push("XDG_CACHE_HOME=${cfg.tmp}/cache")
+        return env
+    }
+    env.push("HOME=${cfg.home}")
+    env.push("T3CODE_HOME=${cfg.t3_home}")
+    env.push("PATH=/usr/bin:/bin")
+    env.push("TMPDIR=${cfg.tmp}")
+    env.push("LANG=C")
+    env
+}
+
+pub fn run_call(call: Call, timeout_ms: u64, cfg: Config) -> mailbox.CommandResult
+    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys } {
+    match validate_program(cfg.cli_path.clone()) {
+        .Err(reason) => return mailbox.CommandResult.Failed { error: "T3CLI_REFUSED: ${reason}" },
+        .Ok(_) => (),
+    }
+    let limit_ms: u64 = if cfg.timeout_ms == 0u64 { TIMEOUT_MS } else { cfg.timeout_ms }
+    let effective_ms: u64 = if timeout_ms == 0u64 {
+        limit_ms
+    } else if timeout_ms < limit_ms {
+        timeout_ms
+    } else {
+        limit_ms
+    }
+    let env: Vec<str> = environment(cfg.clone())
+    let cwd: str = if cfg.cwd.len > 0u64 { cfg.cwd.clone() } else { cfg.tmp.clone() }
+    let stdin_bytes: Option<Vec<u8>> = match call.stdin.clone() {
+        Option.Some(msg) => Option.Some(std.bytes.of_str(msg)),
+        Option.None => Option.None,
+    }
+    let spec: runner.RunSpec = runner.RunSpec {
+        program: cfg.cli_path.clone(),
+        args: call.argv.clone(),
+        env: env,
+        cwd: cwd,
+        stdin: stdin_bytes,
+        timeout_ms: effective_ms,
+        max_output_bytes: cfg.max_output_bytes,
+        kill_grace_ms: 3_000u64,
+    }
+    let r: runner.RunResult = runner.run(spec)
+    match r.failure {
+        Option.Some(f) => match f {
+            runner.RunFailure.Spawn { reason } => mailbox.CommandResult.Failed {
+                error: "T3CLI_NOT_FOUND: ${reason}",
+            },
+            runner.RunFailure.Timeout { timeout_ms } => {
+                let msg: str = runner.error_message(r.clone()) ?? "timeout"
+                mailbox.CommandResult.Ran {
+                    ok: false,
+                    exit_code: r.exit_code,
+                    stdout: r.stdout.clone(),
+                    stderr: r.stderr.clone(),
+                    truncated: r.truncated,
+                    error: Option.Some("T3CLI_TIMEOUT: ${msg}"),
+                }
+            },
+            runner.RunFailure.Cancelled => mailbox.CommandResult.Ran {
+                ok: false,
+                exit_code: r.exit_code,
+                stdout: r.stdout.clone(),
+                stderr: r.stderr.clone(),
+                truncated: r.truncated,
+                error: Option.Some("T3CLI_CANCELLED: cancelled".clone()),
+            },
+        },
+        Option.None => {
+            let ok: bool = match r.exit_code {
+                Option.Some(0i64) => true,
+                _ => false,
+            }
+            mailbox.CommandResult.Ran {
+                ok: ok,
+                exit_code: r.exit_code,
+                stdout: r.stdout.clone(),
+                stderr: r.stderr.clone(),
+                truncated: r.truncated,
+                error: Option.None,
+            }
+        },
+    }
+}
+
+pub fn run_argv(argv: Vec<str>, timeout_ms: u64, cfg: Config) -> mailbox.CommandResult
+    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys } {
+    if argv.len() < 2u64 || argv[0] != "python3" || argv[1] != "hellt3w.py" {
+        return mailbox.CommandResult.Failed { error: "command not on the allowlist".clone() }
+    }
+    let args: Vec<str> = Vec.new()
+    let i: u64 = 2u64
+    while i < argv.len() {
+        args.push(argv[i].clone())
+        i += 1u64
+    }
+    match build_call(args) {
+        .Err(reason) => mailbox.CommandResult.Failed { error: reason },
+        .Ok(call) => run_call(call, timeout_ms, cfg),
+    }
+}

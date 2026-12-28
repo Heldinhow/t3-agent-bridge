@@ -1,0 +1,307 @@
+namespace runner_prova
+
+// Só para as provas (Windows): contagem de handles abertos do próprio processo.
+priv shareable extern service TestWinSys {
+    fn get_current_process() -> u64 = "GetCurrentProcess";
+    fn get_process_handle_count(h_process: u64, mut count: u32) -> i32 = "GetProcessHandleCount";
+}
+
+fn handle_count() -> u64 needs { TestWinSys } {
+    if std.os.target() is .Windows {
+        let c: u32 = 0u32
+        let h: u64 = TestWinSys.get_current_process()
+        if TestWinSys.get_process_handle_count(h, mut c) != 0 {
+            c.to_u64()
+        } else {
+            0u64
+        }
+    } else {
+        0u64
+    }
+}
+
+fn out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+fn arg_val(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag { return Option.Some(args[i + 1u64].clone()) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn arg_u64(args: Vec<str>, flag: str, def: u64) -> u64 {
+    match arg_val(args, flag) {
+        Option.Some(v) => std.num.parse_u64(v) ?? def,
+        Option.None => def,
+    }
+}
+
+fn has_flag(args: Vec<str>, flag: str) -> bool {
+    let i: u64 = 0u64
+    let after_dash: bool = false
+    while i < args.len() {
+        if args[i] == "--" { after_dash = true } else if !after_dash && args[i] == flag { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn json_str(mut o: std.json.ObjectBuilder, k: str, v: str) {
+    o.push(k, std.json.Value.Str { value: v.clone() })
+}
+
+fn json_bool(mut o: std.json.ObjectBuilder, k: str, v: bool) {
+    o.push(k, std.json.Value.Bool { value: v })
+}
+
+fn json_u64(mut o: std.json.ObjectBuilder, k: str, v: u64) {
+    o.push(k, std.json.Value.from_u64(v))
+}
+
+fn failure_tag(r: runner.RunResult) -> str {
+    match r.failure {
+        Option.None => "none".clone(),
+        Option.Some(f) => match f {
+            runner.RunFailure.Spawn { reason } => "spawn:${reason}",
+            runner.RunFailure.Timeout { timeout_ms } => {
+                let s: str = "timeout:"
+                s.push_u64(timeout_ms)
+                s
+            },
+            runner.RunFailure.Cancelled => "cancelled".clone(),
+        },
+    }
+}
+
+fn make_spec(
+    program: str,
+    args: Vec<str>,
+    env: Vec<str>,
+    cwd: str,
+    stdin: Option<Vec<u8>>,
+    timeout_ms: u64,
+    max_output: u64,
+    grace_ms: u64,
+) -> runner.RunSpec {
+    runner.RunSpec {
+        program: program.clone(),
+        args: args.clone(),
+        env: env.clone(),
+        cwd: cwd.clone(),
+        stdin: stdin.clone(),
+        timeout_ms: timeout_ms,
+        max_output_bytes: max_output,
+        kill_grace_ms: grace_ms,
+    }
+}
+
+// Executa uma vez; com cancel_after_ms > 0 roda dentro de um escopo cancelado
+// por uma tarefa temporizada (mesmo mecanismo que a ponte usa ao encerrar).
+fn run_once(spec: runner.RunSpec, cancel_after_ms: u64) -> runner.RunResult
+    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks } {
+    if cancel_after_ms > 0u64 {
+        let ms: u64 = cancel_after_ms
+        scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token()
+            let timer: std.tasks.Task<(), std.tasks.NoError> = fork {
+                std.time.sleep(std.time.millis(ms.to_i64()))
+                tok.cancel()
+            }
+            let res: runner.RunResult = runner.run(spec)
+            let _ = std.tasks.Task.join_ok(move timer)
+            res
+        }
+    } else {
+        runner.run(spec)
+    }
+}
+
+fn corpo() -> u8
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        std.sys.ProcSys, std.tasks.Tasks, TestWinSys,
+    } {
+    try {
+        let args: Vec<str> = std.os.args()
+        if args.len() < 1u64 || args[0] != "run" {
+            out("usage: run --program P [--timeout-ms N] [--max-output N] [--grace-ms N] [--stdin FILE] [--cwd DIR] [--cancel-after-ms N] [--repeat N] [--env K=V]... -- ARGS...\n")?
+            return 2u8
+        }
+        let program: str = arg_val(args.clone(), "--program") ?? ""
+        let timeout_ms: u64 = arg_u64(args.clone(), "--timeout-ms", 120_000u64)
+        let max_output: u64 = arg_u64(args.clone(), "--max-output", 200_000u64)
+        let grace_ms: u64 = arg_u64(args.clone(), "--grace-ms", 3_000u64)
+        let cancel_after_ms: u64 = arg_u64(args.clone(), "--cancel-after-ms", 0u64)
+        let repeat: u64 = arg_u64(args.clone(), "--repeat", 0u64)
+        let cwd: str = arg_val(args.clone(), "--cwd") ?? ""
+        let stdin_file: str = arg_val(args.clone(), "--stdin") ?? ""
+        let stdin_opt: Option<Vec<u8>> = if stdin_file.len() > 0u64 {
+            Option.Some(std.sys.Fs.read(stdin_file)?)
+        } else {
+            Option.None
+        }
+        let nul_program: bool = has_flag(args.clone(), "--program-nul")
+        let nul_arg: bool = has_flag(args.clone(), "--arg-nul")
+        let nul_env: bool = has_flag(args.clone(), "--env-nul")
+        let env: Vec<str> = Vec.new()
+        let child_args: Vec<str> = Vec.new()
+        let i: u64 = 1u64
+        let after_dash: bool = false
+        while i < args.len() {
+            let a: str = args[i].clone()
+            if after_dash {
+                child_args.push(a)
+            } else if a == "--" {
+                after_dash = true
+            } else if a == "--program" || a == "--timeout-ms" || a == "--max-output" || a == "--grace-ms" || a == "--stdin" || a == "--cwd" || a == "--env" || a == "--cancel-after-ms" || a == "--repeat" {
+                if i + 1u64 < args.len() {
+                    if a == "--env" { env.push(args[i + 1u64].clone()) }
+                    i += 1u64
+                }
+            }
+            i += 1u64
+        }
+        // Entradas hostis só para as provas: NUL em programa, argumento ou ambiente.
+        if nul_arg {
+            let bad: str = "arg"
+            bad.push_byte(0u8)
+            bad.push("depois")
+            child_args.push(bad)
+        }
+        if nul_env {
+            let bad: str = "PROVA_NUL=antes"
+            bad.push_byte(0u8)
+            bad.push("depois")
+            env.push(bad)
+        }
+        if has_flag(args.clone(), "--arg-gigante") {
+            let bloco: str = ""
+            let k: u64 = 0u64
+            while k < 100u64 {
+                bloco.push("x")
+                k += 1u64
+            }
+            let g: str = ""
+            k = 0u64
+            while k < 400u64 {
+                g.push(bloco)
+                k += 1u64
+            }
+            child_args.push(g)
+        }
+        let prog: str = if nul_program {
+            let p: str = program.clone()
+            p.push_byte(0u8)
+            p
+        } else {
+            program.clone()
+        }
+        let t0: std.time.Timer = std.time.Timer.start()
+        let repeat_ok_n: u64 = 0u64
+        let repeat_fail_n: u64 = 0u64
+        let handles_before_n: u64 = 0u64
+        let handles_after_n: u64 = 0u64
+        let repeat_dt: u64 = 0u64
+        let r: runner.RunResult = if repeat > 0u64 {
+            // Aquece alocações/handles únicos do runtime antes de medir.
+            for w in 0u64..4u64 {
+                let warm: runner.RunSpec = make_spec(
+                    prog.clone(), child_args.clone(), env.clone(), cwd.clone(),
+                    if w % 2u64 == 0u64 { stdin_opt.clone() } else { Option.None },
+                    timeout_ms, max_output, grace_ms,
+                )
+                let _ = run_once(warm, 0u64)
+            }
+            let h_before: u64 = handle_count()
+            let ok_n: u64 = 0u64
+            let fail_n: u64 = 0u64
+            let last: Option<runner.RunResult> = Option.None
+            for k in 0u64..repeat {
+                let sp: runner.RunSpec = make_spec(
+                    prog.clone(), child_args.clone(), env.clone(), cwd.clone(),
+                    if k % 2u64 == 0u64 { stdin_opt.clone() } else { Option.None },
+                    timeout_ms, max_output, grace_ms,
+                )
+                let rr: runner.RunResult = run_once(sp, 0u64)
+                let good: bool = rr.ok && match rr.exit_code {
+                    Option.Some(c) => c == 0i64,
+                    Option.None => false,
+                }
+                if good { ok_n += 1u64 } else { fail_n += 1u64 }
+                last = Option.Some(rr)
+            }
+            let h_after: u64 = handle_count()
+            let dt: u64 = t0.elapsed_ms()
+            repeat_ok_n = ok_n
+            repeat_fail_n = fail_n
+            handles_before_n = h_before
+            handles_after_n = h_after
+            repeat_dt = dt
+            match move last {
+                Option.Some(v) => v,
+                Option.None => runner.run(make_spec(
+                    prog.clone(), child_args.clone(), env.clone(), cwd.clone(), stdin_opt.clone(),
+                    timeout_ms, max_output, grace_ms,
+                )),
+            }
+        } else {
+            let sp: runner.RunSpec = make_spec(
+                prog.clone(), child_args.clone(), env.clone(), cwd.clone(), stdin_opt.clone(),
+                timeout_ms, max_output, grace_ms,
+            )
+            run_once(sp, cancel_after_ms)
+        }
+        let elapsed: u64 = t0.elapsed_ms()
+        let o = std.json.object()
+        json_bool(mut o, "ok", r.ok)
+        match r.exit_code {
+            Option.Some(c) => o.push("exit_code", std.json.Value.from_i64(c)),
+            Option.None => o.push("exit_code", std.json.Value.Null),
+        }
+        json_bool(mut o, "truncated", r.truncated)
+        json_bool(mut o, "timed_out", r.failure is Option.Some(runner.RunFailure.Timeout { .. }))
+        json_bool(mut o, "cancelled", r.failure is Option.Some(runner.RunFailure.Cancelled))
+        json_str(mut o, "failure", failure_tag(r.clone()))
+        let errmsg: Option<str> = runner.error_message(r.clone())
+        match errmsg {
+            Option.Some(s) => json_str(mut o, "error", s),
+            Option.None => json_str(mut o, "error", ""),
+        }
+        json_u64(mut o, "stdout_len", r.stdout.len())
+        json_u64(mut o, "stderr_len", r.stderr.len())
+        json_u64(mut o, "elapsed_ms", elapsed)
+        json_u64(mut o, "repeat", repeat)
+        json_u64(mut o, "repeat_ok", repeat_ok_n)
+        json_u64(mut o, "repeat_fail", repeat_fail_n)
+        json_u64(mut o, "handles_before", handles_before_n)
+        json_u64(mut o, "handles_after", handles_after_n)
+        json_u64(mut o, "repeat_elapsed_ms", repeat_dt)
+        let hb: [u8] = r.stdout
+        let head: str = if hb.len() > 64u64 { std.text.from_utf8_lossy(hb[0u64..64u64]) } else { r.stdout.clone() }
+        json_str(mut o, "stdout_head", head)
+        out("${o.finish().encode()}\n")?
+        0u8
+    } catch {
+        e => {
+            let _ = std.sys.Stdio.write_out("ERRO main\n") ?? ()
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    provide { std.tasks.PoolTasks, std.sys.ProcSys, TestWinSys } {
+        match runner.adopt_process_tree() {
+            .Ok(_) => corpo(),
+            .Err(why) => {
+                let _ = std.sys.Stdio.write_out("ERROR kind=process_group detail=${why}\n") ?? ()
+                1u8
+            },
+        }
+    }
+}

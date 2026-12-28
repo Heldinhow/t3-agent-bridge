@@ -1,0 +1,8 @@
+Package {
+    name: "events"
+    deps: [
+        Dep { name: "store", source: .Path { path: "../store" }, caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "cfg", source: .Path { path: "../cfg" }, caps: [.Clock, .Fs], allow_ffi: true }
+        Dep { name: "mcp", source: .Path { path: "../mcp" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

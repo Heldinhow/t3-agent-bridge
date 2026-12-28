@@ -1,0 +1,510 @@
+// TOTP RFC 6238 (HMAC-SHA1, 6 digitos, passo 30 s) em Blood puro, sem FFI.
+// SHA-1 e HMAC-SHA1 implementados aqui (std.crypto nao e auditado) e conferidos
+// pelos vetores dos RFC 2202 e 6238 nas provas. Base32 RFC 4648 para o segredo.
+namespace totp
+
+pub const STEP_SECONDS: i64 = 30i64
+pub const WINDOW_STEPS: i64 = 1i64
+pub const DIGITS: u64 = 6u64
+pub const SECRET_BYTES: u64 = 20u64
+pub const MIN_SECRET_BYTES: u64 = 10u64
+pub const MAX_SECRET_BYTES: u64 = 128u64
+pub const MAX_FAILURES: i64 = 5i64
+pub const FAIL_WINDOW_MS: i64 = 900_000i64
+pub const LOCK_MS: i64 = 900_000i64
+
+pub const CODE_REQUIRED: str = "TOTP_REQUIRED"
+pub const CODE_INVALID: str = "TOTP_INVALID"
+pub const CODE_REUSED: str = "TOTP_REUSED"
+pub const CODE_LOCKED: str = "TOTP_LOCKED"
+pub const CODE_NOT_ENROLLED: str = "TOTP_NOT_ENROLLED"
+
+@derive(std.Eq, std.Show)
+pub enum TotpError {
+    InvalidBase32,
+    ShortSecret,
+    InvalidSecret,
+    Missing,
+    Unsafe,
+    Io,
+    Random,
+}
+
+pub fn error_name(e: TotpError) -> str {
+    match e {
+        TotpError.InvalidBase32 => "invalid_base32".clone(),
+        TotpError.ShortSecret => "short_secret".clone(),
+        TotpError.InvalidSecret => "invalid_secret".clone(),
+        TotpError.Missing => "missing".clone(),
+        TotpError.Unsafe => "unsafe".clone(),
+        TotpError.Io => "io".clone(),
+        TotpError.Random => "random".clone(),
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum EnrollmentStatus {
+    Enrolled,
+    Missing,
+    Invalid,
+}
+
+// ---------------------------------------------------------------------------
+// SHA-1 (FIPS 180-4) em Blood puro
+// ---------------------------------------------------------------------------
+
+fn be32(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24u32) | (b[off + 1u64].to_u32() << 16u32) | (b[off + 2u64].to_u32() << 8u32) | b[off + 3u64].to_u32()
+}
+
+@overflow(wrap)
+fn put_be32(mut out: [u8], off: u64, v: u32) {
+    out[off] = ((v >> 24u32) & 0xFFu32).to_u8()
+    out[off + 1u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 2u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 3u64] = (v & 0xFFu32).to_u8()
+}
+
+@overflow(wrap)
+fn sha1_compress(mut h: [u32; 5], block: [u8], off: u64) {
+    let w: [u32; 80] = [0u32; 80]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        w[i] = be32(block, off + i * 4u64)
+        i += 1u64
+    }
+    while i < 80u64 {
+        w[i] = (w[i - 3u64] ^ w[i - 8u64] ^ w[i - 14u64] ^ w[i - 16u64]).rotate_left(1u32)
+        i += 1u64
+    }
+    let a: u32 = h[0]
+    let b: u32 = h[1]
+    let c: u32 = h[2]
+    let d: u32 = h[3]
+    let e: u32 = h[4]
+    let j: u64 = 0u64
+    while j < 80u64 {
+        let f: u32 = 0u32
+        let k: u32 = 0u32
+        if j < 20u64 {
+            f = (b & c) | ((b ^ 0xFFFFFFFFu32) & d)
+            k = 0x5A827999u32
+        } else if j < 40u64 {
+            f = b ^ c ^ d
+            k = 0x6ED9EBA1u32
+        } else if j < 60u64 {
+            f = (b & c) | (b & d) | (c & d)
+            k = 0x8F1BBCDCu32
+        } else {
+            f = b ^ c ^ d
+            k = 0xCA62C1D6u32
+        }
+        let t: u32 = a.rotate_left(5u32) + f + e + k + w[j]
+        e = d
+        d = c
+        c = b.rotate_left(30u32)
+        b = a
+        a = t
+        j += 1u64
+    }
+    h[0] = h[0] + a
+    h[1] = h[1] + b
+    h[2] = h[2] + c
+    h[3] = h[3] + d
+    h[4] = h[4] + e
+}
+
+pub fn sha1(data: [u8]) -> [u8; 20] {
+    let h: [u32; 5] = [0x67452301u32, 0xEFCDAB89u32, 0x98BADCFEu32, 0x10325476u32, 0xC3D2E1F0u32]
+    let n: u64 = data.len
+    let full: u64 = n / 64u64
+    let i: u64 = 0u64
+    while i < full {
+        sha1_compress(mut h, data, i * 64u64)
+        i += 1u64
+    }
+    let rem: u64 = n - full * 64u64
+    let tail: Vec<u8> = Vec.with_capacity(128u64)
+    let r: u64 = 0u64
+    while r < rem {
+        tail.push(data[full * 64u64 + r])
+        r += 1u64
+    }
+    tail.push(0x80u8)
+    while tail.len() % 64u64 != 56u64 {
+        tail.push(0u8)
+    }
+    let bits: u64 = std.u64.saturating_mul(n, 8u64)
+    let sh: u64 = 64u64
+    while sh > 0u64 {
+        sh -= 8u64
+        tail.push(((bits >> sh) & 0xFFu64).to_u8())
+    }
+    let blocks: u64 = tail.len() / 64u64
+    let b: u64 = 0u64
+    let view: [u8] = tail.view_of()
+    while b < blocks {
+        sha1_compress(mut h, view, b * 64u64)
+        b += 1u64
+    }
+    let out: [u8; 20] = [0u8; 20]
+    let k: u64 = 0u64
+    while k < 5u64 {
+        put_be32(mut out, k * 4u64, h[k])
+        k += 1u64
+    }
+    out
+}
+
+pub fn hmac_sha1(key: [u8], data: [u8]) -> [u8; 20] {
+    let k: Vec<u8> = Vec.with_capacity(64u64)
+    if key.len > 64u64 {
+        let kh: [u8; 20] = sha1(key)
+        let i: u64 = 0u64
+        while i < 20u64 { k.push(kh[i]); i += 1u64 }
+    } else {
+        let i: u64 = 0u64
+        while i < key.len { k.push(key[i]); i += 1u64 }
+    }
+    while k.len() < 64u64 { k.push(0u8) }
+    let inner: Vec<u8> = Vec.with_capacity(64u64 + data.len)
+    let outer: Vec<u8> = Vec.with_capacity(64u64 + 20u64)
+    let i: u64 = 0u64
+    while i < 64u64 {
+        inner.push(k[i] ^ 0x36u8)
+        outer.push(k[i] ^ 0x5Cu8)
+        i += 1u64
+    }
+    let d: u64 = 0u64
+    while d < data.len { inner.push(data[d]); d += 1u64 }
+    let ih: [u8; 20] = sha1(inner.view_of())
+    let h: u64 = 0u64
+    while h < 20u64 { outer.push(ih[h]); h += 1u64 }
+    sha1(outer.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Base32 RFC 4648 (com padding; decodificacao aceita tambem sem padding)
+// ---------------------------------------------------------------------------
+
+fn b32_char(v: u8) -> u8 {
+    if v < 26u8 { 65u8 + v } else { 50u8 + (v - 26u8) }
+}
+
+fn b32_val(c: u8) -> i32 {
+    if c >= 65u8 && c <= 90u8 { (c - 65u8).to_i32() }
+    else if c >= 50u8 && c <= 55u8 { (26u8 + (c - 50u8)).to_i32() }
+    else { -1i32 }
+}
+
+pub fn base32_encode(bytes: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity(((bytes.len + 4u64) / 5u64) * 8u64)
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let rem: u64 = bytes.len - i
+        let b0: u64 = bytes[i].to_u64()
+        let b1: u64 = if rem > 1u64 { bytes[i + 1u64].to_u64() } else { 0u64 }
+        let b2: u64 = if rem > 2u64 { bytes[i + 2u64].to_u64() } else { 0u64 }
+        let b3: u64 = if rem > 3u64 { bytes[i + 3u64].to_u64() } else { 0u64 }
+        let b4: u64 = if rem > 4u64 { bytes[i + 4u64].to_u64() } else { 0u64 }
+        let v: u64 = (b0 << 32u64) | (b1 << 24u64) | (b2 << 16u64) | (b3 << 8u64) | b4
+        out.push(b32_char(((v >> 35u64) & 31u64).to_u8()))
+        out.push(b32_char(((v >> 30u64) & 31u64).to_u8()))
+        if rem > 1u64 { out.push(b32_char(((v >> 25u64) & 31u64).to_u8())) } else { out.push(61u8) }
+        if rem > 1u64 { out.push(b32_char(((v >> 20u64) & 31u64).to_u8())) } else { out.push(61u8) }
+        if rem > 2u64 { out.push(b32_char(((v >> 15u64) & 31u64).to_u8())) } else { out.push(61u8) }
+        if rem > 3u64 { out.push(b32_char(((v >> 10u64) & 31u64).to_u8())) } else { out.push(61u8) }
+        if rem > 3u64 { out.push(b32_char(((v >> 5u64) & 31u64).to_u8())) } else { out.push(61u8) }
+        if rem > 4u64 { out.push(b32_char((v & 31u64).to_u8())) } else { out.push(61u8) }
+        i += 5u64
+    }
+    let r: Result<str, std.Malformed> = try { Result<str, std.Malformed>.Ok(std.text.from_utf8_slice(out.view_of())?) } catch { e => Result<str, std.Malformed>.Err(e) }
+    match r {
+        .Ok(s) => s,
+        .Err(_) => "".clone(),
+    }
+}
+
+pub fn base32_decode(s: str) -> Result<Vec<u8>, TotpError> {
+    let b: [u8] = s
+    if b.len == 0u64 { return Result.Ok(Vec.new()) }
+    // padding so no fim, 1..6 '='; sem padding tambem e aceito
+    let mut_end: u64 = b.len
+    let mut_pad: u64 = 0u64
+    while mut_end > 0u64 && b[mut_end - 1u64] == 61u8 {
+        mut_end -= 1u64
+        mut_pad += 1u64
+    }
+    if mut_pad > 6u64 { return Result.Err(TotpError.InvalidBase32) }
+    if mut_pad > 0u64 && b.len % 8u64 != 0u64 { return Result.Err(TotpError.InvalidBase32) }
+    let rem0: u64 = mut_end % 8u64
+    if rem0 == 1u64 || rem0 == 3u64 || rem0 == 6u64 { return Result.Err(TotpError.InvalidBase32) }
+    let out: Vec<u8> = Vec.with_capacity((mut_end * 5u64) / 8u64)
+    let mut_buf: u64 = 0u64
+    let mut_bits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c == 61u8 {
+            if i < mut_end { return Result.Err(TotpError.InvalidBase32) }
+        } else {
+            let v: i32 = b32_val(c)
+            if v < 0i32 { return Result.Err(TotpError.InvalidBase32) }
+            mut_buf = ((mut_buf << 5u64) | v.to_u64()) & 0xFFFFu64
+            mut_bits += 5u64
+            if mut_bits >= 8u64 {
+                mut_bits -= 8u64
+                out.push(((mut_buf >> mut_bits) & 0xFFu64).to_u8())
+            }
+        }
+        i += 1u64
+    }
+    if mut_bits > 0u64 && ((mut_buf & ((1u64 << mut_bits) - 1u64)) != 0u64) {
+        return Result.Err(TotpError.InvalidBase32)
+    }
+    Result.Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Base32 com letras minusculas tambem aceitas na leitura? Nao: RFC 4648 canonico
+// e maiusculo; recusar minusculas evita duas grafias do mesmo segredo.
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// HOTP / TOTP
+// ---------------------------------------------------------------------------
+
+pub fn hotp(secret: [u8], counter: u64) -> str {
+    let msg: [u8; 8] = [0u8; 8]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let shift: u64 = 56u64 - i * 8u64
+        msg[i] = ((counter >> shift) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    let mac: [u8; 20] = hmac_sha1(secret, msg)
+    let off: u64 = (mac[19] & 0x0Fu8).to_u64()
+    let bin: u32 = ((mac[off] & 0x7Fu8).to_u32() << 24u32) | (mac[off + 1u64].to_u32() << 16u32) | (mac[off + 2u64].to_u32() << 8u32) | mac[off + 3u64].to_u32()
+    let code: u32 = bin % 1000000u32
+    let s: str = ""
+    let div: u32 = 100000u32
+    while div >= 1u32 {
+        let d: u32 = (code / div) % 10u32
+        s.push_byte((48u32 + d).to_u8())
+        if div == 1u32 { break }
+        div = div / 10u32
+    }
+    s
+}
+
+pub fn totp_step(unix_s: i64) -> i64 {
+    if unix_s <= 0i64 { 0i64 } else { unix_s / STEP_SECONDS }
+}
+
+pub fn totp_at(secret: [u8], unix_s: i64) -> str {
+    hotp(secret, totp_step(unix_s).to_u64())
+}
+
+pub fn now_unix() -> i64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0i64 } else { ns / 1_000_000_000i64 }
+}
+
+// Compara em tempo constante (mesmo comprimento); qualquer diferenca vira 1.
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    let x: [u8] = a
+    let y: [u8] = b
+    if x.len != y.len { return false }
+    let diff: u64 = 0u64
+    let i: u64 = 0u64
+    while i < x.len {
+        diff = diff | (x[i] ^ y[i]).to_u64()
+        i += 1u64
+    }
+    diff == 0u64
+}
+
+fn valid_code_shape(code: str) -> bool {
+    let b: [u8] = code
+    if b.len != 6u64 { return false }
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] < 48u8 || b[i] > 57u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+// Confere o codigo na janela [passo-atual - window, passo-atual + window] e devolve
+// o passo casado (o menor em ordem crescente). A comparacao e feita para todos os
+// passos da janela, sem sair cedo pelo resultado.
+pub fn verify_step(secret: [u8], code: str, unix_s: i64, window: i64) -> Option<i64> {
+    if !valid_code_shape(code.clone()) { return Option.None }
+    let center: i64 = totp_step(unix_s)
+    let w: i64 = if window < 0i64 { 0i64 } else if window > 10i64 { 10i64 } else { window }
+    let found: Option<i64> = Option.None
+    let k: i64 = 0i64 - w
+    while k <= w {
+        let step: i64 = center + k
+        if step >= 0i64 {
+            let expected: str = hotp(secret, step.to_u64())
+            if constant_time_eq(code.clone(), expected) {
+                if found is Option.None { found = Option.Some(step) }
+            }
+        }
+        k += 1i64
+    }
+    found
+}
+
+pub fn verify(secret_b32: str, code: str, unix_s: i64, window: i64) -> Result<Option<i64>, TotpError> {
+    let canonical: str = match normalize_secret(secret_b32) {
+        Result.Ok(v) => v,
+        Result.Err(e) => return Result.Err(e),
+    }
+    let sec: Vec<u8> = match base32_decode(canonical) {
+        Result.Ok(v) => v,
+        Result.Err(e) => return Result.Err(e),
+    }
+    Result.Ok(verify_step(sec.view_of(), code, unix_s, window))
+}
+
+// ---------------------------------------------------------------------------
+// Segredo local: <root>/secrets/<id>.totp (0600/DACL privada, so base32 + newline)
+// ---------------------------------------------------------------------------
+
+fn channel_ok(s: str) -> bool {
+    if s.len < 1u64 || s.len > 32u64 || s == "external" { return false }
+    let i: u64 = 0u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        let alpha: bool = b >= 97u8 && b <= 122u8
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if i == 0u64 {
+            if !(alpha || digit) { return false }
+        } else {
+            if !(alpha || digit || b == 95u8 || b == 45u8) { return false }
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn secret_rel(channel: str) -> str {
+    "secrets/${channel}.totp"
+}
+
+fn trim_eol(s: str) -> str {
+    let b: [u8] = s
+    let start: u64 = 0u64
+    let end: u64 = b.len
+    while start < end && (b[start] == 10u8 || b[start] == 13u8 || b[start] == 32u8 || b[start] == 9u8) { start += 1u64 }
+    while end > start && (b[end - 1u64] == 10u8 || b[end - 1u64] == 13u8 || b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8) { end -= 1u64 }
+    if start >= end { return "".clone() }
+    let slice: [u8] = b[start..end]
+    std.text.from_utf8_slice(slice) ?? "".clone()
+}
+
+// Aceita segredo base32 (padded ou nao) e devolve a forma canonica com padding.
+pub fn normalize_secret(raw: str) -> Result<str, TotpError> {
+    let cleaned: str = trim_eol(raw)
+    if cleaned.len == 0u64 { return Result.Err(TotpError.InvalidSecret) }
+    let bytes: Vec<u8> = match base32_decode(cleaned.clone()) {
+        Result.Ok(v) => v,
+        Result.Err(e) => return Result.Err(e),
+    }
+    if bytes.len() < MIN_SECRET_BYTES { return Result.Err(TotpError.ShortSecret) }
+    if bytes.len() > MAX_SECRET_BYTES { return Result.Err(TotpError.InvalidSecret) }
+    Result.Ok(base32_encode(bytes.view_of()))
+}
+
+pub fn generate_secret() -> Result<str, TotpError> needs { std.sys.Random } {
+    let raw: Result<Vec<u8>, std.os.Errno> = try {
+        Result.Ok(std.sys.Random.bytes(SECRET_BYTES)?)
+    } catch { e => Result.Err(e) }
+    match raw {
+        Result.Ok(v) => Result.Ok(base32_encode(v.view_of())),
+        Result.Err(_) => Result.Err(TotpError.Random),
+    }
+}
+
+pub fn enroll_with_secret(
+    root: str, channel: str, raw_secret: str,
+) -> Result<str, TotpError>
+    needs { std.os.Libc, std.sys.Clock, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    if !channel_ok(channel) { return Result.Err(TotpError.InvalidSecret) }
+    let canonical: str = match normalize_secret(raw_secret) {
+        Result.Ok(v) => v,
+        Result.Err(e) => return Result.Err(e),
+    }
+    let rel: str = secret_rel(channel)
+    let data: str = "${canonical}\n"
+    let wr: Result<(), cfg.secure_fs.SecureError> = try {
+        cfg.secure_fs.write_secret(root, rel, data)?;
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    match wr {
+        Result.Ok(_) => Result.Ok(canonical),
+        Result.Err(e) => if e.code == "missing" { Result.Err(TotpError.Missing) } else { Result.Err(TotpError.Unsafe) },
+    }
+}
+
+pub fn enroll_random(
+    root: str, channel: str,
+) -> Result<str, TotpError>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Random, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let sec: str = match generate_secret() {
+        Result.Ok(v) => v,
+        Result.Err(e) => return Result.Err(e),
+    }
+    enroll_with_secret(root, channel, sec)
+}
+
+// Le e valida o segredo do canal. None quando o arquivo nao existe (canal sem cadastro).
+pub fn load_secret(
+    root: str, channel: str,
+) -> Result<Option<str>, TotpError>
+    needs { std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    if !channel_ok(channel) { return Result.Err(TotpError.InvalidSecret) }
+    let rel: str = secret_rel(channel)
+    let raw: Result<str, cfg.secure_fs.SecureError> = try {
+        Result.Ok(cfg.secure_fs.read_secret(root, rel, 4096u64)?)
+    } catch { e => Result.Err(e) }
+    match raw {
+        Result.Ok(text) => match normalize_secret(text) {
+            Result.Ok(v) => Result.Ok(Option.Some(v)),
+            Result.Err(e) => Result.Err(e),
+        },
+        Result.Err(e) => if e.code == "missing" { Result.Ok(Option.None) } else if e.code == "too_large" { Result.Err(TotpError.InvalidSecret) } else { Result.Err(TotpError.Unsafe) },
+    }
+}
+
+pub fn enrollment_status(
+    root: str, channel: str,
+) -> EnrollmentStatus
+    needs { std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    match load_secret(root, channel) {
+        Result.Ok(Option.Some(_)) => EnrollmentStatus.Enrolled,
+        Result.Ok(Option.None) => EnrollmentStatus.Missing,
+        Result.Err(_) => EnrollmentStatus.Invalid,
+    }
+}
+
+// Condicao detectavel pela API: canal com autenticador ligado sem cadastro valido.
+pub fn warning_code(
+    root: str, channel: str, authenticator: bool,
+) -> Option<str>
+    needs { std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    if !authenticator { return Option.None }
+    match enrollment_status(root, channel) {
+        EnrollmentStatus.Enrolled => Option.None,
+        EnrollmentStatus.Missing => Option.Some(CODE_NOT_ENROLLED.clone()),
+        EnrollmentStatus.Invalid => Option.Some(CODE_NOT_ENROLLED.clone()),
+    }
+}
+
+pub fn otpauth_uri(issuer: str, account: str, secret_b32: str) -> str {
+    // account/issuer simples (sem espaco/controle) para o cadastro manual
+    let s: str = "otpauth://totp/${issuer}:${account}?secret=${secret_b32}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30"
+    s
+}

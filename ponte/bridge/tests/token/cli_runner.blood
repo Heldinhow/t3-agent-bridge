@@ -1,0 +1,166 @@
+namespace cli_runner
+
+// Executavel nativo de prova: le o arquivo <nome-do-exe>.cfg ao lado do proprio binario,
+// com linhas "prog=...", "arg=..." e "env=CHAVE=VALOR", e executa o programa com os
+// argumentos recebidos depois dos "arg=" prefixados, herdando stdin/stdout/stderr e o
+// ambiente atual acrescido dos "env=". Nao e biblioteca: so existe em tests/token.
+// Serve para rodar a CLI real do T3 (Electron com ELECTRON_RUN_AS_NODE=1) e scripts de
+// teste do Git Bash a partir de um caminho absoluto executavel nativo.
+
+fn chave(s: str) -> str {
+    // ASCII maiusculas -> minusculas, byte a byte
+    let b: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            b.push(c + 32u8)
+        } else {
+            b.push(c)
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+fn pos_igual(s: str) -> u64 {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 61u8 { return i }
+        i += 1u64
+    }
+    s.len()
+}
+
+fn caminho_cfg(exe: str) -> str {
+    if std.text.ends_with(exe, ".exe") || std.text.ends_with(exe, ".EXE") {
+        let base: str = exe[0u64..exe.len() - 4u64].clone()
+        return "${base}.cfg"
+    }
+    "${exe}.cfg"
+}
+
+fn erro(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("cli_runner: ${msg}")
+    127u8
+}
+
+fn main() -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let argv: Vec<str> = std.os.args()
+    let exe: str = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => return erro("nao descobri o proprio caminho"),
+    }
+    let cfg_path: str = caminho_cfg(exe)
+    let texto: str = try {
+        std.sys.Fs.read_text(cfg_path)?
+    } catch {
+        std.sys.IoError { .. } => return erro("nao li ${cfg_path}"),
+        std.Malformed { .. } => return erro("cfg malformado"),
+    }
+    let prog: str = ""
+    let prefixo: Vec<str> = Vec.new()
+    let extras: Vec<str> = Vec.new()
+    let sinal_proprio: u8 = 0u8
+    let linhas: Vec<str> = std.text.split(texto, "\n")
+    let i: u64 = 0u64
+    while i < linhas.len() {
+        let l: str = std.text.trim(linhas[i].clone())
+        if l.len() > 0u64 && l.byte(0u64) != 35u8 {
+            if std.text.starts_with(l, "prog=") {
+                prog = std.text.trim(l[5u64..l.len()].clone())
+            } else if std.text.starts_with(l, "arg=") {
+                prefixo.push(l[4u64..l.len()].clone())
+            } else if std.text.starts_with(l, "env=") {
+                extras.push(l[4u64..l.len()].clone())
+            } else if std.text.starts_with(l, "self_signal=") {
+                let v: u64 = std.num.parse_u64(l[12u64..l.len()].clone()) ?? 0u64
+                if v >= 1u64 && v <= 255u64 { sinal_proprio = v.to_u8() }
+            }
+        }
+        i += 1u64
+    }
+    if sinal_proprio > 0u8 {
+        // Executavel falso que se encerra por sinal (Exit.Signal), sem filho.
+        let _ = try { std.sys.Process.kill(std.sys.Process.pid().to_u64(), sinal_proprio.to_i32())? } catch { _ => () }
+        return 1u8
+    }
+    if prog.len() == 0u64 { return erro("cfg sem prog=") }
+    // ambiente herdado + extras (extras substituem a mesma chave, sem diferenciar caixa)
+    let env: Vec<str> = Vec.new()
+    let atuais: Vec<(str, str)> = std.sys.Env.vars()
+    let j: u64 = 0u64
+    while j < atuais.len() {
+        let k: str = atuais[j].0
+        let v: str = atuais[j].1
+        let substituida: bool = false
+        let e: u64 = 0u64
+        while e < extras.len() {
+            let par: str = extras[e].clone()
+            let igual: u64 = pos_igual(par.clone())
+            if chave(par[0u64..igual].clone()) == chave(k.clone()) {
+                substituida = true
+                break
+            }
+            e += 1u64
+        }
+        if !substituida {
+            env.push("${k}=${v}")
+        }
+        j += 1u64
+    }
+    let e2: u64 = 0u64
+    while e2 < extras.len() {
+        env.push(extras[e2].clone())
+        e2 += 1u64
+    }
+    let cmd: std.sys.Command = std.sys.command(prog)
+    let a: u64 = 0u64
+    while a < prefixo.len() {
+        std.sys.arg(mut cmd, prefixo[a].clone())
+        a += 1u64
+    }
+    let k2: u64 = 0u64
+    while k2 < argv.len() {
+        std.sys.arg(mut cmd, argv[k2].clone())
+        k2 += 1u64
+    }
+    cmd.env = Option.Some(env)
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let filho_opt: Option<std.sys.IoChild> = try {
+        Option.Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("cli_runner: falha ao iniciar ${prog}: ${e}")
+            return 127u8
+        },
+    }
+    let filho: std.sys.IoChild = match filho_opt {
+        .Some(f) => f,
+        .None => return 127u8,
+    }
+    let saida_opt: Option<std.sys.Exit> = try {
+        Option.Some(filho.wait()?)
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("cli_runner: falha ao esperar ${prog}: ${e}")
+            return 126u8
+        },
+    }
+    match saida_opt {
+        .Some(s) => match s {
+            std.sys.Exit.Code { code } => code,
+            std.sys.Exit.Signal { number } => 128u8 + number,
+            _ => 1u8,
+        },
+        .None => 126u8,
+    }
+}

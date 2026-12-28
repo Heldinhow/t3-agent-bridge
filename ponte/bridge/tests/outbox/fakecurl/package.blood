@@ -1,0 +1,9 @@
+Package {
+    name: "outbox_fake_curl"
+    entry: "fake_curl.main"
+    ffi: Ffi { symbols: [] }
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock]
+    deps: [
+        Dep { name: "cfg", source: .Path { path: "../../../lib/cfg" }, caps: [.Clock, .Fs], allow_ffi: true }
+    ]
+}

@@ -1,0 +1,65 @@
+// Runner: executa um programa por caminho absoluto, sem shell, com grupo/job de
+// processos próprio, prazo, limite de saída por stream e ambiente recebido.
+// API pública e tipos ficam aqui; macOS/Linux vivem em posix.blood e o Windows
+// em win.blood, com a lógica pura compartilhada em common.blood.
+namespace runner
+
+@derive(std.Eq, std.Show)
+pub enum RunFailure {
+    Spawn { reason: str },
+    Timeout { timeout_ms: u64 },
+    Cancelled,
+}
+
+@derive(std.Eq, std.Show)
+pub struct RunResult {
+    pub ok: bool,
+    pub exit_code: Option<i64>,
+    pub stdout: str,
+    pub stderr: str,
+    pub truncated: bool,
+    pub failure: Option<RunFailure>,
+}
+
+pub struct RunSpec {
+    pub program: str,
+    pub args: Vec<str>,
+    pub env: Vec<str>,
+    pub cwd: str,
+    pub stdin: Option<Vec<u8>>,
+    pub timeout_ms: u64,
+    pub max_output_bytes: u64 = 200_000u64,
+    pub kill_grace_ms: u64 = 3_000u64,
+}
+
+pub fn error_message(r: RunResult) -> Option<str> {
+    match r.failure {
+        Option.None => Option.None,
+        Option.Some(f) => match f {
+            RunFailure.Spawn { reason } => Option.Some("could not run: ${reason}"),
+            RunFailure.Timeout { timeout_ms } => Option.Some("timeout after ${runner.shared.timeout_text(timeout_ms)}s"),
+            RunFailure.Cancelled => Option.Some("cancelled"),
+        },
+    }
+}
+
+pub fn run(spec: RunSpec) -> RunResult needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys } {
+    if std.os.target() is .Windows {
+        runner.win.run(spec)
+    } else {
+        runner.posix.run(spec)
+    }
+}
+
+// Chame uma unica vez na partida, antes de criar qualquer filho. No Windows cria um
+// Job Object com KILL_ON_JOB_CLOSE, poe o proprio processo nele e mantem o handle aberto
+// (nao herdavel) ate o processo terminar: todo filho nasce dentro do grupo e morre junto
+// com a ponte, mesmo que ela seja encerrada a forca. Nos demais sistemas nao faz nada.
+// Falha ao preparar o grupo devolve o motivo (a ponte nao deve partir).
+pub fn adopt_process_tree() -> Result<(), str> needs { std.sys.ProcSys } {
+    if std.os.target() is .Windows {
+        runner.win.adopt_process_tree_win()
+    } else {
+        Result.Ok(())
+    }
+}

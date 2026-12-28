@@ -1,0 +1,819 @@
+// Entrada por inbox HTTP da VPS (consulta GET ?since=N por cursor): primeira leitura
+// comeca do fim, ancora contra troca/limpeza do arquivo, integridade count == since+len,
+// cursor/ancora duraveis no store, resposta t3.answer admitida pelo arbitro com ref/code
+// e TOTP. HTTPS externo pelo curl (mesma politica de http_out), sem redirect/proxy.
+namespace http_inbox
+
+pub const FIRST_READ_SINCE: i64 = 9_007_199_254_740_991i64
+pub const TOKEN_MAX_BYTES: u64 = 16384u64
+pub const DEFAULT_POLL_S: u64 = 2u64
+
+@derive(std.Eq, std.Show)
+pub struct InboxOptions {
+    pub root: str,
+    pub channel: str,
+    pub url: str,
+    pub max_poll_s: u64 = 2u64,
+    pub max_body: u64 = 1_048_576u64,
+    pub authenticator: bool = true,
+    // Vazios em producao; so testes/daemon preenchem curl e pasta temporaria privada.
+    pub curl_path: str = "",
+    pub tmp_base: str = "",
+    pub connect_timeout_s: u64 = 0u64,
+    pub max_time_s: u64 = 0u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PollReport {
+    pub fetched: bool,
+    pub ok: bool,
+    pub error: str,
+    pub class: str,
+    pub count: i64,
+    pub new_lines: i64,
+    pub answers: i64,
+    pub ignored: i64,
+    pub confirmed: i64,
+    pub already_decided: i64,
+    pub other_outcomes: i64,
+    pub last_code: str,
+    pub initialized: bool,
+    pub reread: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PollLoopStats {
+    pub fetches: u64,
+    pub errors: u64,
+    pub answers: u64,
+    pub confirmed: u64,
+    pub already_decided: u64,
+    pub last_error: str,
+    pub last_class: str,
+}
+
+pub fn empty_report() -> PollReport {
+    PollReport {
+        fetched: false, ok: false, error: "".clone(), class: "idle".clone(), count: 0i64, new_lines: 0i64,
+        answers: 0i64, ignored: 0i64, confirmed: 0i64, already_decided: 0i64, other_outcomes: 0i64,
+        last_code: "".clone(), initialized: false, reread: false,
+    }
+}
+
+pub fn report_error(e: str, class: str) -> PollReport {
+    let r: PollReport = empty_report()
+    r.fetched = true
+    r.ok = false
+    r.error = e.clone()
+    r.class = class.clone()
+    r
+}
+
+fn store_err_name(e: store.StoreError) -> str {
+    match e {
+        store.StoreError.Corrupt => "corrupt".clone(),
+        store.StoreError.SchemaTooNew => "schema_too_new".clone(),
+        store.StoreError.Missing => "missing".clone(),
+        store.StoreError.AlreadyExists => "already_exists".clone(),
+        store.StoreError.InvalidInput => "invalid_input".clone(),
+        store.StoreError.Busy => "busy".clone(),
+        store.StoreError.Full => "full".clone(),
+        store.StoreError.Io => "io".clone(),
+    }
+}
+
+pub fn error_class(name: str) -> str {
+    if name == "http_400" || name == "http_401" || name == "http_403" || name == "secret_missing" || name == "secret_unsafe" || name == "secret_invalid" || name == "secret_too_large" || name == "bad_url" || name == "bad_header" {
+        "pause".clone()
+    } else if name == "count_mismatch" || name == "first_read_not_empty" || name == "bad_response" || name == "too_large" || name == "timeout" || name == "http_5xx" || name == "network" || name == "store_error" || name == "temp_error" {
+        "retry".clone()
+    } else if name.starts_with("http_") {
+        "pause".clone()
+    } else {
+        "retry".clone()
+    }
+}
+
+pub fn options_for_channel(
+    config: cfg.config.Config, channel: cfg.config.Channel, root: str, tmp_base: str,
+) -> Option<InboxOptions> {
+    match channel.input {
+        Option.Some(inp) => if inp.adapter == "http_inbox" {
+            Option.Some(InboxOptions {
+                root: root.clone(),
+                channel: channel.id.clone(),
+                url: inp.url.clone(),
+                max_poll_s: inp.max_poll_s,
+                max_body: config.limits.webhook_body_bytes,
+                authenticator: channel.authenticator,
+                curl_path: "".clone(),
+                tmp_base: tmp_base.clone(),
+                connect_timeout_s: 0u64,
+                max_time_s: 0u64,
+            })
+        } else { Option.None },
+        Option.None => Option.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// token e URL
+// ---------------------------------------------------------------------------
+
+fn trim_eol(s: str) -> str {
+    let b: [u8] = s
+    let start: u64 = 0u64
+    let end: u64 = b.len
+    while start < end && (b[start] == 10u8 || b[start] == 13u8) { start += 1u64 }
+    while end > start && (b[end - 1u64] == 10u8 || b[end - 1u64] == 13u8) { end -= 1u64 }
+    if start >= end { return "".clone() }
+    std.text.from_utf8_slice(b[start..end]) ?? "".clone()
+}
+
+fn token_char_ok(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        || c == 46u8 || c == 95u8 || c == 126u8 || c == 43u8 || c == 47u8 || c == 61u8 || c == 45u8
+}
+
+pub fn validate_token(raw: str) -> Result<str, str> {
+    let t: str = trim_eol(raw)
+    if t.len == 0u64 { return Result.Err("secret_invalid".clone()) }
+    if t.len > TOKEN_MAX_BYTES { return Result.Err("secret_too_large".clone()) }
+    let b: [u8] = t
+    let i: u64 = 0u64
+    while i < b.len {
+        if !token_char_ok(b[i]) { return Result.Err("secret_invalid".clone()) }
+        i += 1u64
+    }
+    Result.Ok(t)
+}
+
+pub fn read_token(root: str, channel: str) -> Result<str, str>
+    needs { std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let rel: str = "secrets/${channel}.input"
+    let raw: Result<str, cfg.secure_fs.SecureError> = try {
+        Result<str, cfg.secure_fs.SecureError>.Ok(cfg.secure_fs.read_secret(root, rel, TOKEN_MAX_BYTES)?)
+    } catch { e => Result<str, cfg.secure_fs.SecureError>.Err(e) }
+    match raw {
+        Result.Ok(txt) => validate_token(txt),
+        Result.Err(e) => {
+            if e.code == "missing" { Result.Err("secret_missing".clone()) }
+            else if e.code == "too_large" { Result.Err("secret_too_large".clone()) }
+            else { Result.Err("secret_unsafe".clone()) }
+        },
+    }
+}
+
+pub fn build_since_url(base: str, since: i64) -> str {
+    let n: i64 = if since < 0i64 { 0i64 } else { since }
+    let s: str = "${n}"
+    let has_q: bool = std.text.contains(base.clone(), "?")
+    if has_q {
+        if std.text.ends_with(base.clone(), "?") || std.text.ends_with(base.clone(), "&") {
+            "${base}since=${s}"
+        } else {
+            "${base}&since=${s}"
+        }
+    } else {
+        "${base}?since=${s}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP GET e parse do contrato {count, messages}
+// ---------------------------------------------------------------------------
+
+struct Page {
+    count: i64,
+    messages: Vec<std.json.Value>,
+}
+
+fn get_json(code: u16, body: str) -> Result<Page, str> {
+    if code < 200u16 || code > 299u16 {
+        if code == 500u16 || (code >= 500u16 && code <= 599u16) { return Result.Err("http_5xx".clone()) }
+        return Result.Err("http_${code}")
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try {
+        Result<std.json.Value, std.json.Bad>.Ok(std.json.Value.parse(body)?)
+    } catch { e => Result<std.json.Value, std.json.Bad>.Err(e) }
+    let root: std.json.Value = match parsed {
+        Result.Ok(v) => v,
+        Result.Err(_) => return Result.Err("bad_response".clone()),
+    }
+    let cnt_v: Option<std.json.Value> = obj_get(root.clone(), "count")
+    let msg_v: Option<std.json.Value> = obj_get(root.clone(), "messages")
+    let count: i64 = match cnt_v {
+        Option.Some(v) => match v.as_i64() {
+            Option.Some(n) => n,
+            Option.None => return Result.Err("bad_response".clone()),
+        },
+        Option.None => return Result.Err("bad_response".clone()),
+    }
+    if count < 0i64 { return Result.Err("bad_response".clone()) }
+    match msg_v {
+        Option.Some(v) => match v {
+            std.json.Value.List { items } => {
+                let msgs: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                let k: u64 = 0u64
+                while k < items.len() {
+                    msgs.push(items.get(k).clone())
+                    k += 1u64
+                }
+                Result.Ok(Page { count: count, messages: msgs })
+            },
+            _ => Result.Err("bad_response".clone()),
+        },
+        Option.None => Result.Err("bad_response".clone()),
+    }
+}
+
+fn fetch_page(token: str, url: str, hopts: http_out.Options) -> Result<Page, str>
+    needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Fs, std.sys.Random, std.sys.Poll } {
+    if !http_out.validate_url(url.clone()) { return Result.Err("bad_url".clone()) }
+    let headers: Vec<http_out.Header> = Vec.with_capacity(1u64)
+    headers.push(http_out.Header { name: "Authorization".clone(), value: "Bearer ${token}" })
+    let gr: http_out.GetResult = http_out.get(http_out.GetRequest { url: url.clone(), headers: headers }, hopts)
+    match gr {
+        http_out.GetResult.Status { code, body } => get_json(code, body),
+        http_out.GetResult.Failed { reason } => {
+            if reason == "timeout" { Result.Err("timeout".clone()) }
+            else if reason == "too_large" { Result.Err("too_large".clone()) }
+            else if reason == "bad_url" { Result.Err("bad_url".clone()) }
+            else if reason == "bad_header" { Result.Err("bad_header".clone()) }
+            else if reason == "temp_error" || reason == "spawn" || reason == "cancelled" { Result.Err("temp_error".clone()) }
+            else { Result.Err("network".clone()) }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers e identidade da linha
+// ---------------------------------------------------------------------------
+
+fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0u64
+            while i < n {
+                if keys.get(i) == key { return Option.Some(values.get(i).clone()) }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+fn obj_has(v: std.json.Value, key: str) -> bool {
+    obj_get(v, key) is Option.Some(_)
+}
+
+fn sha256_hex_str(s: str) -> str {
+    let b: [u8] = s
+    let d: [u8; 32] = std.crypto.sha256(b)
+    std.enc.hex_32(d)
+}
+
+struct LineInfo {
+    valid_message: bool,
+    identity: str,
+    payload_hash: str,
+    received_at: str,
+    payload: Option<std.json.Value>,
+}
+
+fn line_info(index: i64, item: std.json.Value) -> LineInfo {
+    let is_obj: bool = item is std.json.Value.Object { .. }
+    let has_payload: bool = if is_obj { obj_has(item.clone(), "payload") } else { false }
+    let ra_opt: Option<std.json.Value> = if is_obj { obj_get(item.clone(), "received_at") } else { Option.None }
+    let ra_str: Option<str> = match ra_opt {
+        Option.Some(v) => match v {
+            std.json.Value.Str { value } => Option.Some(value.clone()),
+            _ => Option.None,
+        },
+        Option.None => Option.None,
+    }
+    match ra_str {
+        Option.Some(ra) => if has_payload {
+            let payload: std.json.Value = obj_get(item.clone(), "payload") ?? std.json.Value.Null
+            let pj: str = std.json.encode(payload.clone())
+            let ph: str = sha256_hex_str(pj)
+            LineInfo {
+                valid_message: true,
+                identity: "${index}|${ra}|${ph}",
+                payload_hash: ph,
+                received_at: ra,
+                payload: Option.Some(payload),
+            }
+        } else {
+            let raw: str = std.json.encode(item.clone())
+            let h: str = sha256_hex_str(raw)
+            LineInfo { valid_message: false, identity: "${index}||${h}", payload_hash: h, received_at: "".clone(), payload: Option.None }
+        },
+        Option.None => {
+            let raw: str = match item {
+                std.json.Value.Str { value } => value.clone(),
+                _ => std.json.encode(item.clone()),
+            }
+            let h: str = sha256_hex_str(raw)
+            LineInfo { valid_message: false, identity: "${index}||${h}", payload_hash: h, received_at: "".clone(), payload: Option.None }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// store sob mutex
+// ---------------------------------------------------------------------------
+
+fn db_inbox_get(db: view std.sync.Shared<std.sync.Mutex<store.Store>>, channel: str) -> Result<Option<store.InboxState>, store.StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex<store.Store, Result<Option<store.InboxState>, store.StoreError>>(db, |mut st: store.Store| -> Result<Option<store.InboxState>, store.StoreError> {
+        let r: Result<Option<store.InboxState>, store.StoreError> = try {
+            Result.Ok(store.inbox_get(mut st, channel.clone())?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+}
+
+fn db_inbox_set(db: view std.sync.Shared<std.sync.Mutex<store.Store>>, channel: str, curso: i64, ultimo: i64, ancora: str, now: i64) -> Result<(), store.StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex<store.Store, Result<(), store.StoreError>>(db, |mut st: store.Store| -> Result<(), store.StoreError> {
+        let r: Result<(), store.StoreError> = try {
+            store.inbox_set(mut st, channel.clone(), curso, ultimo, ancora.clone(), now)?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        r
+    })
+}
+
+fn db_ref_info(db: view std.sync.Shared<std.sync.Mutex<store.Store>>, channel: str, code: str, now: i64) -> Result<store.RefLookupInfo, store.StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex<store.Store, Result<store.RefLookupInfo, store.StoreError>>(db, |mut st: store.Store| -> Result<store.RefLookupInfo, store.StoreError> {
+        let r: Result<store.RefLookupInfo, store.StoreError> = try {
+            Result.Ok(store.lookup_ref_info(mut st, channel.clone(), code.clone(), now)?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+}
+
+fn db_duplicate(db: view std.sync.Shared<std.sync.Mutex<store.Store>>, channel: str, answer_id: str) -> Result<bool, store.StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex<store.Store, Result<bool, store.StoreError>>(db, |mut st: store.Store| -> Result<bool, store.StoreError> {
+        let r: Result<bool, store.StoreError> = try {
+            let dup: Option<store.ClaimResult> = store.lookup_duplicate_answer(mut st, channel.clone(), answer_id.clone())?
+            Result.Ok(dup is Option.Some(_))
+        } catch { e => Result.Err(e) }
+        r
+    })
+}
+
+pub fn should_poll(db: view std.sync.Shared<std.sync.Mutex<store.Store>>, channel: str, now: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<bool, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<bool, store.StoreError>>(db, |mut st: store.Store| -> Result<bool, store.StoreError> {
+        let r: Result<bool, store.StoreError> = try {
+            Result.Ok(store.has_delivered_open_request(mut st, channel.clone(), now)?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+    match res {
+        Result.Ok(v) => v,
+        Result.Err(_) => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// admissao de uma linha de resposta
+// ---------------------------------------------------------------------------
+
+struct AnswerParse {
+    decision: str,
+    ref_id: str,
+    code: str,
+    totp: Option<str>,
+}
+
+fn parse_answer_payload(payload: std.json.Value) -> Option<AnswerParse> {
+    let typ: Option<std.json.Value> = obj_get(payload.clone(), "type")
+    match typ {
+        Option.Some(v) => match v {
+            std.json.Value.Str { value } => if value != "t3.answer" { return Option.None },
+            _ => return Option.None,
+        },
+        Option.None => return Option.None,
+    }
+    let decision: str = match obj_get(payload.clone(), "decision") {
+        Option.Some(v) => match v {
+            std.json.Value.Str { value } => value.clone(),
+            _ => return Option.None,
+        },
+        Option.None => return Option.None,
+    }
+    if !(decision == "approve" || decision == "deny") { return Option.None }
+    let ref_id: str = match obj_get(payload.clone(), "ref") {
+        Option.Some(v) => match v {
+            std.json.Value.Str { value } => value.clone(),
+            _ => return Option.None,
+        },
+        Option.None => return Option.None,
+    }
+    let code: str = match obj_get(payload.clone(), "code") {
+        Option.Some(v) => match v {
+            std.json.Value.Str { value } => value.clone(),
+            _ => return Option.None,
+        },
+        Option.None => return Option.None,
+    }
+    if !safe_field(ref_id.clone()) || !safe_field(code.clone()) { return Option.None }
+    let totp_opt: Option<str> = match obj_get(payload.clone(), "totp") {
+        Option.Some(v) => match v {
+            std.json.Value.Str { value } => Option.Some(value.clone()),
+            std.json.Value.Null => Option.None,
+            _ => return Option.None,
+        },
+        Option.None => Option.None,
+    }
+    Option.Some(AnswerParse { decision: decision, ref_id: ref_id, code: code, totp: totp_opt })
+}
+
+fn safe_field(s: str) -> bool {
+    if s.len == 0u64 || s.len > 128u64 { return false }
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] < 33u8 || b[i] > 126u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn admit_line(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: InboxOptions,
+    secret_opt: Option<str>,
+    arb_opts: arbiter.ArbiterOptions,
+    stop: std.tasks.CancelToken,
+    index: i64,
+    info: LineInfo,
+    mut rep: PollReport,
+) -> Result<(), store.StoreError>
+    needs {
+        mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs,
+        std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
+    } {
+    if !info.valid_message { rep.ignored += 1i64; return Result.Ok(()) }
+    let payload: std.json.Value = match info.payload.clone() { Option.Some(v) => v, Option.None => { rep.ignored += 1i64; return Result.Ok(()) } }
+    let parsed: Option<AnswerParse> = parse_answer_payload(payload)
+    match parsed {
+        Option.None => {
+            rep.ignored += 1i64
+            return Result.Ok(())
+        },
+        Option.Some(a) => {
+            rep.answers += 1i64
+            let answer_id: str = "inbox:${index}:${info.payload_hash}"
+            let now: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+            let rinfo: store.RefLookupInfo = db_ref_info(db, opts.channel.clone(), a.code.clone(), now)?
+            let request_id: str = match rinfo {
+                store.RefLookupInfo.NotFound => {
+                    rep.ignored += 1i64
+                    rep.answers -= 1i64
+                    return Result.Ok(())
+                },
+                store.RefLookupInfo.Found { request_id } => request_id,
+                store.RefLookupInfo.Used { request_id } => {
+                    // Duplicata da mesma linha ainda devolve o mesmo desfecho; ref usada
+                    // sem resposta registrada e ignorada.
+                    let is_dup: bool = db_duplicate(db, opts.channel.clone(), answer_id.clone())?
+                    if !is_dup {
+                        rep.ignored += 1i64
+                        rep.answers -= 1i64
+                        return Result.Ok(())
+                    }
+                    request_id
+                },
+                store.RefLookupInfo.Expired { request_id } => {
+                    let is_dup: bool = db_duplicate(db, opts.channel.clone(), answer_id.clone())?
+                    if !is_dup {
+                        rep.ignored += 1i64
+                        rep.answers -= 1i64
+                        return Result.Ok(())
+                    }
+                    request_id
+                },
+            }
+            let expected_ref: str = store.ref_for(opts.channel.clone(), request_id.clone())
+            if !totp.constant_time_eq(a.ref_id.clone(), expected_ref) {
+                rep.ignored += 1i64
+                rep.answers -= 1i64
+                return Result.Ok(())
+            }
+            let used_secret: Option<str> = if opts.authenticator && a.decision == "approve" { secret_opt.clone() } else { Option.None }
+            let call: arbiter.ApprovalCall = arbiter.ApprovalCall {
+                channel: opts.channel.clone(),
+                request_id: request_id,
+                response: a.decision.clone(),
+                user_approved: true,
+                answer_id: answer_id,
+                code: Option.Some(a.code.clone()),
+                ref_id: Option.Some(a.ref_id.clone()),
+                totp: a.totp.clone(),
+                totp_required: opts.authenticator,
+                totp_secret: used_secret,
+            }
+            let res: arbiter.AnswerResult = arbiter.answer_approval(db, arb_opts.clone(), call, stop)
+            match res.code {
+                Option.Some(c) => rep.last_code = c.clone(),
+                Option.None => rep.last_code = "".clone(),
+            }
+            if res.outcome == "confirmed" {
+                rep.confirmed += 1i64
+            } else if res.outcome == "already_decided" {
+                rep.already_decided += 1i64
+            } else {
+                rep.other_outcomes += 1i64
+            }
+            match res.code {
+                Option.Some(c) => if c == "STORE_ERROR" { return Result.Err(store.StoreError.Io) },
+                Option.None => (),
+            }
+            Result.Ok(())
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// poll_once: uma consulta (se ha pedido aberto entregue ao canal) e processa o lote
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+pub struct PollCredentials {
+    pub token: str,
+    pub totp_secret: Option<str>,
+}
+
+// Le token e (se o canal exige autenticador) o segredo TOTP cadastrado. Precisa
+// rodar fora de tarefa paralela (std.Unsafe exigido por secure_fs).
+pub fn prepare_credentials(opts: InboxOptions) -> Result<PollCredentials, str>
+    needs { std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let token: str = match read_token(opts.root.clone(), opts.channel.clone()) {
+        Result.Ok(v) => v,
+        Result.Err(e) => return Result.Err(e),
+    }
+    let secret_opt: Option<str> = Option.None
+    if opts.authenticator {
+        match totp.load_secret(opts.root.clone(), opts.channel.clone()) {
+            Result.Ok(Option.Some(s)) => secret_opt = Option.Some(s),
+            _ => (),
+        }
+    }
+    Result.Ok(PollCredentials { token: token, totp_secret: secret_opt })
+}
+
+fn poll_with_credentials(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: InboxOptions,
+    cred: PollCredentials,
+    arb_opts: arbiter.ArbiterOptions,
+    stop: std.tasks.CancelToken,
+) -> PollReport
+    needs {
+        mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs,
+        std.sys.Process, std.sys.ProcSys, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
+    } {
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let token: str = cred.token.clone()
+    let secret_opt: Option<str> = cred.totp_secret.clone()
+    let poll_s: u64 = if opts.max_poll_s < 1u64 { 1u64 } else { opts.max_poll_s }
+    let cap_s: u64 = if poll_s < 10u64 { poll_s } else { 10u64 }
+    let conn_s: u64 = if opts.connect_timeout_s == 0u64 { cap_s } else if opts.connect_timeout_s < cap_s { opts.connect_timeout_s } else { cap_s }
+    let total_s: u64 = if opts.max_time_s == 0u64 { cap_s } else if opts.max_time_s < cap_s { opts.max_time_s } else { cap_s }
+    let hopts: http_out.Options = http_out.Options {
+        curl_path: opts.curl_path.clone(),
+        tmp_base: opts.tmp_base.clone(),
+        connect_timeout_s: conn_s,
+        max_time_s: total_s,
+        max_body: opts.max_body,
+    }
+    let state_opt: Option<store.InboxState> = match db_inbox_get(db, opts.channel.clone()) {
+        Result.Ok(v) => v,
+        Result.Err(e) => return report_error("store_error".clone(), "retry"),
+    }
+    match state_opt {
+        Option.None => {
+            let url0: str = build_since_url(opts.url.clone(), FIRST_READ_SINCE)
+            let page0: Page = match fetch_page(token.clone(), url0, hopts.clone()) {
+                Result.Ok(p) => p,
+                Result.Err(e) => return report_error(e.clone(), error_class(e)),
+            };
+            if page0.messages.len() != 0u64 {
+                return report_error("first_read_not_empty".clone(), "retry")
+            }
+            match db_inbox_set(db, opts.channel.clone(), page0.count, -1i64, "".clone(), now) {
+                Result.Ok(_) => (),
+                Result.Err(e) => return report_error("store_error".clone(), "retry"),
+            }
+            let rep: PollReport = empty_report()
+            rep.fetched = true
+            rep.ok = true
+            rep.class = "ok".clone()
+            rep.count = page0.count
+            rep.initialized = true
+            return rep
+        },
+        Option.Some(prev) => {
+            let mut_rep: PollReport = empty_report()
+            mut_rep.fetched = true
+            let anchor_query: bool = prev.ultimo_indice >= 0i64
+            let since: i64 = if anchor_query { prev.ultimo_indice } else { prev.curso }
+            let url1: str = build_since_url(opts.url.clone(), since)
+            let pg: Page = match fetch_page(token.clone(), url1.clone(), hopts.clone()) {
+                Result.Ok(p) => p,
+                Result.Err(e) => return report_error(e.clone(), error_class(e)),
+            };
+            // Lote divergente: descarta e consulta de novo uma vez com o mesmo since.
+            let menor0: bool = pg.count < prev.curso || (anchor_query && pg.count <= prev.ultimo_indice)
+            let page: Page = if !menor0 && since + pg.messages.len().to_i64() != pg.count {
+                match fetch_page(token.clone(), url1.clone(), hopts.clone()) {
+                    Result.Ok(p) => p,
+                    Result.Err(e) => return report_error(e.clone(), error_class(e)),
+                }
+            } else { pg };
+            let mut_reread: bool = false
+            let mut_batch: Vec<std.json.Value> = Vec.new()
+            let mut_start: i64 = 0i64
+            let mut_count: i64 = page.count
+            if page.count < prev.curso || (anchor_query && page.count <= prev.ultimo_indice) {
+                mut_reread = true
+            } else {
+                let expect: i64 = since + page.messages.len().to_i64()
+                if expect != page.count {
+                    return report_error("count_mismatch".clone(), "retry")
+                }
+                if anchor_query {
+                    if page.messages.len() == 0u64 {
+                        return report_error("count_mismatch".clone(), "retry")
+                    }
+                    let first: std.json.Value = page.messages.get(0u64) ?? std.json.Value.Null
+                    let f_info: LineInfo = line_info(prev.ultimo_indice, first)
+                    if f_info.identity != prev.ancora {
+                        mut_reread = true
+                    } else {
+                        mut_start = prev.ultimo_indice + 1i64
+                        let i: u64 = 1u64
+                        while i < page.messages.len() {
+                            mut_batch.push(page.messages.get(i) ?? std.json.Value.Null)
+                            i += 1u64
+                        }
+                    }
+                } else {
+                    mut_start = since
+                    let i: u64 = 0u64
+                    while i < page.messages.len() {
+                        mut_batch.push(page.messages.get(i) ?? std.json.Value.Null)
+                        i += 1u64
+                    }
+                }
+            }
+            if mut_reread {
+                let url0: str = build_since_url(opts.url.clone(), 0i64)
+                let pg0: Page = match fetch_page(token.clone(), url0.clone(), hopts.clone()) {
+                    Result.Ok(p) => p,
+                    Result.Err(e) => return report_error(e.clone(), error_class(e)),
+                };
+                let page0: Page = if pg0.messages.len().to_i64() != pg0.count {
+                    match fetch_page(token.clone(), url0.clone(), hopts.clone()) {
+                        Result.Ok(p) => p,
+                        Result.Err(e) => return report_error(e.clone(), error_class(e)),
+                    }
+                } else { pg0 };
+                if page0.messages.len().to_i64() != page0.count {
+                    return report_error("count_mismatch".clone(), "retry")
+                }
+                mut_count = page0.count
+                mut_start = 0i64
+                mut_batch = Vec.with_capacity(page0.messages.len())
+                let j: u64 = 0u64
+                while j < page0.messages.len() {
+                    mut_batch.push(page0.messages.get(j) ?? std.json.Value.Null)
+                    j += 1u64
+                }
+                mut_rep.reread = true
+            }
+            mut_rep.count = mut_count
+            let n_batch: u64 = mut_batch.len()
+            mut_rep.new_lines = n_batch.to_i64()
+            let mut_last: i64 = if mut_reread { -1i64 } else { prev.ultimo_indice }
+            let mut_anchor: str = if mut_reread { "".clone() } else { prev.ancora.clone() }
+            let i: u64 = 0u64
+            while i < n_batch {
+                let idx: i64 = mut_start + i.to_i64()
+                let item: std.json.Value = mut_batch.get(i) ?? std.json.Value.Null
+                let info: LineInfo = line_info(idx, item)
+                match admit_line(db, opts.clone(), secret_opt.clone(), arb_opts.clone(), stop, idx, info, mut mut_rep) {
+                    Result.Ok(_) => (),
+                    Result.Err(e) => return report_error("store_error".clone(), "retry"),
+                }
+                let info2: LineInfo = line_info(idx, mut_batch.get(i) ?? std.json.Value.Null)
+                mut_last = idx
+                mut_anchor = info2.identity.clone()
+                i += 1u64
+            }
+            if n_batch > 0u64 || mut_reread {
+                match db_inbox_set(db, opts.channel.clone(), mut_count, mut_last, mut_anchor, now) {
+                    Result.Ok(_) => (),
+                    Result.Err(_) => return report_error("store_error".clone(), "retry"),
+                }
+            }
+            mut_rep.ok = true
+            mut_rep.class = "ok".clone()
+            mut_rep
+        },
+    }
+}
+
+// Versao que recebe token/segredo ja lidos (pode rodar em tarefa paralela).
+pub fn poll_once_prepared(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: InboxOptions,
+    token: str,
+    totp_secret: Option<str>,
+    arb_opts: arbiter.ArbiterOptions,
+    stop: std.tasks.CancelToken,
+) -> PollReport
+    needs {
+        mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs,
+        std.sys.Process, std.sys.ProcSys, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
+    } {
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    if !should_poll(db, opts.channel.clone(), now) {
+        let r: PollReport = empty_report()
+        r.class = "idle".clone()
+        r.ok = true
+        return r
+    }
+    poll_with_credentials(db, opts, PollCredentials { token: token.clone(), totp_secret: totp_secret.clone() }, arb_opts, stop)
+}
+
+pub fn poll_once(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: InboxOptions,
+    arb_opts: arbiter.ArbiterOptions,
+    stop: std.tasks.CancelToken,
+) -> PollReport
+    needs {
+        mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs,
+        std.sys.Process, std.sys.ProcSys, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks,
+        std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+    } {
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    if !should_poll(db, opts.channel.clone(), now) {
+        let r: PollReport = empty_report()
+        r.class = "idle".clone()
+        r.ok = true
+        return r
+    }
+    let cred: PollCredentials = match prepare_credentials(opts.clone()) {
+        Result.Ok(v) => v,
+        Result.Err(e) => return report_error(e.clone(), error_class(e)),
+    }
+    poll_with_credentials(db, opts, cred, arb_opts, stop)
+}
+
+// Laco de polling: so consulta enquanto ha pedido aberto entregue ao canal, a cada
+// max_poll_s; sem pedido nao ha trafego HTTP.
+pub fn run_poll_loop(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: InboxOptions,
+    arb_opts: arbiter.ArbiterOptions,
+    stop: std.tasks.CancelToken,
+) -> PollLoopStats
+    needs {
+        mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs,
+        std.sys.Process, std.sys.ProcSys, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks,
+        std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+    } {
+    let stats: PollLoopStats = PollLoopStats {
+        fetches: 0u64, errors: 0u64, answers: 0u64, confirmed: 0u64, already_decided: 0u64,
+        last_error: "".clone(), last_class: "".clone(),
+    }
+    let poll_s: u64 = if opts.max_poll_s < 1u64 { 1u64 } else { opts.max_poll_s }
+    let interval_ms: i64 = poll_s.to_i64() * 1000i64
+    let mut_last_poll: i64 = 0i64
+    while !stop.is_cancelled() {
+        let now: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+        let due: bool = mut_last_poll == 0i64 || now - mut_last_poll >= interval_ms
+        if due && should_poll(db, opts.channel.clone(), now) {
+            mut_last_poll = now
+            let rep: PollReport = poll_once(db, opts.clone(), arb_opts.clone(), stop)
+            if rep.fetched {
+                stats.fetches += 1u64
+                if !rep.ok {
+                    stats.errors += 1u64
+                    stats.last_error = rep.error.clone()
+                    stats.last_class = rep.class.clone()
+                }
+            }
+            if rep.answers > 0i64 { stats.answers += rep.answers.to_u64() }
+            if rep.confirmed > 0i64 { stats.confirmed += rep.confirmed.to_u64() }
+            if rep.already_decided > 0i64 { stats.already_decided += rep.already_decided.to_u64() }
+        }
+        if stop.wait_timeout(25_000_000u64) { break }
+    }
+    stats
+}

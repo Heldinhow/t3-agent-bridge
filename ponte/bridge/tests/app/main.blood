@@ -1,0 +1,425 @@
+namespace appteste
+
+// Programa de teste da base: mesmo ciclo de vida do app, com falhas/pausas por camada.
+
+struct Cli {
+    command: str,
+    root: str,
+    opts: app.AppOptions,
+    fault: SaveFault,
+    pause: PauseSpec,
+    hold_ms: u64,
+    since_ms: i64,
+}
+
+fn erro(kind: str, detail: str) -> app.AppError {
+    app.AppError { kind: kind.clone(), detail: detail.clone() }
+}
+
+fn val_arg(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i + 1u64 < n {
+        if args[i] == flag { return Option.Some(args[i + 1u64].clone()) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn u64_arg(args: Vec<str>, flag: str, fallback: u64) -> u64 {
+    match val_arg(args, flag) {
+        .Some(v) => std.num.parse_u64(v) ?? fallback,
+        .None => fallback,
+    }
+}
+
+fn str_or(args: Vec<str>, flag: str, fallback: str) -> str {
+    match val_arg(args, flag) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+fn parse_fault(s: str) -> Result<SaveFault, app.AppError> {
+    if s == "" || s == "none" { Result.Ok(SaveFault.None) }
+    else if s == "not-written" { Result.Ok(SaveFault.NotWritten) }
+    else if s == "written-then-error" { Result.Ok(SaveFault.WrittenThenError) }
+    else if s == "unreadable" { Result.Ok(SaveFault.Unreadable) }
+    else { Result.Err(erro("usage", "save-fault invalido")) }
+}
+
+fn parse_pause(s: str) -> Result<PauseStage, app.AppError> {
+    if s == "" || s == "none" { Result.Ok(PauseStage.None) }
+    else if s == "before-issue" { Result.Ok(PauseStage.BeforeIssue) }
+    else if s == "after-issue" { Result.Ok(PauseStage.AfterIssue) }
+    else if s == "after-commit" { Result.Ok(PauseStage.AfterCommit) }
+    else if s == "before-revoke" { Result.Ok(PauseStage.BeforeRevoke) }
+    else { Result.Err(erro("usage", "pause invalido")) }
+}
+
+fn parse_cli(args: Vec<str>) -> Result<Cli, app.AppError> {
+    if args.len() < 2u64 {
+        return Result.Err(erro("usage", "use: <create|start|hold|login-mcp|issue-operate|renew-mcp|renew-operate|verify-stored|observe|report|run> <root> [flags]"))
+    }
+    let command: str = args[0].clone()
+    let root: str = args[1].clone()
+    if command != "create" && command != "start" && command != "hold" && command != "login-mcp"
+        && command != "issue-operate" && command != "renew-mcp" && command != "renew-operate" && command != "verify-stored"
+        && command != "observe" && command != "report" && command != "run" {
+        return Result.Err(erro("usage", "comando desconhecido"))
+    }
+    let fault_res: Result<SaveFault, app.AppError> = parse_fault(str_or(args.clone(), "--save-fault", ""))
+    let fault: SaveFault = match fault_res {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let pause_res: Result<PauseStage, app.AppError> = parse_pause(str_or(args.clone(), "--pause", ""))
+    let stage: PauseStage = match pause_res {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let since_ms: i64 = 0i64
+    if command == "report" {
+        match val_arg(args.clone(), "--since") {
+            .Some(v) => match app.parse_iso_ms(v) {
+                .Some(ms) => since_ms = ms,
+                .None => return Result.Err(erro("usage", "--since invalido (use ISO UTC AAAA-MM-DDTHH:MM:SSZ)")),
+            },
+            .None => return Result.Err(erro("usage", "--since obrigatorio (use ISO UTC AAAA-MM-DDTHH:MM:SSZ)")),
+        }
+    }
+    let opts: app.AppOptions = app.AppOptions {
+        home: str_or(args.clone(), "--home", ""),
+        t3_home: str_or(args.clone(), "--t3-home", ""),
+        tmp: str_or(args.clone(), "--tmp", ""),
+        prazo_ms: u64_arg(args.clone(), "--prazo-ms", 30_000u64),
+        mcp_timeout_ms: u64_arg(args.clone(), "--timeout-ms", 300_000u64),
+        name: str_or(args.clone(), "--name", ""),
+        report_ms: u64_arg(args.clone(), "--report-ms", 60_000u64),
+        cleanup_ms: u64_arg(args.clone(), "--cleanup-ms", 86_400_000u64),
+        event_reconcile_ms: u64_arg(args.clone(), "--reconcile-ms", 0u64),
+        event_retry_ms: u64_arg(args.clone(), "--retry-ms", 1_000u64),
+        event_alert_ms: u64_arg(args.clone(), "--alert-ms", 120_000u64),
+        event_tick_ms: u64_arg(args.clone(), "--tick-ms", 25u64),
+        event_request_ttl_ms: u64_arg(args.clone(), "--request-ttl-ms", 86_400_000u64),
+        recover_ms: u64_arg(args.clone(), "--recover-ms", 30_000u64),
+        gate_claim_ms: u64_arg(args.clone(), "--gate-claim-ms", 0u64),
+        gate_send_ms: u64_arg(args.clone(), "--gate-send-ms", 0u64),
+        gate_marker: str_or(args.clone(), "--gate-marker", ""),
+    }
+    Result.Ok(Cli {
+        command: command,
+        root: root,
+        opts: opts,
+        fault: fault,
+        pause: PauseSpec {
+            stage: stage,
+            ms: u64_arg(args.clone(), "--pause-ms", 15_000u64),
+            marker: str_or(args.clone(), "--marker", ""),
+        },
+        hold_ms: u64_arg(args.clone(), "--hold-ms", 60_000u64),
+        since_ms: since_ms,
+    })
+}
+
+fn run_teste(root: str, opts: app.AppOptions, cmd: app.Command, fault: SaveFault, pause: PauseSpec) -> Result<(), app.AppError>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.os.Libc, http.Client, http.HostLookup, token.AvisoMcp, store.UmaskSys, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let opened: Result<(cfg.secure_fs.InstanceLock, u32, cfg.config.Config, store.Store), app.AppError> = app.open_session(root)
+    match opened {
+        .Ok((lk, old_umask, config, st)) => {
+            let mtx: std.sync.Mutex<store.Store> = std.sync.Mutex.new<store.Store>(move st)
+            let armado: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+            let res: Result<(), app.AppError> = provide {
+                app.StoreTokens(move mtx),
+                FaultRaw(fault, move armado),
+                app.StoreStorage,
+                PausaStorage(pause.stage, pause.marker.clone(), pause.ms),
+                PauseHooks(pause.stage, pause.marker.clone(), pause.ms),
+            } {
+                app.run_inside(config, opts, cmd)
+            }
+            app.finish_session(move lk, old_umask, res)
+        },
+        .Err(e) => Result.Err(e),
+    }
+}
+
+fn dispatch(cli: Cli) -> Result<(), app.AppError>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.os.Libc, http.Client, http.HostLookup, token.AvisoMcp, store.UmaskSys, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks } {
+    if cli.command == "create" {
+        let res: Result<(), app.AppError> = app.create(cli.root)
+        match res {
+            .Ok(_) => {
+                app.print_line("CREATE_OK\n")
+                Result.Ok(())
+            },
+            .Err(e) => Result.Err(e),
+        }
+    } else if cli.command == "start" {
+        run_teste(cli.root, cli.opts, app.Command.Start, cli.fault, cli.pause)
+    } else if cli.command == "hold" {
+        run_teste(cli.root, cli.opts, app.Command.Hold(cli.hold_ms), cli.fault, cli.pause)
+    } else if cli.command == "login-mcp" {
+        run_teste(cli.root, cli.opts, app.Command.LoginMcp, cli.fault, cli.pause)
+    } else if cli.command == "issue-operate" {
+        run_teste(cli.root, cli.opts, app.Command.IssueOperate, cli.fault, cli.pause)
+    } else if cli.command == "renew-mcp" {
+        run_teste(cli.root, cli.opts, app.Command.RenewMcp, cli.fault, cli.pause)
+    } else if cli.command == "renew-operate" {
+        run_teste(cli.root, cli.opts, app.Command.RenewOperate, cli.fault, cli.pause)
+    } else if cli.command == "observe" {
+        app.run_app(cli.root, cli.opts, app.Command.Observe)
+    } else if cli.command == "report" {
+        app.run_app(cli.root, cli.opts, app.Command.Report(cli.since_ms))
+    } else if cli.command == "run" {
+        app.run_app(cli.root, cli.opts, app.Command.Run)
+    } else {
+        run_teste(cli.root, cli.opts, app.Command.VerifyStored, cli.fault, cli.pause)
+    }
+}
+
+// Sonda da fonte do token: prova que StoreTokenSource le o banco a cada chamada
+// (le A, grava B e le B, apaga e le ausente), sem imprimir o valor do token.
+fn cmd_token_source_probe(root: str) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let opened: Result<(cfg.secure_fs.InstanceLock, u32, cfg.config.Config, store.Store), app.AppError> = app.open_session(root)
+    match opened {
+        .Ok((lk, old_umask, config, st)) => {
+            let shared: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st)
+            let now: i64 = app.now_ms()
+            let p1: Result<store.TokenPutResult, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<store.TokenPutResult, store.StoreError>>(shared, |mut s: store.Store| -> Result<store.TokenPutResult, store.StoreError> {
+                let r: Result<store.TokenPutResult, store.StoreError> = try {
+                    Result.Ok(store.put_token(mut s, "mcp-read".clone(), "probe-tok-1".clone(), "orchestration:read".clone(), 1i64, 9_000_000_000_000_000i64, "sess-1".clone(), "http://127.0.0.1:1".clone(), now)?)
+                } catch { e => Result.Err(e) }
+                r
+            })
+            let first_ok: bool = false
+            let second_ok: bool = false
+            let third_none: bool = false
+            let put_ok: bool = false
+            let del_ok: bool = false
+            let _ = p1
+            provide { app.StoreTokenSource(shared.share()) } {
+                match mcp.TokenSource.token() {
+                    .Some(t) => { if mcp.Token.reveal(t) == "probe-tok-1" { first_ok = true } },
+                    .None => (),
+                }
+                let p2: Result<store.TokenPutResult, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<store.TokenPutResult, store.StoreError>>(shared, |mut s: store.Store| -> Result<store.TokenPutResult, store.StoreError> {
+                    let r: Result<store.TokenPutResult, store.StoreError> = try {
+                        Result.Ok(store.put_token(mut s, "mcp-read".clone(), "probe-tok-2".clone(), "orchestration:read".clone(), 2i64, 9_000_000_000_000_000i64, "sess-2".clone(), "http://127.0.0.1:1".clone(), now)?)
+                    } catch { e => Result.Err(e) }
+                    r
+                })
+                match p2 { .Ok(_) => { put_ok = true }, .Err(_) => () }
+                match mcp.TokenSource.token() {
+                    .Some(t) => { if mcp.Token.reveal(t) == "probe-tok-2" { second_ok = true } },
+                    .None => (),
+                }
+                let p3: Result<store.TokenDeleteResult, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<store.TokenDeleteResult, store.StoreError>>(shared, |mut s: store.Store| -> Result<store.TokenDeleteResult, store.StoreError> {
+                    let r: Result<store.TokenDeleteResult, store.StoreError> = try {
+                        Result.Ok(store.delete_token(mut s, "mcp-read".clone())?)
+                    } catch { e => Result.Err(e) }
+                    r
+                })
+                match p3 { .Ok(_) => { del_ok = true }, .Err(_) => () }
+                match mcp.TokenSource.token() {
+                    .Some(_) => (),
+                    .None => { third_none = true },
+                }
+            }
+            app.release_shared_store(move shared)
+            let f1: str = if first_ok { "1" } else { "0" }
+            let f2: str = if second_ok { "1" } else { "0" }
+            let f3: str = if third_none { "1" } else { "0" }
+            let fp: str = if put_ok && del_ok { "1" } else { "0" }
+            app.print_line("TOKEN_SOURCE_PROBE first=${f1} second=${f2} third_none=${f3} writes=${fp}\n")
+            let _ = config
+            match app.finish_session(move lk, old_umask, Result.Ok(())) {
+                .Ok(_) => 0u8,
+                .Err(_) => 1u8,
+            }
+        },
+        .Err(e) => {
+            app.print_line("ERROR kind=${e.kind} detail=${e.detail}\n")
+            1u8
+        },
+    }
+}
+
+// Auxiliar de prova (Windows): cria a pasta raiz com DACL protegida (dono + SYSTEM +
+// Administrators), a mesma que a ponte exige; no POSIX as Python usam mkdir 0700.
+fn prepare_dir(path: str) -> u8 needs { std.sys.Stdio, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let r: Result<str, cfg.secure_fs.SecureError> = try { Result.Ok(cfg.secure_fs.prepare_root(path)?) } catch { e => Result.Err(e) }
+    match r {
+        .Ok(v) => {
+            app.print_line("OK:${v}\n")
+            0u8
+        },
+        .Err(e) => {
+            app.print_line("REFUSED code=${e.code} msg=${e.message()}\n")
+            1u8
+        },
+    }
+}
+
+fn cmd_write_secret(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    if args.len() < 3u64 { app.print_line("ERROR uso=write-secret root rel src\n"); return 2u8 }
+    let root: str = args[0].clone()
+    let rel: str = args[1].clone()
+    let src: str = args[2].clone()
+    let txt_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(src)?) } catch { std.sys.IoError { .. } => Option.None, std.Malformed { .. } => Option.None }
+    let txt: str = match txt_opt { Option.Some(v) => v, Option.None => { app.print_line("ERROR src\n"); return 1u8 } }
+    let r: Result<(), cfg.secure_fs.SecureError> = try { cfg.secure_fs.write_secret(root, rel, txt)?; Result.Ok(()) } catch { e => Result.Err(e) }
+    match r {
+        .Ok(_) => { app.print_line("OK\n"); 0u8 },
+        .Err(e) => { app.print_line("REFUSED code=${e.code} msg=${e.message()}\n"); 1u8 },
+    }
+}
+
+fn cmd_exec(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.ProcSys,
+    std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.os.Libc, http.Client,
+    http.HostLookup, token.AvisoMcp, store.UmaskSys, cfg.secure_fs.UmaskSys,
+    cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks
+} {
+    if args.len() < 2u64 { app.print_line("ERROR kind=usage detail=exec precisa da raiz\n"); return 1u8 }
+    let root: str = args[0].clone()
+    let channel: str = str_or(args.clone(), "--channel", "")
+    let id: str = str_or(args.clone(), "--id", "")
+    let timeout_ms: u64 = u64_arg(args.clone(), "--timeout-ms", 120_000u64)
+    let argv_txt: str = str_or(args.clone(), "--argv-json", "[]")
+    let parsed: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(argv_txt)?) } catch { _ => Option.None }
+    let argv: Vec<str> = Vec.new()
+    match parsed {
+        Option.Some(std.json.Value.List { items }) => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items.get(i) {
+                    std.json.Value.Str { value } => argv.push(value.clone()),
+                    _ => (),
+                }
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    let opened: Result<(cfg.secure_fs.InstanceLock, u32, cfg.config.Config, store.Store), app.AppError> = app.open_session(root)
+    match opened {
+        .Ok((lk, old_umask, config, st)) => {
+            let res: Result<mailbox.CommandResult, app.AppError> = app.exec_command(root.clone(), config, app.AppOptions { name: str_or(args.clone(), "--name", "") }, move st, channel, id, argv, timeout_ms)
+            app.finish_session_quiet(move lk, old_umask, Result.Ok(()))
+            match res {
+                .Ok(cr) => {
+                    let o = std.json.object()
+                    match cr {
+                        mailbox.CommandResult.Ran { ok, exit_code, stdout, stderr, truncated, error } => {
+                            o.push("kind", std.json.Value.Str { value: "Ran".clone() })
+                            o.push("ok", std.json.Value.Bool { value: ok })
+                            match exit_code {
+                                Option.Some(c) => o.push("exit_code", std.json.Value.from_i64(c)),
+                                Option.None => o.push("exit_code", std.json.Value.Null),
+                            }
+                            o.push("stdout", std.json.Value.Str { value: stdout.clone() })
+                            o.push("stderr", std.json.Value.Str { value: stderr.clone() })
+                            o.push("truncated", std.json.Value.Bool { value: truncated })
+                            match error {
+                                Option.Some(e) => o.push("error", std.json.Value.Str { value: e.clone() }),
+                                Option.None => o.push("error", std.json.Value.Null),
+                            }
+                        },
+                        mailbox.CommandResult.Failed { error } => {
+                            o.push("kind", std.json.Value.Str { value: "Failed".clone() })
+                            o.push("ok", std.json.Value.Bool { value: false })
+                            o.push("exit_code", std.json.Value.Null)
+                            o.push("stdout", std.json.Value.Str { value: "".clone() })
+                            o.push("stderr", std.json.Value.Str { value: "".clone() })
+                            o.push("truncated", std.json.Value.Bool { value: false })
+                            o.push("error", std.json.Value.Str { value: error.clone() })
+                        },
+                    }
+                    app.print_line("${o.finish().encode()}\n")
+                    0u8
+                },
+                .Err(e) => {
+                    app.print_line("ERROR kind=${e.kind} detail=${e.detail}\n")
+                    1u8
+                },
+            }
+        },
+        .Err(e) => {
+            app.print_line("ERROR kind=${e.kind} detail=${e.detail}\n")
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let fetch: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { std.Unsafe } {
+    provide {
+        std.sys.Host,
+        http.DnsLookup,
+        http.ClientFetch(fetch),
+        http.TlsNone,
+        std.os.Libc,
+        std.sys.ProcSys,
+        std.tasks.PoolTasks,
+        store.UmaskSys,
+        cfg.secure_fs.UmaskSys,
+        cfg.secure_fs.AclSys,
+        cfg.secure_fs.WinSecSys,
+        app.ConsoleNotice,
+    } {
+        // Antes de qualquer filho: grupo raiz da ponte no Windows.
+        match runner.adopt_process_tree() {
+            .Ok(_) => (),
+            .Err(why) => {
+                app.print_line("ERROR kind=process_group detail=${why}\n")
+                return 1u8
+            },
+        }
+        let args: Vec<str> = std.os.args()
+        if args.len() > 0u64 && args[0] == "prepare-dir" {
+            let p: str = if args.len() > 1u64 { args[1].clone() } else { "".clone() }
+            return prepare_dir(p)
+        }
+        if args.len() > 0u64 && args[0] == "token-source-probe" {
+            let p: str = if args.len() > 1u64 { args[1].clone() } else { "".clone() }
+            return cmd_token_source_probe(p)
+        }
+        if args.len() > 0u64 && args[0] == "write-secret" {
+            let rest: Vec<str> = Vec.new()
+            let i: u64 = 1u64
+            while i < args.len() { rest.push(args[i].clone()); i += 1u64 }
+            return cmd_write_secret(rest)
+        }
+        if args.len() > 0u64 && args[0] == "exec" {
+            let rest: Vec<str> = Vec.new()
+            let i: u64 = 1u64
+            while i < args.len() { rest.push(args[i].clone()); i += 1u64 }
+            return cmd_exec(rest)
+        }
+        let parsed: Result<Cli, app.AppError> = parse_cli(args)
+        let cli: Cli = match parsed {
+            .Ok(c) => c,
+            .Err(e) => {
+                app.print_line("ERROR kind=${e.kind} detail=${e.detail}\n")
+                return 1u8
+            },
+        }
+        let marker: str = cli.pause.marker.clone()
+        let stage: PauseStage = cli.pause.stage
+        let pause_ms: u64 = cli.pause.ms
+        provide { PauseClient(marker, stage, pause_ms) } {
+            let res: Result<(), app.AppError> = dispatch(cli)
+            match res {
+                .Ok(_) => 0u8,
+                .Err(e) => {
+                    app.print_line("ERROR kind=${e.kind} detail=${e.detail}\n")
+                    1u8
+                },
+            }
+        }
+    }
+    }
+}

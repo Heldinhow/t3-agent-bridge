@@ -1,0 +1,21 @@
+__pycache__/
+.DS_Store
+.pkg-cache/
+node_modules/
+/ponte/toolchain*/
+/ponte/blood-repo/
+/ci-out/
+
+# never commit real configuration, state or secrets
+config.json
+secrets/
+mailbox/
+!/ponte/bridge/lib/mailbox/
+!/ponte/bridge/tests/mailbox/
+*.sqlite
+*.sqlite-*
+*.output
+*.input
+*.totp
+*.log
+*.exe

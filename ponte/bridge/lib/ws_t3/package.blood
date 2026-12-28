@@ -1,0 +1,7 @@
+Package {
+    name: "ws_t3"
+    deps: [
+        Dep { name: "mcp", source: .Path { path: "../mcp" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

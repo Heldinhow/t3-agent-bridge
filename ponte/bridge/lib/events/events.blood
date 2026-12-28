@@ -1,0 +1,1866 @@
+namespace events
+
+// Redutor de eventos do T3 para avisos gravados no banco da ponte.
+// Implementa mcp.EventSink e mcp.NoticeSink: o sink grava fato, fila dos canais e
+// cursor numa unica transacao do store; a reconciliacao cobre buracos e historico.
+// Nenhuma chamada de rede acontece com o mutex do banco ou da memoria preso.
+
+pub const TAG_RUN_COMPLETED: str = "run.completed"
+pub const TAG_RUN_FAILED: str = "run.failed"
+pub const TAG_RUN_CANCELLED: str = "run.cancelled"
+pub const TAG_REQUEST_OPENED: str = "request.opened"
+pub const TAG_REQUEST_RESOLVED: str = "request.resolved"
+pub const TAG_BRIDGE_ALERT: str = "bridge.alert"
+
+pub const BASELINE_FACT_ID: str = "bridge.baseline"
+pub const TITLE_LIMIT: u64 = 80u64
+pub const MAX_ALERT_EPISODES: u64 = 10_000u64
+// A reconciliacao so noticia execucoes encerradas ha menos que isto. Tem de ficar bem
+// abaixo dos 30 dias da limpeza do banco: sem o fato, execucao antiga pareceria nova.
+pub const RECONCILE_MAX_AGE_MS: i64 = 604_800_000i64
+
+pub const STREAM_RUN_SETTLED: str = "thread.run_settled"
+pub const STREAM_NEEDS_INPUT: str = "thread.needs_input"
+pub const STREAM_INPUT_RESOLVED: str = "thread.input_resolved"
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Level {
+    All,
+    Important,
+    Requests,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ChannelRule {
+    pub id: str,
+    pub level: Level,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Locale {
+    PtBr,
+    En,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum NoticeType {
+    RunCompleted,
+    RunFailed,
+    RunCancelled,
+    RequestOpened,
+    RequestResolved,
+    BridgeAlert,
+}
+
+@derive(std.Eq, std.Show)
+pub struct EventOptions {
+    pub base: str,
+    pub rules: Vec<ChannelRule>,
+    pub locale: Locale = Locale.PtBr,
+    pub reconcile_ms: u64 = 60_000u64,
+    pub retry_ms: u64 = 1_000u64,
+    pub unreachable_alert_ms: u64 = 120_000u64,
+    pub request_ttl_ms: u64 = 86_400_000u64,
+    pub tick_ms: u64 = 25u64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct StreamCounters {
+    pub connected: u64,
+}
+
+pub fn new_stream_counters() -> StreamCounters {
+    StreamCounters { connected: 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Identidade, niveis e catalogos
+// ---------------------------------------------------------------------------
+
+pub fn id_hash(fact_id: str) -> str {
+    let b: Vec<u8> = std.bytes.of_str(fact_id)
+    let d: [u8; 32] = std.crypto.sha256(b.view_of())
+    std.enc.hex_32(d)
+}
+
+pub fn notice_tag(t: NoticeType) -> str {
+    match t {
+        NoticeType.RunCompleted => "run.completed",
+        NoticeType.RunFailed => "run.failed",
+        NoticeType.RunCancelled => "run.cancelled",
+        NoticeType.RequestOpened => "request.opened",
+        NoticeType.RequestResolved => "request.resolved",
+        NoticeType.BridgeAlert => "bridge.alert",
+    }
+}
+
+// O filtro de nivel vale antes da fila: `all` recebe tudo; `important` recebe
+// pedidos, desfechos e falhas; `requests` recebe so pedidos e desfechos;
+// bridge.alert sai em todos.
+pub fn allowed(level: Level, t: NoticeType) -> bool {
+    if t is NoticeType.BridgeAlert { return true }
+    match t {
+        NoticeType.RequestOpened => true,
+        NoticeType.RequestResolved => true,
+        NoticeType.RunFailed => match level {
+            Level.All => true,
+            Level.Important => true,
+            Level.Requests => false,
+        },
+        NoticeType.RunCompleted => match level {
+            Level.All => true,
+            _ => false,
+        },
+        NoticeType.RunCancelled => match level {
+            Level.All => true,
+            _ => false,
+        },
+        NoticeType.BridgeAlert => true,
+    }
+}
+
+pub fn normalize_kind(kind: str) -> str {
+    if kind == "user_input" || kind == "question" { return "question".clone() }
+    if kind == "approval" || kind == "command" || kind == "file-read" || kind == "file-change"
+        || kind == "mcp-elicitation" || kind == "permission" {
+        return "approval".clone()
+    }
+    "unknown".clone()
+}
+
+pub fn outcome_notice(outcome: str) -> Option<NoticeType> {
+    if outcome == "completed" { return Option.Some(NoticeType.RunCompleted) }
+    if outcome == "failed" { return Option.Some(NoticeType.RunFailed) }
+    if outcome == "cancelled" || outcome == "interrupted" { return Option.Some(NoticeType.RunCancelled) }
+    Option.None
+}
+
+pub fn final_status(status: str) -> bool {
+    status == "completed" || status == "failed" || status == "cancelled" || status == "interrupted"
+}
+
+fn is_whitespace(c: u32) -> bool {
+    if c == 0x20u32 || (c >= 0x09u32 && c <= 0x0Du32) || c == 0x85u32 || c == 0xA0u32 { return true }
+    if c == 0x1680u32 || (c >= 0x2000u32 && c <= 0x200Au32) { return true }
+    if c == 0x2028u32 || c == 0x2029u32 || c == 0x202Fu32 || c == 0x205Fu32 || c == 0x3000u32 { return true }
+    false
+}
+
+// Controles C0/C1, formatacao (bidi, zero-width, BOM, soft hyphen), seletores de
+// variacao, tags, surrogates e uso privado: nada disso entra em titulo.
+fn is_removed(c: u32) -> bool {
+    if c <= 0x1Fu32 || (c >= 0x7Fu32 && c <= 0x9Fu32) { return true }
+    if c >= 0xD800u32 && c <= 0xDFFFu32 { return true }
+    if c == 0xADu32 || c == 0x61Cu32 || c == 0x180Eu32 || c == 0xFEFFu32 { return true }
+    if c == 0x600u32 || c == 0x601u32 || c == 0x602u32 || c == 0x603u32 || c == 0x604u32 || c == 0x605u32 { return true }
+    if c == 0x6DDu32 || c == 0x70Fu32 || c == 0x890u32 || c == 0x891u32 || c == 0x8E2u32 { return true }
+    if c == 0x110BDu32 || c == 0x110CDu32 || (c >= 0x13430u32 && c <= 0x1343Fu32) { return true }
+    if c >= 0x200Bu32 && c <= 0x200Fu32 { return true }
+    if c >= 0x202Au32 && c <= 0x202Eu32 { return true }
+    if c >= 0x2060u32 && c <= 0x2064u32 { return true }
+    if c >= 0x2066u32 && c <= 0x206Fu32 { return true }
+    if c >= 0x1BCA0u32 && c <= 0x1BCA3u32 { return true }
+    if c >= 0x1D173u32 && c <= 0x1D17Au32 { return true }
+    if c >= 0xE000u32 && c <= 0xF8FFu32 { return true }
+    if c >= 0xF0000u32 && c <= 0xFFFFDu32 { return true }
+    if c >= 0x100000u32 && c <= 0x10FFFDu32 { return true }
+    if c >= 0xFE00u32 && c <= 0xFE0Fu32 { return true }
+    if c >= 0xFFF9u32 && c <= 0xFFFBu32 { return true }
+    if c >= 0xE0000u32 && c <= 0xE007Fu32 { return true }
+    false
+}
+
+// Aspas duplas e variantes viram aspas simples ou parenteses para o titulo
+// aparecer entre aspas no texto sem ambiguidade.
+fn map_quote(c: u32) -> u32 {
+    if c == 0x22u32 || c == 0x201Cu32 || c == 0x201Du32 || c == 0x201Eu32 || c == 0x201Fu32 { return 0x27u32 }
+    if c == 0x2033u32 || c == 0x301Du32 || c == 0x301Eu32 || c == 0x301Fu32 || c == 0xFF02u32 { return 0x27u32 }
+    if c == 0xABu32 || c == 0x2039u32 || c == 0x3008u32 || c == 0x300Au32 || c == 0x300Cu32 || c == 0x300Eu32 || c == 0x3010u32 { return 0x28u32 }
+    if c == 0xBBu32 || c == 0x203Au32 || c == 0x3009u32 || c == 0x300Bu32 || c == 0x300Du32 || c == 0x300Fu32 || c == 0x3011u32 { return 0x29u32 }
+    c
+}
+
+// Limpa titulo vindo do T3: remove controles/bidi/zero-width, junta espacos,
+// corta em 80 caracteres, tira espaco das pontas e troca aspas. Vazio vira None.
+pub fn clean_title(raw: str) -> Option<str> {
+    let cps: Vec<u32> = Vec.new()
+    for c: u32 in raw.chars() {
+        if is_whitespace(c) {
+            if cps.len() > 0u64 {
+                let last: u32 = cps.get(cps.len() - 1u64) ?? 0u32
+                if last != 0x20u32 && cps.len() < TITLE_LIMIT + 1u64 { cps.push(0x20u32) }
+            }
+            continue
+        }
+        if is_removed(c) { continue }
+        if cps.len() < TITLE_LIMIT + 1u64 { cps.push(map_quote(c)) }
+    }
+    let n: u64 = if cps.len() > TITLE_LIMIT { TITLE_LIMIT } else { cps.len() }
+    while n > 0u64 {
+        let last: u32 = cps.get(n - 1u64) ?? 0u32
+        if last == 0x20u32 { n -= 1u64 } else { break }
+    }
+    if n == 0u64 { return Option.None }
+    let out: str = std.text.with_capacity(n * 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        let c: u32 = cps.get(i) ?? 0x20u32
+        std.text.push_scalar(mut out, c)
+        i += 1u64
+    }
+    Option.Some(out)
+}
+
+fn pick(locale: Locale, title: Option<str>, pt_with: str, pt_gen: str, en_with: str, en_gen: str) -> str {
+    let has: bool = match title {
+        .Some(t) => t.len > 0u64,
+        .None => false,
+    }
+    let tv: str = match title {
+        .Some(t) => t.clone(),
+        .None => "".clone(),
+    }
+    if has {
+        let r: str = "\""
+        r.push(tv)
+        r.push("\"")
+        match locale {
+            Locale.PtBr => r.push(pt_with.clone()),
+            Locale.En => r.push(en_with.clone()),
+        }
+        r
+    } else {
+        match locale {
+            Locale.PtBr => pt_gen.clone(),
+            Locale.En => en_gen.clone(),
+        }
+    }
+}
+
+// Texto do aviso. Em pt-BR, os textos de execucao e pedido sao os mesmos da spec 5.2.
+pub fn render_text(locale: Locale, t: NoticeType, title: Option<str>, kind: str, alert: str) -> str {
+    match t {
+        NoticeType.RunCompleted => pick(locale, title, " concluído.", "Uma thread foi concluída.", " completed.", "A thread completed."),
+        NoticeType.RunFailed => pick(locale, title, " falhou.", "Uma thread falhou.", " failed.", "A thread failed."),
+        NoticeType.RunCancelled => pick(locale, title, " foi cancelada.", "Uma thread foi cancelada.", " was cancelled.", "A thread was cancelled."),
+        NoticeType.RequestOpened => {
+            if kind == "question" {
+                pick(locale, title, " tem uma pergunta para você.", "Uma thread tem uma pergunta para você.", " has a question for you.", "A thread has a question for you.")
+            } else if kind == "approval" {
+                pick(locale, title, " espera sua aprovação.", "Uma thread espera sua aprovação.", " is waiting for your approval.", "A thread is waiting for your approval.")
+            } else {
+                pick(locale, title, " está aguardando uma resposta sua.", "Uma thread está aguardando uma resposta sua.", " is waiting for an answer from you.", "A thread is waiting for an answer from you.")
+            }
+        },
+        NoticeType.RequestResolved => pick(locale, title, " não espera mais uma resposta.", "Uma thread não espera mais uma resposta.", " no longer waits for an answer.", "A thread no longer waits for an answer."),
+        NoticeType.BridgeAlert => {
+            match locale {
+                Locale.PtBr => {
+                    if alert == "recovered" { "A ponte voltou a falar com o T3.".clone() }
+                    else if alert == "token_refused" { "O T3 recusou o token da ponte. Renove o login.".clone() }
+                    else if alert == "insufficient_scope" { "O token da ponte não tem permissão suficiente no T3.".clone() }
+                    else if alert == "protocol_incompatible" { "A ponte e o T3 falam protocolos incompatíveis.".clone() }
+                    else if alert == "unreachable" { "A ponte não consegue falar com o T3.".clone() }
+                    else { "A ponte precisa de atenção.".clone() }
+                },
+                Locale.En => {
+                    if alert == "recovered" { "The bridge can talk to T3 again.".clone() }
+                    else if alert == "token_refused" { "T3 refused the bridge token. Renew the login.".clone() }
+                    else if alert == "insufficient_scope" { "The bridge token lacks permission in T3.".clone() }
+                    else if alert == "protocol_incompatible" { "The bridge and T3 speak incompatible protocols.".clone() }
+                    else if alert == "unreachable" { "The bridge cannot reach T3.".clone() }
+                    else { "The bridge needs attention.".clone() }
+                },
+            }
+        },
+    }
+}
+
+fn json_quote_events(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len + 2u64)
+    out.push_byte(34u8)
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c == 34u8 {
+            out.push_byte(92u8); out.push_byte(34u8)
+        } else if c == 92u8 {
+            out.push_byte(92u8); out.push_byte(92u8)
+        } else if c == 10u8 {
+            out.push_byte(92u8); out.push_byte(110u8)
+        } else if c == 13u8 {
+            out.push_byte(92u8); out.push_byte(114u8)
+        } else if c == 9u8 {
+            out.push_byte(92u8); out.push_byte(116u8)
+        } else if c < 0x20u8 {
+            out.push_byte(92u8); out.push_byte(117u8); out.push_byte(48u8); out.push_byte(48u8)
+            out.push_byte(std.enc.hex_digit_lower(c.to_u64() >> 4u64))
+            out.push_byte(std.enc.hex_digit_lower(c.to_u64() & 15u64))
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.push_byte(34u8)
+    let res: str = try { out.into_str()? } catch { std.Malformed { .. } => "".clone() }
+    res
+}
+
+fn needs_request_kind(t: NoticeType) -> bool {
+    match t {
+        NoticeType.RequestOpened => true,
+        NoticeType.RequestResolved => true,
+        _ => false,
+    }
+}
+
+// Payload canonico, igual para todo canal: v=2, id (hash estavel do fato), type,
+// occurred_at, thread.title (limpo ou null), text e, em pedidos, request.kind.
+// Nenhum id interno de thread, execucao ou pedido aparece fora do hash em id.
+fn payload_json_extra(
+    fact_id: str, t: NoticeType, occurred_at: str, title: Option<str>, req_kind: Option<str>, text: str,
+    req_ref: Option<str>, req_code: Option<str>, expires_at: Option<str>,
+) -> str {
+    let out: str = std.text.with_capacity(256u64 + text.len + occurred_at.len)
+    out.push("{\"v\":2,\"id\":\"")
+    out.push(id_hash(fact_id))
+    out.push("\",\"type\":\"")
+    out.push(notice_tag(t))
+    out.push("\",\"occurred_at\":\"")
+    out.push(json_quote_inner(occurred_at))
+    out.push("\",\"thread\":{\"title\":")
+    match title {
+        .Some(v) => if v.len > 0u64 { out.push(json_quote_events(v)) } else { out.push("null") },
+        .None => out.push("null"),
+    }
+    out.push("},\"text\":")
+    out.push(json_quote_events(text))
+    match req_kind {
+        .Some(k) => {
+            out.push(",\"request\":{\"kind\":\"")
+            out.push(k)
+            out.push("\"")
+            match req_ref {
+                .Some(rf) => {
+                    out.push(",\"ref\":")
+                    out.push(json_quote_events(rf))
+                    out.push(",\"code\":")
+                    match req_code {
+                        .Some(c) => out.push(json_quote_events(c)),
+                        .None => out.push("null"),
+                    }
+                    out.push(",\"choices\":[\"approve\",\"deny\"],\"expires_at\":")
+                    match expires_at {
+                        .Some(e) => out.push(json_quote_events(e)),
+                        .None => out.push("null"),
+                    }
+                },
+                .None => (),
+            }
+            out.push("}")
+        },
+        .None => (),
+    }
+    out.push("}")
+    out
+}
+
+pub fn payload_json(fact_id: str, t: NoticeType, occurred_at: str, title: Option<str>, req_kind: Option<str>, text: str) -> str {
+    payload_json_extra(fact_id, t, occurred_at, title, req_kind, text, Option.None, Option.None, Option.None)
+}
+
+// Payload de request.opened com os campos do pedido daquele canal (ref/code/choices/expires_at).
+pub fn request_payload_json(
+    fact_id: str, occurred_at: str, title: Option<str>, kind: str, text: str,
+    ref: str, code: str, expires_at: str,
+) -> str {
+    payload_json_extra(fact_id.clone(), NoticeType.RequestOpened, occurred_at.clone(), title.clone(), Option.Some(kind.clone()), text.clone(), Option.Some(ref.clone()), Option.Some(code.clone()), Option.Some(expires_at.clone()))
+}
+
+pub fn request_ref(channel: str, request_id: str) -> str {
+    store.ref_for(channel, request_id)
+}
+
+const CODE_ALPHABET: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+// Codigo curto por canal (8 caracteres, sem 0/O/1/I) usando entropia do sistema.
+pub fn generate_code() -> Option<str> needs { std.sys.Random } {
+    let raw: Result<Vec<u8>, std.os.Errno> = try {
+        Result<Vec<u8>, std.os.Errno>.Ok(std.sys.Random.bytes(8u64)?)
+    } catch { e => Result<Vec<u8>, std.os.Errno>.Err(e) }
+    match raw {
+        Result.Ok(v) => {
+            let out: str = ""
+            let i: u64 = 0u64
+            while i < 8u64 {
+                let b: u8 = v[i]
+                let idx: u64 = b.to_u64() % 32u64
+                out.push_byte(CODE_ALPHABET.byte(idx))
+                i += 1u64
+            }
+            Option.Some(out)
+        },
+        Result.Err(_) => Option.None,
+    }
+}
+
+fn json_quote_inner(s: str) -> str {
+    let q: str = json_quote_events(s)
+    let b: [u8] = q
+    if b.len >= 2u64 { return q[1..q.len - 1u64].clone() }
+    q
+}
+
+pub fn alert_code(k: u64) -> str {
+    if k == 0u64 { return "unreachable".clone() }
+    if k == 1u64 { return "token_refused".clone() }
+    if k == 2u64 { return "insufficient_scope".clone() }
+    if k == 3u64 { return "protocol_incompatible".clone() }
+    "unknown".clone()
+}
+
+// ---------------------------------------------------------------------------
+// Tempo (UTC ISO com milissegundos)
+// ---------------------------------------------------------------------------
+
+fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+fn pad_num(v: i64, width: u64) -> str {
+    let x: i64 = if v < 0i64 { 0i64 } else { v }
+    let tmp: str = "${x}"
+    let tb: [u8] = tmp
+    let n: u64 = tb.len
+    let pad: u64 = if width > n { width - n } else { 0u64 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(width + 4u64)
+    let i: u64 = 0u64
+    while i < pad {
+        out.push_byte(48u8)
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < n {
+        out.push_byte(tb[k])
+        k += 1u64
+    }
+    let r: str = try { out.into_str()? } catch { std.Malformed { .. } => "".clone() }
+    r
+}
+
+// Converte dias desde 1970-01-01 para (ano, mes, dia) no calendario gregoriano.
+fn civil_from_days(z0: i64) -> (i64, i64, i64) {
+    let z: i64 = z0 + 719468i64
+    let era: i64 = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe: i64 = z - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let yr: i64 = y + (if m <= 2i64 { 1i64 } else { 0i64 })
+    (yr, m, d)
+}
+
+pub fn iso_from_ms(ms: i64) -> str {
+    let m: i64 = if ms < 0i64 { 0i64 } else { ms }
+    let days: i64 = m / 86_400_000i64
+    let rem: i64 = m % 86_400_000i64
+    let (yr, mo, dy): (i64, i64, i64) = civil_from_days(days)
+    let hh: i64 = rem / 3_600_000i64
+    let mm: i64 = (rem % 3_600_000i64) / 60_000i64
+    let ss: i64 = (rem % 60_000i64) / 1_000i64
+    let mil: i64 = rem % 1_000i64
+    let out: str = ""
+    out.push(pad_num(yr, 4u64))
+    out.push("-")
+    out.push(pad_num(mo, 2u64))
+    out.push("-")
+    out.push(pad_num(dy, 2u64))
+    out.push("T")
+    out.push(pad_num(hh, 2u64))
+    out.push(":")
+    out.push(pad_num(mm, 2u64))
+    out.push(":")
+    out.push(pad_num(ss, 2u64))
+    out.push(".")
+    out.push(pad_num(mil, 3u64))
+    out.push("Z")
+    out
+}
+
+// Compara dois instantes ISO UTC (`...Z`) pela ordem do texto.
+pub fn iso_before(a: str, b: str) -> bool {
+    let x: [u8] = a
+    let y: [u8] = b
+    let i: u64 = 0u64
+    while i < x.len && i < y.len {
+        if x[i] != y[i] { return x[i] < y[i] }
+        i += 1u64
+    }
+    x.len < y.len
+}
+
+pub fn iso_now() -> str needs { std.sys.Clock } {
+    iso_from_ms(now_ms())
+}
+
+// ---------------------------------------------------------------------------
+// Estado em memoria (protegido por mutex proprio) e estado do banco
+// ---------------------------------------------------------------------------
+
+struct Streak {
+    key: str,
+    n: u64,
+}
+
+struct WaitingMark {
+    thread: str,
+    run: str,
+}
+
+struct ThreadSeen {
+    id: str,
+    updated_at: str,
+    latest_run_id: str,
+    status: str,
+    waiting: bool,
+    is_subagent: bool,
+}
+
+struct AlertEval {
+    active: Vec<u64>,
+    since: Vec<i64>,
+    close_now: Vec<u64>,
+    saved: Vec<u64>,
+}
+
+struct MemState {
+    baseline_done: bool,
+    reconcile_pending: bool,
+    seen: Vec<ThreadSeen>,
+    wait_streak: Vec<Streak>,
+    notwait_streak: Vec<Streak>,
+    waiting_marked: Vec<WaitingMark>,
+    slot_ok: Vec<u64>,
+    saw_unreachable: Vec<u64>,
+    saw_token: Vec<u64>,
+    saw_scope: Vec<u64>,
+    saw_protocol: Vec<u64>,
+    cond_since: Vec<i64>,
+    recovery_checked: Vec<u64>,
+    alert_saved: Vec<u64>,
+}
+
+fn zeros3() -> Vec<u64> {
+    let v: Vec<u64> = Vec.new()
+    v.push(0u64); v.push(0u64); v.push(0u64)
+    v
+}
+
+fn zeros4() -> Vec<u64> {
+    let v: Vec<u64> = zeros3()
+    v.push(0u64)
+    v
+}
+
+fn new_mem(baseline: bool) -> MemState {
+    let cs: Vec<i64> = Vec.new()
+    cs.push(0i64); cs.push(0i64); cs.push(0i64); cs.push(0i64)
+    MemState {
+        baseline_done: baseline,
+        reconcile_pending: true,
+        seen: Vec.new(),
+        wait_streak: Vec.new(),
+        notwait_streak: Vec.new(),
+        waiting_marked: Vec.new(),
+        slot_ok: zeros3(),
+        saw_unreachable: zeros3(),
+        saw_token: zeros3(),
+        saw_scope: zeros3(),
+        saw_protocol: zeros3(),
+        cond_since: cs,
+        recovery_checked: zeros4(),
+        alert_saved: zeros4(),
+    }
+}
+
+fn vget_u64(v: Vec<u64>, i: u64) -> u64 { v.get(i) ?? 0u64 }
+fn vget_i64(v: Vec<i64>, i: u64) -> i64 { v.get(i) ?? 0i64 }
+
+fn vset_u64(mut v: Vec<u64>, i: u64, val: u64) {
+    let r: Option<()> = try { v.set(i, val)?; Option.Some(()) } catch { std.NotFound { .. } => Option.None }
+    let _ = r
+}
+
+fn streak_get(v: Vec<Streak>, key: str) -> u64 {
+    let i: u64 = 0u64
+    while i < v.len() {
+        let e: Streak = v.get(i) ?? Streak { key: "".clone(), n: 0u64 }
+        if e.key == key {
+            if e.n == 0u64 { return 0u64 }
+            return e.n
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+fn streak_set(mut v: Vec<Streak>, key: str, n: u64) {
+    let i: u64 = 0u64
+    while i < v.len() {
+        let e: Streak = v.get(i) ?? Streak { key: "".clone(), n: 0u64 }
+        if e.key == key {
+            let r: Option<()> = try { v.set(i, Streak { key: key.clone(), n: n })?; Option.Some(()) } catch { std.NotFound { .. } => Option.None }
+            let _ = r
+            return ()
+        }
+        i += 1u64
+    }
+    if n > 0u64 { v.push(Streak { key: key.clone(), n: n }) }
+}
+
+fn seen_find(v: Vec<ThreadSeen>, id: str) -> Option<ThreadSeen> {
+    let i: u64 = 0u64
+    while i < v.len() {
+        let e: ThreadSeen = v.get(i) ?? ThreadSeen { id: "".clone(), updated_at: "".clone(), latest_run_id: "".clone(), status: "".clone(), waiting: false, is_subagent: false }
+        if e.id == id { return Option.Some(e) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn seen_upsert(mut v: Vec<ThreadSeen>, item: ThreadSeen) {
+    let i: u64 = 0u64
+    while i < v.len() {
+        let e: ThreadSeen = v.get(i) ?? ThreadSeen { id: "".clone(), updated_at: "".clone(), latest_run_id: "".clone(), status: "".clone(), waiting: false, is_subagent: false }
+        if e.id == item.id {
+            let r: Option<()> = try { v.set(i, item.clone())?; Option.Some(()) } catch { std.NotFound { .. } => Option.None }
+            let _ = r
+            return ()
+        }
+        i += 1u64
+    }
+    v.push(item.clone())
+}
+
+fn waiting_marked_check(v: Vec<WaitingMark>, thread: str, run: str) -> bool {
+    let i: u64 = 0u64
+    while i < v.len() {
+        let e: WaitingMark = v.get(i) ?? WaitingMark { thread: "".clone(), run: "".clone() }
+        if e.thread == thread && e.run == run { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn canal_ok(s: str) -> bool {
+    if s.len < 1u64 || s.len > 32u64 { return false }
+    if s == "external" { return false }
+    let i: u64 = 0u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        let alpha: bool = b >= 97u8 && b <= 122u8
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if i == 0u64 {
+            if !(alpha || digit) { return false }
+        } else {
+            if !(alpha || digit || b == 95u8 || b == 45u8) { return false }
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn sanitize_rules(rules: Vec<ChannelRule>) -> Vec<ChannelRule> {
+    let out: Vec<ChannelRule> = Vec.new()
+    let i: u64 = 0u64
+    while i < rules.len() {
+        let r: ChannelRule = rules.get(i) ?? ChannelRule { id: "".clone(), level: Level.Important }
+        if r.id.len > 0u64 && canal_ok(r.id.clone()) {
+            let dup: bool = false
+            let j: u64 = 0u64
+            while j < out.len() {
+                let o: ChannelRule = out.get(j) ?? ChannelRule { id: "".clone(), level: Level.Important }
+                if o.id == r.id { dup = true }
+                j += 1u64
+            }
+            if !dup { out.push(ChannelRule { id: r.id.clone(), level: r.level }) }
+        }
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Operacoes no store (sempre sob o mutex do banco, nunca com rede dentro)
+// ---------------------------------------------------------------------------
+
+fn db_has_fact(db: view std.sync.Shared<std.sync.Mutex<store.Store>>, id: str) -> Option<bool> needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<bool, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<bool, store.StoreError>>(db, |mut st: store.Store| -> Result<bool, store.StoreError> {
+        let r: Result<bool, store.StoreError> = try {
+            Result.Ok(store.has_fact(mut st, id.clone())?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+    match res {
+        .Ok(v) => Option.Some(v),
+        .Err(_) => Option.None,
+    }
+}
+
+fn db_get_cursor(db: view std.sync.Shared<std.sync.Mutex<store.Store>>, stream: str) -> Result<Option<str>, store.StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex<store.Store, Result<Option<str>, store.StoreError>>(db, |mut st: store.Store| -> Result<Option<str>, store.StoreError> {
+        let r: Result<Option<str>, store.StoreError> = try {
+            Result.Ok(store.get_cursor(mut st, stream.clone())?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+}
+
+fn db_open_requests(db: view std.sync.Shared<std.sync.Mutex<store.Store>>) -> Result<Vec<store.OpenRequest>, store.StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex<store.Store, Result<Vec<store.OpenRequest>, store.StoreError>>(db, |mut st: store.Store| -> Result<Vec<store.OpenRequest>, store.StoreError> {
+        let r: Result<Vec<store.OpenRequest>, store.StoreError> = try {
+            Result.Ok(store.open_requests(mut st)?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+}
+
+fn db_record_silent(db: view std.sync.Shared<std.sync.Mutex<store.Store>>, fact_id: str, fact_type: str, stream: Option<str>, cursor: Option<str>, now: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<store.RecordResult, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<store.RecordResult, store.StoreError>>(db, |mut st: store.Store| -> Result<store.RecordResult, store.StoreError> {
+        let r: Result<store.RecordResult, store.StoreError> = try {
+            let empty: Vec<store.ChannelPayload> = Vec.new()
+            Result.Ok(store.record_event(mut st, fact_id.clone(), fact_type.clone(), empty, stream.clone(), cursor.clone(), now)?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+    match res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn db_record_notice(db: view std.sync.Shared<std.sync.Mutex<store.Store>>, fact_id: str, fact_type: str, payloads: Vec<store.ChannelPayload>, stream: Option<str>, cursor: Option<str>, now: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<store.RecordResult, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<store.RecordResult, store.StoreError>>(db, |mut st: store.Store| -> Result<store.RecordResult, store.StoreError> {
+        let r: Result<store.RecordResult, store.StoreError> = try {
+            Result.Ok(store.record_event(mut st, fact_id.clone(), fact_type.clone(), payloads.clone(), stream.clone(), cursor.clone(), now)?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+    match res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn input_resolved_fact_id(request_id: str) -> str {
+    "thread.input_resolved:${request_id}"
+}
+
+// Payloads canonicos de request.resolved para os canais ligados, respeitando o
+// mesmo filtro de nivel e o mesmo texto do redutor de eventos.
+pub fn resolved_payloads(rules: Vec<ChannelRule>, fact_id: str, occurred_at: str, title: Option<str>, kind: str, locale: Locale) -> Vec<store.ChannelPayload> {
+    make_payloads(rules, NoticeType.RequestResolved, fact_id, occurred_at, title, kind, "", locale)
+}
+
+fn make_payloads(rules: Vec<ChannelRule>, nt: NoticeType, fact_id: str, occurred_at: str, title: Option<str>, kind: str, alert: str, locale: Locale) -> Vec<store.ChannelPayload> {
+    let req_kind: Option<str> = if needs_request_kind(nt) { Option.Some(kind.clone()) } else { Option.None }
+    let text: str = render_text(locale, nt, title.clone(), kind, alert)
+    let json: str = payload_json(fact_id, nt, occurred_at, title, req_kind, text)
+    let out: Vec<store.ChannelPayload> = Vec.new()
+    let i: u64 = 0u64
+    while i < rules.len() {
+        let r: ChannelRule = rules.get(i) ?? ChannelRule { id: "".clone(), level: Level.Important }
+        if allowed(r.level, nt) {
+            out.push(store.ChannelPayload { canal: r.id.clone(), payload: json.clone() })
+        }
+        i += 1u64
+    }
+    out
+}
+
+// Payload e ref de request.opened por canal: cada canal recebe ref/code proprios e
+// refs para o store (uso unico). None se o gerador aleatorio falhar.
+fn build_request_opened(
+    rules: Vec<ChannelRule>, fact_id: str, occurred_at: str, title: Option<str>, kind: str, request_id: str,
+    expires_ms: i64, locale: Locale,
+) -> Option<(Vec<store.ChannelPayload>, Vec<store.ChannelRef>)> needs { std.sys.Random } {
+    let text: str = render_text(locale, NoticeType.RequestOpened, title.clone(), kind.clone(), "")
+    let expires_iso: str = iso_from_ms(expires_ms)
+    let payloads: Vec<store.ChannelPayload> = Vec.new()
+    let refs: Vec<store.ChannelRef> = Vec.new()
+    let i: u64 = 0u64
+    while i < rules.len() {
+        let r: ChannelRule = rules.get(i) ?? ChannelRule { id: "".clone(), level: Level.Important }
+        if allowed(r.level, NoticeType.RequestOpened) {
+            let code: str = match generate_code() {
+                Option.Some(c) => c,
+                Option.None => return Option.None,
+            }
+            let rf: str = request_ref(r.id.clone(), request_id.clone())
+            let pj: str = request_payload_json(fact_id.clone(), occurred_at.clone(), title.clone(), kind.clone(), text.clone(), rf, code.clone(), expires_iso.clone())
+            payloads.push(store.ChannelPayload { canal: r.id.clone(), payload: pj })
+            refs.push(store.ChannelRef { canal: r.id.clone(), codigo: code, valida_ate: expires_ms })
+        }
+        i += 1u64
+    }
+    Option.Some((payloads, refs))
+}
+
+fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+// Leitura de titulo com prazos curtos e token proprio do escopo local: se o T3 sumir
+// ou a ponte estiver parando, o aviso sai com o texto generico em menos de 1 s.
+fn fetch_title(base: str, thread: Option<str>, client: mcp.ClientOptions) -> Option<str>
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let tid: str = match thread {
+        .Some(t) => t.clone(),
+        .None => return Option.None,
+    }
+    if tid.len == 0u64 { return Option.None }
+    let opts: mcp.ClientOptions = mcp.ClientOptions {
+        connect_timeout_ms: min_u64(client.connect_timeout_ms, 250u64),
+        headers_timeout_ms: min_u64(client.headers_timeout_ms, 250u64),
+        query_timeout_ms: min_u64(client.query_timeout_ms, 300u64),
+        max_response_bytes: client.max_response_bytes,
+        page_limit: client.page_limit,
+        max_total: client.max_total,
+        max_pages: client.max_pages,
+    }
+    let res: Result<mcp.ThreadInfo, mcp.McpError> = scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        mcp.read_thread(base, tid, opts, tok)
+    }
+    match res {
+        .Ok(info) => clean_title(info.title),
+        .Err(_) => Option.None,
+    }
+}
+
+fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b <= 0i64 { return a }
+    if a > 9_000_000_000_000_000_000i64 - b { return 9_000_000_000_000_000_000i64 }
+    a + b
+}
+
+fn ttl_i64(ms: u64) -> i64 {
+    if ms > 9_000_000_000_000_000_000u64 { 9_000_000_000_000_000_000i64 } else { ms.to_i64() }
+}
+
+// ---------------------------------------------------------------------------
+// Sink: mcp.EventSink -> fatos, filas e cursor numa transacao
+// ---------------------------------------------------------------------------
+
+// O aviso sintetico cobre so o pedido que ja esperava quando ele saiu. Pedido aberto
+// depois, na mesma execucao, e outro pedido e avisa. None = banco indisponivel.
+fn waiting_suppressed(db: view std.sync.Shared<std.sync.Mutex<store.Store>>, mem: view std.sync.Shared<std.sync.Mutex<MemState>>, thread: str, occurred_at: str) -> Option<bool> needs { std.sys.Fs, std.sys.Clock } {
+    let runs: Vec<str> = std.sync.Shared.with_mutex<MemState, Vec<str>>(mem, |mut m: MemState| -> Vec<str> {
+        let out: Vec<str> = Vec.new()
+        match seen_find(m.seen, thread) {
+            .Some(e) => out.push(if e.latest_run_id.len > 0u64 { e.latest_run_id.clone() } else { "none".clone() }),
+            .None => (),
+        }
+        let i: u64 = 0u64
+        while i < m.waiting_marked.len() {
+            let e: WaitingMark = m.waiting_marked.get(i) ?? WaitingMark { thread: "".clone(), run: "".clone() }
+            if e.thread == thread && out.len() == 0u64 { out.push(e.run.clone()) }
+            i += 1u64
+        }
+        out
+    })
+    if runs.len() == 0u64 { return Option.Some(false) }
+    let run: str = runs.get(0u64) ?? "none".clone()
+    let fid: str = "thread.waiting:${thread}:${run}"
+    let res: Result<Option<i64>, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<Option<i64>, store.StoreError>>(db, |mut st: store.Store| -> Result<Option<i64>, store.StoreError> {
+        let r: Result<Option<i64>, store.StoreError> = try { Result.Ok(store.fact_time(mut st, fid.clone())?) } catch { e => Result.Err(e) }
+        r
+    })
+    match res {
+        .Err(_) => Option.None,
+        .Ok(o) => match o {
+            .None => Option.Some(false),
+            .Some(ms) => Option.Some(occurred_at.len > 0u64 && !iso_before(iso_from_ms(ms), occurred_at)),
+        },
+    }
+}
+
+fn deliver_silent(db: view std.sync.Shared<std.sync.Mutex<store.Store>>, fact_id: str, fact_type: str, name: str, cursor: Option<str>, now: i64) -> mcp.SinkResult needs { std.sys.Fs, std.sys.Clock } {
+    if db_record_silent(db, fact_id, fact_type, Option.Some(name.clone()), cursor, now) {
+        mcp.SinkResult.Accepted
+    } else {
+        mcp.SinkResult.Failed
+    }
+}
+
+fn deliver_run_settled(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    base: str,
+    rules: Vec<ChannelRule>,
+    locale: Locale,
+    client: mcp.ClientOptions,
+    ev: mcp.Event,
+    fact_id: str,
+    now: i64,
+) -> mcp.SinkResult needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let cursor: Option<str> = ev.cursor.clone()
+    let name: str = ev.name.clone()
+    let outcome: str = match ev.outcome.clone() {
+        .Some(o) => o,
+        .None => return deliver_silent(db, fact_id, "run.ignored", name, cursor, now),
+    }
+    let nt: NoticeType = match outcome_notice(outcome) {
+        .Some(t) => t,
+        .None => return deliver_silent(db, fact_id, "run.ignored", name, cursor, now),
+    }
+    // Termino de execucao de subagente nao avisa, mas o cursor avanca.
+    if ev.is_subagent_child {
+        return deliver_silent(db, fact_id, "run.settled", name, cursor, now)
+    }
+    let title: Option<str> = fetch_title(base, ev.thread_id.clone(), client)
+    let occurred: str = if ev.occurred_at.len > 0u64 { ev.occurred_at.clone() } else { iso_from_ms(now) }
+    let payloads: Vec<store.ChannelPayload> = make_payloads(rules, nt, fact_id.clone(), occurred, title, "", "", locale)
+    let ok: bool = db_record_notice(db, fact_id, notice_tag(nt), payloads, Option.Some(name), cursor, now)
+    if ok { mcp.SinkResult.Accepted } else { mcp.SinkResult.Failed }
+}
+
+fn deliver_needs_input(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    mem: view std.sync.Shared<std.sync.Mutex<MemState>>,
+    base: str,
+    rules: Vec<ChannelRule>,
+    locale: Locale,
+    request_ttl_ms: u64,
+    client: mcp.ClientOptions,
+    ev: mcp.Event,
+    fact_id: str,
+    now: i64,
+) -> mcp.SinkResult needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let cursor: Option<str> = ev.cursor.clone()
+    let name: str = ev.name.clone()
+    let req: str = match ev.request_id.clone() {
+        .Some(r) => r,
+        .None => return deliver_silent(db, fact_id, "request.ignored", name, cursor, now),
+    }
+    if req.len == 0u64 { return deliver_silent(db, fact_id, "request.ignored", name, cursor, now) }
+    let thread: str = match ev.thread_id.clone() {
+        .Some(t) => t,
+        .None => return deliver_silent(db, fact_id, "request.ignored", name, cursor, now),
+    }
+    if thread.len == 0u64 { return deliver_silent(db, fact_id, "request.ignored", name, cursor, now) }
+    let kind: str = normalize_kind(match ev.kind.clone() { .Some(k) => k, .None => "".clone() })
+    let resolved_id: str = input_resolved_fact_id(req.clone())
+    // Resolucao que chegou antes da abertura (streams separados): nada de abrir pedido nem avisar.
+    match db_has_fact(db, resolved_id.clone()) {
+        .Some(true) => return deliver_silent(db, fact_id, "request.opened.silent", name, cursor, now),
+        .None => return mcp.SinkResult.Failed,
+        .Some(false) => (),
+    }
+    let suppress: bool = match waiting_suppressed(db, mem, thread.clone(), ev.occurred_at.clone()) {
+        .Some(v) => v,
+        .None => return mcp.SinkResult.Failed,
+    }
+    let expires: i64 = sat_add_i64(now, ttl_i64(request_ttl_ms))
+    let occurred: str = if ev.occurred_at.len > 0u64 { ev.occurred_at.clone() } else { iso_from_ms(now) }
+    let title: Option<str> = if suppress { Option.None } else { fetch_title(base, ev.thread_id.clone(), client) }
+    let tent: u64 = 0u64
+    while tent < 5u64 {
+        tent += 1u64
+        let payloads: Vec<store.ChannelPayload> = Vec.new()
+        let refs: Vec<store.ChannelRef> = Vec.new()
+        if !suppress {
+            match build_request_opened(rules.clone(), fact_id.clone(), occurred.clone(), title.clone(), kind.clone(), req.clone(), expires, locale) {
+                Option.Some(v) => {
+                    payloads = v.0.clone()
+                    refs = v.1.clone()
+                },
+                Option.None => return mcp.SinkResult.Failed,
+            }
+        }
+        let res: Result<store.RecordRequestResult, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<store.RecordRequestResult, store.StoreError>>(db, |mut st: store.Store| -> Result<store.RecordRequestResult, store.StoreError> {
+            let r: Result<store.RecordRequestResult, store.StoreError> = try {
+                if store.has_fact(mut st, resolved_id.clone())? {
+                    let empty: Vec<store.ChannelPayload> = Vec.new()
+                    let _ = store.record_event(mut st, fact_id.clone(), "request.opened.silent", empty, Option.Some(name.clone()), cursor.clone(), now)?
+                    Result.Ok(store.RecordRequestResult.Repeated)
+                } else {
+                    let ft: str = if payloads.len() == 0u64 { "request.opened.silent".clone() } else { notice_tag(NoticeType.RequestOpened) }
+                    let rr: store.RecordRequestResult = store.record_request(mut st, fact_id.clone(), ft, payloads.clone(), Option.Some(name.clone()), cursor.clone(), req.clone(), thread.clone(), expires, refs.clone(), now)?
+                    Result.Ok(rr)
+                }
+            } catch { e => Result.Err(e) }
+            r
+        })
+        match res {
+            .Ok(store.RecordRequestResult.RefCollision) => (),
+            .Ok(_) => return mcp.SinkResult.Accepted,
+            .Err(_) => return mcp.SinkResult.Failed,
+        }
+    }
+    mcp.SinkResult.Failed
+}
+
+fn apply_resolution(
+    mut st: store.Store,
+    req: str,
+    outcome: store.FinishOutcome,
+    df_str: str,
+    now: i64,
+    fact_id: str,
+    payloads: Vec<store.ChannelPayload>,
+    name: str,
+    cursor: Option<str>,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { store.StoreError } {
+    let spec1: store.NoticeSpec = store.NoticeSpec { fact_id: fact_id.clone(), fact_type: notice_tag(NoticeType.RequestResolved), payloads: payloads.clone(), stream: Option.Some(name.clone()), cursor: cursor.clone() }
+    let r1: store.FinishResult = store.finish_request(mut st, req.clone(), outcome, now, Option.None, Option.None, Option.Some(spec1))?
+    match r1 {
+        .Finished => return true,
+        .NotFound => (),
+        .AlreadyFinished => (),
+        .Invalid => (),
+    }
+    if outcome is store.FinishOutcome.Confirmed {
+        // Pedido aberto sem canal vencedor: a decisao veio de fora (app do T3).
+        let spec2: store.NoticeSpec = store.NoticeSpec { fact_id: fact_id.clone(), fact_type: notice_tag(NoticeType.RequestResolved), payloads: payloads.clone(), stream: Option.Some(name.clone()), cursor: cursor.clone() }
+        let r2: store.FinishResult = store.finish_request(mut st, req.clone(), store.FinishOutcome.AlreadyDecided, now, Option.Some(df_str.clone()), Option.Some("external".clone()), Option.Some(spec2))?
+        match r2 {
+            .Finished => return true,
+            .NotFound => (),
+            .AlreadyFinished => (),
+            .Invalid => (),
+        }
+    }
+    // Pedido que a ponte nunca viu, ou ja encerrado: so registra o fato silencioso e avanca o cursor.
+    let empty: Vec<store.ChannelPayload> = Vec.new()
+    let _ = store.record_event(mut st, fact_id.clone(), "request.resolved.silent", empty, Option.Some(name.clone()), cursor.clone(), now)?
+    true
+}
+
+fn deliver_input_resolved(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    base: str,
+    rules: Vec<ChannelRule>,
+    locale: Locale,
+    client: mcp.ClientOptions,
+    ev: mcp.Event,
+    fact_id: str,
+    now: i64,
+) -> mcp.SinkResult needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let cursor: Option<str> = ev.cursor.clone()
+    let name: str = ev.name.clone()
+    let req: str = match ev.request_id.clone() {
+        .Some(r) => r,
+        .None => return deliver_silent(db, fact_id, "request.ignored", name, cursor, now),
+    }
+    if req.len == 0u64 { return deliver_silent(db, fact_id, "request.ignored", name, cursor, now) }
+    let kind: str = normalize_kind(match ev.kind.clone() { .Some(k) => k, .None => "".clone() })
+    let resolution: str = match ev.resolution.clone() { .Some(r) => r, .None => "".clone() }
+    let outcome: store.FinishOutcome = if resolution == "resolved" { store.FinishOutcome.Confirmed }
+        else if resolution == "cancelled" { store.FinishOutcome.Cancelled }
+        else { store.FinishOutcome.Expired }
+    let title: Option<str> = fetch_title(base, ev.thread_id.clone(), client)
+    let occurred: str = if ev.occurred_at.len > 0u64 { ev.occurred_at.clone() } else { iso_from_ms(now) }
+    let payloads: Vec<store.ChannelPayload> = make_payloads(rules, NoticeType.RequestResolved, fact_id.clone(), occurred, title, kind, "", locale)
+    let df_str: str = if resolution.len > 0u64 { resolution.clone() } else { "resolved".clone() }
+    let res: Result<bool, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<bool, store.StoreError>>(db, |mut st: store.Store| -> Result<bool, store.StoreError> {
+        let r: Result<bool, store.StoreError> = try {
+            Result.Ok(apply_resolution(mut st, req.clone(), outcome, df_str.clone(), now, fact_id.clone(), payloads.clone(), name.clone(), cursor.clone())?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+    match res {
+        .Ok(_) => mcp.SinkResult.Accepted,
+        .Err(_) => mcp.SinkResult.Failed,
+    }
+}
+
+fn deliver_event(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    mem: view std.sync.Shared<std.sync.Mutex<MemState>>,
+    base: str,
+    rules: Vec<ChannelRule>,
+    locale: Locale,
+    request_ttl_ms: u64,
+    client: mcp.ClientOptions,
+    ev: mcp.Event,
+) -> mcp.SinkResult needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let now: i64 = now_ms()
+    let cursor: Option<str> = ev.cursor.clone()
+    let fact_id: str = if ev.id.len > 0u64 {
+        ev.id.clone()
+    } else {
+        let fb: str = "event.invalid:"
+        match cursor.clone() {
+            .Some(c) => fb.push(c),
+            .None => fb.push("none"),
+        }
+        fb
+    }
+    let etype: str = ev.event_type.clone()
+    if etype == STREAM_RUN_SETTLED {
+        return deliver_run_settled(db, base, rules, locale, client, ev, fact_id, now)
+    }
+    if etype == STREAM_NEEDS_INPUT {
+        return deliver_needs_input(db, mem, base, rules, locale, request_ttl_ms, client, ev, fact_id, now)
+    }
+    if etype == STREAM_INPUT_RESOLVED {
+        return deliver_input_resolved(db, base, rules, locale, client, ev, fact_id, now)
+    }
+    deliver_silent(db, fact_id, "event.ignored", ev.name.clone(), cursor, now)
+}
+
+layer EventsSink(
+    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    mem: std.sync.Shared<std.sync.Mutex<MemState>>,
+    base: str,
+    rules: Vec<ChannelRule>,
+    locale: Locale,
+    request_ttl_ms: u64,
+    client: mcp.ClientOptions,
+): mcp.EventSink
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    fn deliver(ev: mcp.Event) -> mcp.SinkResult {
+        deliver_event(db, mem, base.clone(), rules.clone(), locale, request_ttl_ms, client, ev)
+    }
+}
+
+fn set_u64_at(v: Vec<u64>, i: u64, val: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let k: u64 = 0u64
+    while k < v.len() {
+        if k == i { out.push(val) } else { out.push(vget_u64(v, k)) }
+        k += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Alertas da ponte (um por episodio, duravel entre reinicios)
+// ---------------------------------------------------------------------------
+
+fn mem_apply_stream(mut m: MemState, slot: u64, code: u64) {
+    // code: 0 connected, 1 unreachable, 2 reconnecting, 3 server_starting,
+    //       4 token_refused, 5 insufficient_scope, 6 protocol_incompatible
+    if code == 0u64 {
+        m.slot_ok = set_u64_at(m.slot_ok, slot, 1u64)
+        m.saw_unreachable = set_u64_at(m.saw_unreachable, slot, 0u64)
+        m.saw_token = set_u64_at(m.saw_token, slot, 0u64)
+        m.saw_scope = set_u64_at(m.saw_scope, slot, 0u64)
+        m.saw_protocol = set_u64_at(m.saw_protocol, slot, 0u64)
+        return ()
+    }
+    m.slot_ok = set_u64_at(m.slot_ok, slot, 0u64)
+    if code == 1u64 || code == 3u64 { m.saw_unreachable = set_u64_at(m.saw_unreachable, slot, 1u64) }
+    if code == 4u64 { m.saw_token = set_u64_at(m.saw_token, slot, 1u64) }
+    if code == 5u64 { m.saw_scope = set_u64_at(m.saw_scope, slot, 1u64) }
+    if code == 6u64 { m.saw_protocol = set_u64_at(m.saw_protocol, slot, 1u64) }
+}
+
+fn alert_episode_ids(k: u64, n: u64) -> (str, str) {
+    let key: str = alert_code(k)
+    let ns: str = "${n}"
+    let a: str = "bridge.alert:${key}:${ns}"
+    let r: str = "bridge.alert:recovered:${key}:${ns}"
+    (a, r)
+}
+
+fn alert_scan_and_record(
+    mut st: store.Store,
+    rules: Vec<ChannelRule>,
+    locale: Locale,
+    k: u64,
+    now: i64,
+    open_episode: bool,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { store.StoreError } {
+    let n: u64 = 1u64
+    while n <= MAX_ALERT_EPISODES {
+        let (aid, rid): (str, str) = alert_episode_ids(k, n)
+        let has_a: bool = store.has_fact(mut st, aid.clone())?
+        if !has_a {
+            if open_episode {
+                let payloads: Vec<store.ChannelPayload> = make_payloads(rules.clone(), NoticeType.BridgeAlert, aid.clone(), iso_from_ms(now), Option.None, "", alert_code(k), locale)
+                let _ = store.record_event(mut st, aid.clone(), notice_tag(NoticeType.BridgeAlert), payloads, Option.None, Option.None, now)?
+            }
+            return false
+        }
+        let has_r: bool = store.has_fact(mut st, rid.clone())?
+        if !has_r {
+            if !open_episode {
+                let payloads: Vec<store.ChannelPayload> = make_payloads(rules.clone(), NoticeType.BridgeAlert, rid.clone(), iso_from_ms(now), Option.None, "", "recovered".clone(), locale)
+                let _ = store.record_event(mut st, rid.clone(), notice_tag(NoticeType.BridgeAlert), payloads, Option.None, Option.None, now)?
+            }
+            return true
+        }
+        n += 1u64
+    }
+    false
+}
+
+fn evaluate_alerts(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    mem: view std.sync.Shared<std.sync.Mutex<MemState>>,
+    rules: Vec<ChannelRule>,
+    locale: Locale,
+    alert_after_ms: u64,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let now: i64 = now_ms()
+    let snap: AlertEval = std.sync.Shared.with_mutex<MemState, AlertEval>(mem, |mut m: MemState| -> AlertEval {
+        let ok0: u64 = vget_u64(m.slot_ok, 0u64)
+        let ok1: u64 = vget_u64(m.slot_ok, 1u64)
+        let ok2: u64 = vget_u64(m.slot_ok, 2u64)
+        let any_ok: bool = ok0 != 0u64 || ok1 != 0u64 || ok2 != 0u64
+        let saw_u: bool = vget_u64(m.saw_unreachable, 0u64) != 0u64 || vget_u64(m.saw_unreachable, 1u64) != 0u64 || vget_u64(m.saw_unreachable, 2u64) != 0u64
+        let unreach: u64 = if !any_ok && saw_u { 1u64 } else { 0u64 }
+        let tok: u64 = if (ok0 == 0u64 && vget_u64(m.saw_token, 0u64) != 0u64) || (ok1 == 0u64 && vget_u64(m.saw_token, 1u64) != 0u64) || (ok2 == 0u64 && vget_u64(m.saw_token, 2u64) != 0u64) { 1u64 } else { 0u64 }
+        let scp: u64 = if (ok0 == 0u64 && vget_u64(m.saw_scope, 0u64) != 0u64) || (ok1 == 0u64 && vget_u64(m.saw_scope, 1u64) != 0u64) || (ok2 == 0u64 && vget_u64(m.saw_scope, 2u64) != 0u64) { 1u64 } else { 0u64 }
+        let pro: u64 = if (ok0 == 0u64 && vget_u64(m.saw_protocol, 0u64) != 0u64) || (ok1 == 0u64 && vget_u64(m.saw_protocol, 1u64) != 0u64) || (ok2 == 0u64 && vget_u64(m.saw_protocol, 2u64) != 0u64) { 1u64 } else { 0u64 }
+        let act: Vec<u64> = Vec.new()
+        act.push(unreach); act.push(tok); act.push(scp); act.push(pro)
+        let since_new: Vec<i64> = Vec.new()
+        let close_now: Vec<u64> = Vec.new()
+        let rc_new: Vec<u64> = Vec.new()
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let c: u64 = vget_u64(act, k)
+            let old: i64 = vget_i64(m.cond_since, k)
+            let rc_old: u64 = vget_u64(m.recovery_checked, k)
+            if c != 0u64 {
+                if old == 0i64 { since_new.push(now) } else { since_new.push(old) }
+                rc_new.push(0u64)
+                close_now.push(0u64)
+            } else {
+                since_new.push(0i64)
+                // Fecha episodio aberto se a condicao acabou de cair nesta execucao ou
+                // se, depois de reiniciar, a primeira checagem saudavel encontra episodio aberto.
+                let need: u64 = if old != 0i64 || (any_ok && rc_old == 0u64) { 1u64 } else { 0u64 }
+                if need != 0u64 { rc_new.push(1u64) } else { rc_new.push(rc_old) }
+                close_now.push(need)
+            }
+            k += 1u64
+        }
+        m.cond_since = since_new.clone()
+        m.recovery_checked = rc_new.clone()
+        AlertEval { active: act, since: since_new, close_now: close_now, saved: m.alert_saved.clone() }
+    })
+    let thr: i64 = ttl_i64(alert_after_ms)
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let active: u64 = vget_u64(snap.active, k)
+        let since: i64 = vget_i64(snap.since, k)
+        let ready: bool = active != 0u64 && (if k == 1u64 || k == 2u64 { true } else { now - since >= thr })
+        if active != 0u64 && ready && vget_u64(snap.saved, k) == 0u64 {
+            let res: Result<bool, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<bool, store.StoreError>>(db, |mut st: store.Store| -> Result<bool, store.StoreError> {
+                let r: Result<bool, store.StoreError> = try { Result.Ok(alert_scan_and_record(mut st, rules.clone(), locale, k, now, true)?) } catch { e => Result.Err(e) }
+                r
+            })
+            // Gravado uma vez, o episodio nao volta ao banco a cada avaliacao; com erro, tenta de novo.
+            if res is .Ok(_) {
+                std.sync.Shared.with_mutex<MemState, ()>(mem, |mut m: MemState| -> () { m.alert_saved = set_u64_at(m.alert_saved, k, 1u64) })
+            }
+        } else if active == 0u64 && vget_u64(snap.close_now, k) != 0u64 {
+            // So ha aviso de volta ao normal quando a condicao estava ativa nesta execucao
+            // e deixou de estar; reiniciar com o T3 ainda fora nao inventa recuperacao.
+            let res: Result<bool, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<bool, store.StoreError>>(db, |mut st: store.Store| -> Result<bool, store.StoreError> {
+                let r: Result<bool, store.StoreError> = try { Result.Ok(alert_scan_and_record(mut st, rules.clone(), locale, k, now, false)?) } catch { e => Result.Err(e) }
+                r
+            })
+            // Sem gravar, a volta ao normal fica pendente para a proxima avaliacao saudavel.
+            let fechado: u64 = if res is .Ok(_) { 1u64 } else { 0u64 }
+            std.sync.Shared.with_mutex<MemState, ()>(mem, |mut m: MemState| -> () {
+                m.recovery_checked = set_u64_at(m.recovery_checked, k, fechado)
+                m.alert_saved = set_u64_at(m.alert_saved, k, 0u64)
+            })
+        }
+        k += 1u64
+    }
+}
+
+fn process_notice(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    mem: view std.sync.Shared<std.sync.Mutex<MemState>>,
+    rules: Vec<ChannelRule>,
+    locale: Locale,
+    alert_after_ms: u64,
+    stats: view std.sync.Shared<std.sync.Mutex<StreamCounters>>,
+    notice: mcp.Notice,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let kind: str = mcp.Notice.kind(notice.clone())
+    let name: str = match notice {
+        mcp.Notice.Connected { name } => name.clone(),
+        mcp.Notice.Reconnecting { name, .. } => name.clone(),
+        mcp.Notice.ServerStarting { name } => name.clone(),
+        mcp.Notice.TokenRefused { name } => name.clone(),
+        mcp.Notice.InsufficientScope { name } => name.clone(),
+        mcp.Notice.Truncated { name, .. } => name.clone(),
+        mcp.Notice.EventRejected { name, .. } => name.clone(),
+        mcp.Notice.ProtocolIncompatible { name, .. } => name.clone(),
+        mcp.Notice.Unreachable { name, .. } => name.clone(),
+    }
+    if kind == "truncated" || kind == "event_rejected" {
+        std.sync.Shared.with_mutex<MemState, ()>(mem, |mut m: MemState| -> () {
+            m.reconcile_pending = true
+        })
+        // Evento ilegivel pulado pelo cliente: grava o cursor avancado como fato silencioso
+        // para a reconexao nao reenviar o mesmo evento recusado em laco.
+        if kind == "event_rejected" {
+            match notice.clone() {
+                mcp.Notice.EventRejected { name: rn, detail: _rd, cursor: rc } => {
+                    let fid_r: str = "event.rejected:${rn}:${rc}"
+                    let _ = db_record_silent(db, fid_r, "event.rejected", Option.Some(rn.clone()), Option.Some(rc.clone()), now_ms())
+                },
+                _ => (),
+            }
+        }
+    } else {
+        let slot_opt: Option<u64> = if name == STREAM_RUN_SETTLED { Option.Some(0u64) }
+            else if name == STREAM_NEEDS_INPUT { Option.Some(1u64) }
+            else if name == STREAM_INPUT_RESOLVED { Option.Some(2u64) }
+            else { Option.None }
+        let code: u64 = if kind == "connected" { 0u64 }
+            else if kind == "unreachable" { 1u64 }
+            else if kind == "reconnecting" { 2u64 }
+            else if kind == "server_starting" { 3u64 }
+            else if kind == "token_refused" { 4u64 }
+            else if kind == "insufficient_scope" { 5u64 }
+            else if kind == "protocol_incompatible" { 6u64 }
+            else { 7u64 }
+        match slot_opt {
+            .Some(slot) => {
+                std.sync.Shared.with_mutex<MemState, ()>(mem, |mut m: MemState| -> () {
+                    mem_apply_stream(mut m, slot, code)
+                })
+            },
+            .None => (),
+        }
+    }
+    evaluate_alerts(db, mem, rules, locale, alert_after_ms)
+    let count: u64 = std.sync.Shared.with_mutex<MemState, u64>(mem, |mut m: MemState| -> u64 {
+        vget_u64(m.slot_ok, 0u64) + vget_u64(m.slot_ok, 1u64) + vget_u64(m.slot_ok, 2u64)
+    })
+    std.sync.Shared.with_mutex<StreamCounters, ()>(stats, |mut c: StreamCounters| -> () {
+        c.connected = count
+    })
+}
+
+layer EventsNotice(
+    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    mem: std.sync.Shared<std.sync.Mutex<MemState>>,
+    rules: Vec<ChannelRule>,
+    locale: Locale,
+    alert_after_ms: u64,
+    stats: std.sync.Shared<std.sync.Mutex<StreamCounters>>,
+): mcp.NoticeSink needs { std.sys.Fs, std.sys.Clock } {
+    fn notify(notice: mcp.Notice) {
+        process_notice(db, mem, rules.clone(), locale, alert_after_ms, stats, notice)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reconciliacao com list_threads/read_thread
+// ---------------------------------------------------------------------------
+
+fn empty_summary() -> mcp.ThreadSummary {
+    mcp.ThreadSummary { thread_id: "".clone(), title: "".clone(), status: "".clone(), latest_run_id: Option.None, waiting_for_input: false, is_subagent: false, updated_at: "".clone(), archived_at: Option.None }
+}
+
+fn find_summary(list: Vec<mcp.ThreadSummary>, tid: str) -> Option<mcp.ThreadSummary> {
+    let i: u64 = 0u64
+    while i < list.len() {
+        let s: mcp.ThreadSummary = list.get(i) ?? empty_summary()
+        if s.thread_id == tid { return Option.Some(s) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn open_reqs_has_thread(reqs: Vec<store.OpenRequest>, tid: str) -> bool {
+    let i: u64 = 0u64
+    while i < reqs.len() {
+        let r: store.OpenRequest = reqs.get(i) ?? store.OpenRequest { id: "".clone(), thread: "".clone(), expira_em: 0i64 }
+        if r.thread == tid { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn find_run_completed(runs: Vec<mcp.ThreadRun>, run_id: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < runs.len() {
+        let r: mcp.ThreadRun = runs.get(i) ?? mcp.ThreadRun { id: "".clone(), status: "".clone(), started_at: Option.None, completed_at: Option.None }
+        if r.id == run_id {
+            match r.completed_at {
+                .Some(c) => return Option.Some(c.clone()),
+                .None => return Option.None,
+            }
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+// Erro que diz respeito a uma thread (apagada, ilegivel, grande demais), nao ao T3:
+// segue so com o que a lista informa, para uma thread ruim nao travar as outras.
+fn thread_only_error(k: mcp.ErrorKind) -> bool {
+    match k {
+        mcp.ErrorKind.NotFound => true,
+        mcp.ErrorKind.ToolError => true,
+        mcp.ErrorKind.MalformedResponse => true,
+        mcp.ErrorKind.ResponseTooLarge => true,
+        _ => false,
+    }
+}
+
+fn read_or_summary(base: str, s: mcp.ThreadSummary, client: mcp.ClientOptions, stop: std.tasks.CancelToken) -> Option<mcp.ThreadInfo>
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let res: Result<mcp.ThreadInfo, mcp.McpError> = mcp.read_thread(base, s.thread_id.clone(), client, stop)
+    match res {
+        .Ok(info) => Option.Some(info),
+        .Err(e) => if thread_only_error(e.kind) {
+            Option.Some(mcp.ThreadInfo { thread_id: s.thread_id.clone(), title: s.title.clone(), status: s.status.clone(), last_error: Option.None, runs: Vec.new() })
+        } else { Option.None },
+    }
+}
+
+fn recent_run(run: mcp.ThreadRun, floor: str) -> bool {
+    let quando: str = match run.completed_at { .Some(c) => c.clone(), .None => match run.started_at { .Some(b) => b.clone(), .None => "".clone() } }
+    quando.len > 0u64 && !iso_before(quando, floor)
+}
+
+fn fallback_occurred(s: mcp.ThreadSummary, now: i64) -> str {
+    if s.updated_at.len > 0u64 { s.updated_at.clone() } else { iso_from_ms(now) }
+}
+
+fn close_stale_request(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    req_id: str,
+    fact_id: str,
+    payloads: Vec<store.ChannelPayload>,
+    now: i64,
+) -> Result<bool, store.StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex<store.Store, Result<bool, store.StoreError>>(db, |mut st: store.Store| -> Result<bool, store.StoreError> {
+        let r: Result<bool, store.StoreError> = try {
+            let spec1: store.NoticeSpec = store.NoticeSpec { fact_id: fact_id.clone(), fact_type: notice_tag(NoticeType.RequestResolved), payloads: payloads.clone(), stream: Option.None, cursor: Option.None }
+            let r1: store.FinishResult = store.finish_request(mut st, req_id.clone(), store.FinishOutcome.Confirmed, now, Option.None, Option.None, Option.Some(spec1))?
+            let done1: bool = match r1 {
+                .Finished => true,
+                .AlreadyFinished => true,
+                .NotFound => true,
+                .Invalid => false,
+            }
+            if done1 {
+                Result.Ok(true)
+            } else {
+                let spec2: store.NoticeSpec = store.NoticeSpec { fact_id: fact_id.clone(), fact_type: notice_tag(NoticeType.RequestResolved), payloads: payloads.clone(), stream: Option.None, cursor: Option.None }
+                let r2: store.FinishResult = store.finish_request(mut st, req_id.clone(), store.FinishOutcome.AlreadyDecided, now, Option.Some("resolved".clone()), Option.Some("external".clone()), Option.Some(spec2))?
+                match r2 {
+                    .Finished => Result.Ok(true),
+                    .AlreadyFinished => Result.Ok(true),
+                    .NotFound => Result.Ok(true),
+                    .Invalid => Result.Ok(false),
+                }
+            }
+        } catch { e => Result.Err(e) }
+        r
+    })
+}
+
+fn reconcile_apply(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    mem: view std.sync.Shared<std.sync.Mutex<MemState>>,
+    base: str,
+    client: mcp.ClientOptions,
+    stop: std.tasks.CancelToken,
+    rules: Vec<ChannelRule>,
+    locale: Locale,
+    now: i64,
+    list: mcp.ThreadList,
+    baseline_pass: bool,
+) -> u64 needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let open_res: Result<Vec<store.OpenRequest>, store.StoreError> = db_open_requests(db)
+    let open_reqs: Vec<store.OpenRequest> = match open_res {
+        .Ok(v) => v,
+        .Err(_) => return 2u64,
+    }
+    let prev_seen: Vec<ThreadSeen> = std.sync.Shared.with_mutex<MemState, Vec<ThreadSeen>>(mem, |mut m: MemState| -> Vec<ThreadSeen> { m.seen.clone() })
+    let wait_st: Vec<Streak> = std.sync.Shared.with_mutex<MemState, Vec<Streak>>(mem, |mut m: MemState| -> Vec<Streak> { m.wait_streak.clone() })
+    let old_notwait: Vec<Streak> = std.sync.Shared.with_mutex<MemState, Vec<Streak>>(mem, |mut m: MemState| -> Vec<Streak> { m.notwait_streak.clone() })
+    let wait_marks: Vec<WaitingMark> = std.sync.Shared.with_mutex<MemState, Vec<WaitingMark>>(mem, |mut m: MemState| -> Vec<WaitingMark> { m.waiting_marked.clone() })
+    let floor: str = iso_from_ms(now - RECONCILE_MAX_AGE_MS)
+    let new_seen: Vec<ThreadSeen> = Vec.new()
+    let failed: bool = false
+    let i: u64 = 0u64
+    while i < list.threads.len() {
+        let summary: mcp.ThreadSummary = list.threads.get(i) ?? empty_summary()
+        let tid: str = summary.thread_id.clone()
+        let latest_s: str = match summary.latest_run_id.clone() { .Some(r) => r, .None => "".clone() }
+        let prev: Option<ThreadSeen> = seen_find(prev_seen, tid.clone())
+        let changed: bool = match prev.clone() {
+            .None => true,
+            .Some(p) => p.updated_at != summary.updated_at || p.latest_run_id != latest_s || p.status != summary.status || p.waiting != summary.waiting_for_input,
+        }
+        let entry_ok: bool = true
+        if !baseline_pass && changed && !summary.is_subagent {
+            match read_or_summary(base.clone(), summary.clone(), client, stop) {
+                .None => {
+                    entry_ok = false
+                    if stop.is_cancelled() { return 2u64 }
+                },
+                .Some(info) => {
+                    let title_clean: Option<str> = match clean_title(info.title.clone()) {
+                        .Some(t) => Option.Some(t),
+                        .None => clean_title(summary.title.clone()),
+                    }
+                    let db_bad: bool = false
+                    let j: u64 = 0u64
+                    while j < info.runs.len() && !db_bad {
+                        let run: mcp.ThreadRun = info.runs.get(j) ?? mcp.ThreadRun { id: "".clone(), status: "".clone(), started_at: Option.None, completed_at: Option.None }
+                        if final_status(run.status.clone()) && run.id.len > 0u64 && recent_run(run.clone(), floor.clone()) {
+                            let fid: str = "thread.run_settled:${run.id}"
+                            match db_has_fact(db, fid.clone()) {
+                                .None => db_bad = true,
+                                .Some(true) => (),
+                                .Some(false) => {
+                                    match outcome_notice(run.status.clone()) {
+                                        .Some(nt) => {
+                                            let occurred: str = match run.completed_at.clone() {
+                                                .Some(c) => if c.len > 0u64 { c } else { fallback_occurred(summary.clone(), now) },
+                                                .None => fallback_occurred(summary.clone(), now),
+                                            }
+                                            let payloads: Vec<store.ChannelPayload> = make_payloads(rules.clone(), nt, fid.clone(), occurred, title_clean.clone(), "".clone(), "".clone(), locale)
+                                            if !db_record_notice(db, fid, notice_tag(nt), payloads, Option.None, Option.None, now) { db_bad = true }
+                                        },
+                                        .None => (),
+                                    }
+                                },
+                            }
+                        }
+                        j += 1u64
+                    }
+                    if !db_bad && final_status(summary.status.clone()) {
+                        match summary.latest_run_id.clone() {
+                            .Some(latest) => {
+                                let occurred_l: str = match find_run_completed(info.runs, latest.clone()) {
+                                    .Some(c) => if c.len > 0u64 { c } else { fallback_occurred(summary.clone(), now) },
+                                    .None => fallback_occurred(summary.clone(), now),
+                                }
+                                if latest.len > 0u64 && !iso_before(occurred_l.clone(), floor.clone()) {
+                                    let fid_l: str = "thread.run_settled:${latest}"
+                                    match db_has_fact(db, fid_l.clone()) {
+                                        .None => db_bad = true,
+                                        .Some(true) => (),
+                                        .Some(false) => {
+                                            match outcome_notice(summary.status.clone()) {
+                                                .Some(nt) => {
+                                                    let payloads_l: Vec<store.ChannelPayload> = make_payloads(rules.clone(), nt, fid_l.clone(), occurred_l, title_clean.clone(), "".clone(), "".clone(), locale)
+                                                    if !db_record_notice(db, fid_l, notice_tag(nt), payloads_l, Option.None, Option.None, now) { db_bad = true }
+                                                },
+                                                .None => (),
+                                            }
+                                        },
+                                    }
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                    if db_bad { entry_ok = false }
+                },
+            }
+        }
+        if entry_ok {
+            new_seen.push(ThreadSeen {
+                id: tid.clone(),
+                updated_at: summary.updated_at.clone(),
+                latest_run_id: latest_s.clone(),
+                status: summary.status.clone(),
+                waiting: summary.waiting_for_input,
+                is_subagent: summary.is_subagent,
+            })
+        } else {
+            match prev.clone() {
+                .Some(p) => new_seen.push(p),
+                .None => (),
+            }
+        }
+        // Pedido esperando ha duas voltas sem pedido aberto no banco: aviso sintetico, sem criar pedido.
+        if summary.waiting_for_input {
+            let has_open: bool = open_reqs_has_thread(open_reqs, tid.clone())
+            if has_open {
+                streak_set(mut wait_st, tid.clone(), 0u64)
+            } else {
+                let st: u64 = streak_get(wait_st, tid.clone())
+                if st == 0u64 {
+                    streak_set(mut wait_st, tid.clone(), 1u64)
+                } else {
+                    let run_s: str = if latest_s.len > 0u64 { latest_s.clone() } else { "none".clone() }
+                    let fid_w: str = "thread.waiting:${tid}:${run_s}"
+                    match db_has_fact(db, fid_w.clone()) {
+                        .None => failed = true,
+                        .Some(true) => {
+                            streak_set(mut wait_st, tid.clone(), 2u64)
+                            if !waiting_marked_check(wait_marks, tid.clone(), run_s.clone()) {
+                                wait_marks.push(WaitingMark { thread: tid.clone(), run: run_s.clone() })
+                            }
+                        },
+                        .Some(false) => {
+                            let title_w: Option<str> = clean_title(summary.title.clone())
+                            let occurred_w: str = if summary.updated_at.len > 0u64 { summary.updated_at.clone() } else { iso_from_ms(now) }
+                            let payloads_w: Vec<store.ChannelPayload> = make_payloads(rules.clone(), NoticeType.RequestOpened, fid_w.clone(), occurred_w, title_w, "unknown".clone(), "".clone(), locale)
+                            if db_record_notice(db, fid_w, notice_tag(NoticeType.RequestOpened), payloads_w, Option.None, Option.None, now) {
+                                streak_set(mut wait_st, tid.clone(), 2u64)
+                                if !waiting_marked_check(wait_marks, tid.clone(), run_s.clone()) {
+                                    wait_marks.push(WaitingMark { thread: tid.clone(), run: run_s.clone() })
+                                }
+                            } else {
+                                failed = true
+                            }
+                        },
+                    }
+                }
+            }
+        } else {
+            streak_set(mut wait_st, tid.clone(), 0u64)
+        }
+        i += 1u64
+    }
+    // Pedido aberto no banco cuja thread nao espera mais por duas voltas: encerrar com aviso.
+    let new_notwait: Vec<Streak> = Vec.new()
+    let oi: u64 = 0u64
+    while oi < open_reqs.len() {
+        let oreq: store.OpenRequest = open_reqs.get(oi) ?? store.OpenRequest { id: "".clone(), thread: "".clone(), expira_em: 0i64 }
+        let s_opt: Option<mcp.ThreadSummary> = find_summary(list.threads, oreq.thread.clone())
+        let still_waits: bool = match s_opt.clone() {
+            .Some(s) => s.waiting_for_input,
+            .None => true,
+        }
+        if !still_waits {
+            let s: mcp.ThreadSummary = match s_opt { .Some(v) => v, .None => empty_summary() }
+            let n: u64 = streak_get(old_notwait, oreq.id.clone()) + 1u64
+            if n >= 2u64 {
+                let fid_c: str = input_resolved_fact_id(oreq.id.clone())
+                let title_c: Option<str> = clean_title(s.title.clone())
+                let payloads_c: Vec<store.ChannelPayload> = make_payloads(rules.clone(), NoticeType.RequestResolved, fid_c.clone(), iso_from_ms(now), title_c, "unknown".clone(), "".clone(), locale)
+                match close_stale_request(db, oreq.id.clone(), fid_c, payloads_c, now) {
+                    .Ok(true) => (),
+                    .Ok(false) => {
+                        failed = true
+                        new_notwait.push(Streak { key: oreq.id.clone(), n: n })
+                    },
+                    .Err(_) => {
+                        failed = true
+                        new_notwait.push(Streak { key: oreq.id.clone(), n: n })
+                    },
+                }
+            } else {
+                new_notwait.push(Streak { key: oreq.id.clone(), n: n })
+            }
+        }
+        oi += 1u64
+    }
+    std.sync.Shared.with_mutex<MemState, ()>(mem, |mut m: MemState| -> () {
+        m.seen = new_seen.clone()
+        m.wait_streak = wait_st.clone()
+        m.notwait_streak = new_notwait.clone()
+        m.waiting_marked = wait_marks.clone()
+    })
+    if failed { 2u64 } else { 0u64 }
+}
+
+fn reconcile_once(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    mem: view std.sync.Shared<std.sync.Mutex<MemState>>,
+    base: str,
+    client: mcp.ClientOptions,
+    stop: std.tasks.CancelToken,
+    rules: Vec<ChannelRule>,
+    locale: Locale,
+) -> u64 needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let now: i64 = now_ms()
+    let list_res: Result<mcp.ThreadList, mcp.McpError> = mcp.list_threads(base, client, stop)
+    let list: mcp.ThreadList = match list_res {
+        .Ok(l) => l,
+        .Err(_) => return 2u64,
+    }
+    if !list.complete { return 1u64 }
+    if stop.is_cancelled() { return 2u64 }
+    let baseline_done: bool = std.sync.Shared.with_mutex<MemState, bool>(mem, |mut m: MemState| -> bool { m.baseline_done })
+    let baseline_pass: bool = false
+    if !baseline_done {
+        // Primeira reconciliacao completa: todo termino ja existente vira fato silencioso.
+        // Le os runs de cada thread nao-subagente para nao deixar execucoes antigas
+        // escondidas em recentRuns que virariam "novidade" quando a thread mudasse.
+        let i: u64 = 0u64
+        while i < list.threads.len() {
+            let s: mcp.ThreadSummary = list.threads.get(i) ?? empty_summary()
+            if !s.is_subagent {
+                match read_or_summary(base.clone(), s.clone(), client, stop) {
+                    .None => return 2u64,
+                    .Some(info) => {
+                        let j: u64 = 0u64
+                        while j < info.runs.len() {
+                            let run: mcp.ThreadRun = info.runs.get(j) ?? mcp.ThreadRun { id: "".clone(), status: "".clone(), started_at: Option.None, completed_at: Option.None }
+                            if final_status(run.status.clone()) && run.id.len > 0u64 {
+                                let fid: str = "thread.run_settled:${run.id}"
+                                if !db_record_silent(db, fid, "run.settled", Option.None, Option.None, now) { return 2u64 }
+                            }
+                            j += 1u64
+                        }
+                        if final_status(s.status.clone()) {
+                            match s.latest_run_id.clone() {
+                                .Some(run_l) => {
+                                    if run_l.len > 0u64 {
+                                        let fid_l: str = "thread.run_settled:${run_l}"
+                                        if !db_record_silent(db, fid_l, "run.settled", Option.None, Option.None, now) { return 2u64 }
+                                    }
+                                },
+                                .None => (),
+                            }
+                        }
+                    },
+                }
+            } else {
+                if final_status(s.status.clone()) {
+                    match s.latest_run_id.clone() {
+                        .Some(run_l) => {
+                            if run_l.len > 0u64 {
+                                let fid_l: str = "thread.run_settled:${run_l}"
+                                if !db_record_silent(db, fid_l, "run.settled", Option.None, Option.None, now) { return 2u64 }
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if !db_record_silent(db, BASELINE_FACT_ID.clone(), "bridge.baseline", Option.None, Option.None, now) { return 2u64 }
+        std.sync.Shared.with_mutex<MemState, ()>(mem, |mut m: MemState| -> () { m.baseline_done = true })
+        baseline_pass = true
+    }
+    reconcile_apply(db, mem, base, client, stop, rules, locale, now, list, baseline_pass)
+}
+
+// ---------------------------------------------------------------------------
+// Entrada principal: 3 streams + reconciliacao + alertas
+// ---------------------------------------------------------------------------
+
+pub fn run_events(
+    move db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: EventOptions,
+    client: mcp.ClientOptions,
+    stop: std.tasks.CancelToken,
+) -> ()
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    let stats: std.sync.Shared<std.sync.Mutex<StreamCounters>> = std.sync.Shared.new_mutex<StreamCounters>(new_stream_counters())
+    run_events_stats(move db, opts, client, stop, move stats)
+}
+
+pub fn run_events_stats(
+    move db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: EventOptions,
+    client: mcp.ClientOptions,
+    stop: std.tasks.CancelToken,
+    move stats: std.sync.Shared<std.sync.Mutex<StreamCounters>>,
+) -> ()
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    let baseline0: bool = false
+    let got0: bool = false
+    while !got0 && !stop.is_cancelled() {
+        match db_has_fact(db, BASELINE_FACT_ID.clone()) {
+            .Some(v) => {
+                baseline0 = v
+                got0 = true
+            },
+            .None => {
+                if stop.wait_timeout(100_000_000u64) { break }
+            },
+        }
+    }
+    if got0 {
+    let stats_notice: std.sync.Shared<std.sync.Mutex<StreamCounters>> = stats.share()
+    let rules: Vec<ChannelRule> = sanitize_rules(opts.rules.clone())
+    let mem: std.sync.Shared<std.sync.Mutex<MemState>> = std.sync.Shared.new_mutex<MemState>(new_mem(baseline0))
+    let db_sink: std.sync.Shared<std.sync.Mutex<store.Store>> = db.share()
+    let mem_sink: std.sync.Shared<std.sync.Mutex<MemState>> = mem.share()
+    let db_notice: std.sync.Shared<std.sync.Mutex<store.Store>> = db.share()
+    let mem_notice: std.sync.Shared<std.sync.Mutex<MemState>> = mem.share()
+    let db_rec: std.sync.Shared<std.sync.Mutex<store.Store>> = db.share()
+    let mem_rec: std.sync.Shared<std.sync.Mutex<MemState>> = mem.share()
+    provide {
+        EventsSink(db_sink, mem_sink, opts.base.clone(), rules.clone(), opts.locale, opts.request_ttl_ms, client),
+        EventsNotice(db_notice, mem_notice, rules.clone(), opts.locale, opts.unreachable_alert_ms, stats_notice),
+    } {
+        // parallel_for, e nao par_for: par_for agrupa itens pelo numero de nucleos, e aqui
+        // nenhum trabalho termina; com 2 nucleos, dois dos quatro nunca comecariam.
+        std.tasks.parallel_for(4u64, |idx: u64| {
+            if idx < 3u64 {
+                let name: str = if idx == 0u64 { STREAM_RUN_SETTLED.clone() }
+                    else if idx == 1u64 { STREAM_NEEDS_INPUT.clone() }
+                    else { STREAM_INPUT_RESOLVED.clone() }
+                let cursor_opt: Option<str> = Option.None
+                let got: bool = false
+                while !got && !stop.is_cancelled() {
+                    match db_get_cursor(db_rec, name.clone()) {
+                        .Ok(o) => {
+                            cursor_opt = o
+                            got = true
+                        },
+                        .Err(_) => {
+                            if stop.wait_timeout(50_000_000u64) { break }
+                        },
+                    }
+                }
+                if !stop.is_cancelled() {
+                    let res: Result<mcp.StreamOutcome, mcp.McpError> = mcp.run_stream(opts.base.clone(), name, cursor_opt, client, stop)
+                    let _ = res
+                }
+            } else {
+                let last_start: i64 = now_ms()
+                let retry_at: i64 = 0i64
+                let recon_ms: i64 = if opts.reconcile_ms < 1u64 { 1i64 } else { ttl_i64(opts.reconcile_ms) }
+                let retry_ms: i64 = if opts.retry_ms < 1u64 { 1i64 } else { ttl_i64(opts.retry_ms) }
+                let tick_ms: u64 = if opts.tick_ms < 5u64 { 5u64 } else if opts.tick_ms > 1000u64 { 1000u64 } else { opts.tick_ms }
+                let tick_ns: u64 = std.u64.saturating_mul(tick_ms, 1_000_000u64)
+                let last_alert_eval: i64 = 0i64
+                loop {
+                    if stop.is_cancelled() { break }
+                    let now_ev: i64 = now_ms()
+                    if now_ev - last_alert_eval >= 50i64 {
+                        last_alert_eval = now_ev
+                        evaluate_alerts(db_rec, mem_rec, rules.clone(), opts.locale, opts.unreachable_alert_ms)
+                    }
+                    let now: i64 = now_ms()
+                    let want: bool = std.sync.Shared.with_mutex<MemState, bool>(mem_rec, |mut m: MemState| -> bool {
+                        let p: bool = m.reconcile_pending
+                        m.reconcile_pending = false
+                        p
+                    })
+                    let due: bool = (now - last_start >= recon_ms) || (retry_at > 0i64 && now >= retry_at)
+                    if want || due {
+                        last_start = now
+                        retry_at = 0i64
+                        let out: u64 = reconcile_once(db_rec, mem_rec, opts.base.clone(), client, stop, rules.clone(), opts.locale)
+                        if out != 0u64 {
+                            retry_at = sat_add_i64(now, retry_ms)
+                        }
+                    }
+                    if stop.wait_timeout(tick_ns) { break }
+                }
+            }
+        })
+    }
+    std.sync.Shared.release_mutex_with<store.Store>(move db_sink) { move v => store.close_store(move v) }
+    std.sync.Shared.release_mutex<MemState>(move mem_sink)
+    std.sync.Shared.release_mutex_with<store.Store>(move db_notice) { move v => store.close_store(move v) }
+    std.sync.Shared.release_mutex<MemState>(move mem_notice)
+    std.sync.Shared.release_mutex<StreamCounters>(move stats_notice)
+    std.sync.Shared.release_mutex_with<store.Store>(move db_rec) { move v => store.close_store(move v) }
+    std.sync.Shared.release_mutex<MemState>(move mem_rec)
+    std.sync.Shared.release_mutex<MemState>(move mem)
+    }
+    std.sync.Shared.release_mutex<StreamCounters>(move stats)
+    std.sync.Shared.release_mutex_with<store.Store>(move db) { move v => store.close_store(move v) }
+    ()
+}

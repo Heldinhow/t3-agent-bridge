@@ -1,0 +1,589 @@
+namespace app
+
+// Daemon de producao (`ponte run <raiz>`): um processo, um Store compartilhado,
+// eventos + outbox + mailbox(s) + inbox HTTP + arbitro + recuperacao + limpeza.
+// O mutex do banco so e preso em operacoes locais; nenhuma rede sob o mutex.
+
+struct MailSpec {
+    pub channel: str,
+    pub mb: mailbox.Mailbox,
+}
+
+fn d_err(kind: str, detail: str) -> AppError {
+    AppError { kind: kind.clone(), detail: detail.clone() }
+}
+
+fn d_store_error(e: store.StoreError) -> AppError {
+    match e {
+        store.StoreError.Missing => d_err("database_missing", "ponte.sqlite"),
+        store.StoreError.Corrupt => d_err("database_corrupt", "ponte.sqlite"),
+        store.StoreError.SchemaTooNew => d_err("database_schema", "versao futura"),
+        store.StoreError.AlreadyExists => d_err("database_exists", "ponte.sqlite"),
+        store.StoreError.InvalidInput => d_err("store_error", "invalid_input"),
+        store.StoreError.Busy => d_err("store_error", "busy"),
+        store.StoreError.Full => d_err("store_error", "full"),
+        store.StoreError.Io => d_err("store_error", "io"),
+    }
+}
+
+fn d_store_name(e: store.StoreError) -> str {
+    match e {
+        store.StoreError.Missing => "missing",
+        store.StoreError.Corrupt => "corrupt",
+        store.StoreError.SchemaTooNew => "schema_too_new",
+        store.StoreError.AlreadyExists => "already_exists",
+        store.StoreError.InvalidInput => "invalid_input",
+        store.StoreError.Busy => "busy",
+        store.StoreError.Full => "full",
+        store.StoreError.Io => "io",
+    }
+}
+
+fn d_sync(shared: view std.sync.Shared<std.sync.Mutex<store.Store>>, ids: Vec<str>) -> Result<(), AppError>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<store.SyncChannelsResult, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<store.SyncChannelsResult, store.StoreError>>(shared, |mut st: store.Store| -> Result<store.SyncChannelsResult, store.StoreError> {
+        let r: Result<store.SyncChannelsResult, store.StoreError> = try {
+            Result.Ok(store.sync_channels(mut st, ids.clone())?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+    match res {
+        .Ok(_) => Result.Ok(()),
+        .Err(e) => Result.Err(d_store_error(e)),
+    }
+}
+
+fn d_cleanup(shared: view std.sync.Shared<std.sync.Mutex<store.Store>>, now: i64) -> Result<(), AppError>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<store.CleanupResult, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<store.CleanupResult, store.StoreError>>(shared, |mut st: store.Store| -> Result<store.CleanupResult, store.StoreError> {
+        let r: Result<store.CleanupResult, store.StoreError> = try {
+            Result.Ok(store.cleanup(mut st, now)?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+    match res {
+        .Ok(_) => Result.Ok(()),
+        .Err(e) => Result.Err(d_store_error(e)),
+    }
+}
+
+fn d_totals(shared: view std.sync.Shared<std.sync.Mutex<store.Store>>) -> Result<store.Totals, AppError>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<store.Totals, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<store.Totals, store.StoreError>>(shared, |mut st: store.Store| -> Result<store.Totals, store.StoreError> {
+        let r: Result<store.Totals, store.StoreError> = try {
+            Result.Ok(store.totals(mut st)?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+    match res {
+        .Ok(v) => Result.Ok(v),
+        .Err(e) => Result.Err(d_store_error(e)),
+    }
+}
+
+fn d_connected(stats: view std.sync.Shared<std.sync.Mutex<events.StreamCounters>>) -> u64 {
+    let count: u64 = std.sync.Shared.with_mutex<events.StreamCounters, u64>(stats, |mut c: events.StreamCounters| -> u64 { c.connected })
+    if count > 3u64 { 3u64 } else { count }
+}
+
+// Servico de comandos das mailboxes do daemon: mesmo handler para todos os canais.
+// O contexto fica em Shared/Mutex para poder cruzar as tarefas (fork/parallel_for).
+pub layer DaemonCommands(ctx_s: std.sync.Shared<std.sync.Mutex<CommandContext>>, move db: std.sync.Shared<std.sync.Mutex<store.Store>>): mailbox.ChannelHandler
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random,
+        std.sys.Process, std.sys.ProcSys, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
+    } {
+    defer release_shared_store(move db)
+    fn classify(argv: Vec<str>) -> mailbox.Classification {
+        classify(argv)
+    }
+    fn run(channel: str, id: str, argv: Vec<str>, timeout_ms: u64) -> mailbox.CommandResult {
+        let c: CommandContext = std.sync.Shared.with_mutex<CommandContext, CommandContext>(ctx_s, |mut x: CommandContext| -> CommandContext { x.clone() })
+        scope {
+            let st: std.tasks.CancelToken = std.tasks.scope_token()
+            run(db, c, channel, id, argv, timeout_ms, st)
+        }
+    }
+}
+
+fn watch_signals(move ws: std.tasks.CancelSource, move watch_state: std.sync.Shared<std.sync.Mutex<u64>>) -> ()
+    needs { std.sys.Signals, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    defer std.tasks.CancelSource.close(move ws)
+    defer std.sync.Shared.release_mutex<u64>(move watch_state)
+    let watcher_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+        let sigs: Vec<std.sys.Signal> = [std.sys.Signal.Term, std.sys.Signal.Int]
+        if std.os.target_os() == 2u8 { sigs.push(std.sys.Signal.Quit) }
+        Result.Ok(std.sys.Signals.open(sigs)?)
+    } catch { e => Result.Err(e) }
+    let watcher: std.sys.SignalWatcher = match watcher_res {
+        .Ok(w) => w,
+        .Err(_) => {
+            let _ = std.sync.Shared.with_mutex<u64, ()>(watch_state, |mut v: u64| -> () { v = 1u64 })
+            std.tasks.CancelSource.cancel(ws)
+            return ()
+        },
+    }
+    defer std.sys.Signals.close(move watcher) ?? ()
+    let stop: bool = false
+    while !stop {
+        if std.tasks.CancelSource.is_cancelled(ws) { break }
+        let r: Result<Option<std.sys.Signal>, std.sys.IoError> = try {
+            Result.Ok(std.sys.Signals.try_recv(watcher)?)
+        } catch { e => Result.Err(e) }
+        match move r {
+            .Ok(v) => match v {
+                Option.Some(_) => {
+                    std.tasks.CancelSource.cancel(ws)
+                    stop = true
+                },
+                Option.None => (),
+            },
+            .Err(_) => (),
+        }
+        if !stop {
+            let t: std.tasks.CancelToken = ws.token()
+            if t.wait_timeout(20_000_000u64) { break }
+        }
+    }
+}
+
+fn read_out_stats(stats: view std.sync.Shared<std.sync.Mutex<outbox.OutboxStats>>) -> outbox.OutboxStats {
+    std.sync.Shared.with_mutex<outbox.OutboxStats, outbox.OutboxStats>(stats, |mut s: outbox.OutboxStats| -> outbox.OutboxStats { s.clone() })
+}
+
+fn report_loop(
+    move db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    move stats: std.sync.Shared<std.sync.Mutex<events.StreamCounters>>,
+    move out_stats: std.sync.Shared<std.sync.Mutex<outbox.OutboxStats>>,
+    tok: std.tasks.CancelToken,
+    start_ns: u64,
+    report_ms: u64,
+    cleanup_ms: u64,
+) -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
+    defer release_shared_store(move db)
+    defer std.sync.Shared.release_mutex<events.StreamCounters>(move stats)
+    defer std.sync.Shared.release_mutex<outbox.OutboxStats>(move out_stats)
+    let rep_ms: u64 = if report_ms < 50u64 { 50u64 } else { report_ms }
+    let cln_ms: u64 = if cleanup_ms < 50u64 { 50u64 } else { cleanup_ms }
+    let rep_ns: u64 = std.u64.saturating_mul(rep_ms, 1_000_000u64)
+    let cln_ns: u64 = std.u64.saturating_mul(cln_ms, 1_000_000u64)
+    let next_rep: u64 = std.u64.saturating_add(start_ns, rep_ns)
+    let next_cln: u64 = std.u64.saturating_add(start_ns, cln_ns)
+    let next_pause: u64 = start_ns
+    let prev_reasons: Vec<str> = Vec.new()
+    let done: bool = false
+    while !done {
+        if tok.is_cancelled() { break }
+        let now: u64 = std.sys.Clock.now()
+        if now >= next_rep {
+            let tot_res: Result<store.Totals, AppError> = d_totals(db)
+            let conn: u64 = d_connected(stats)
+            let up_s: u64 = if now > start_ns { (now - start_ns) / 1_000_000_000u64 } else { 0u64 }
+            match tot_res {
+                .Ok(tot) => print_line("RUN facts=${tot.facts} queued=${tot.queued} streams=${conn} uptime_s=${up_s}\n"),
+                .Err(e) => print_line("RUN status=store_error kind=${e.kind} detail=${e.detail} streams=${conn} uptime_s=${up_s}\n"),
+            }
+            next_rep = std.u64.saturating_add(next_rep, rep_ns)
+            if next_rep <= now { next_rep = std.u64.saturating_add(now, rep_ns) }
+        }
+        let now2: u64 = std.sys.Clock.now()
+        if now2 >= next_cln {
+            match d_cleanup(db, now_ms()) {
+                .Ok(_) => (),
+                .Err(e) => print_line("RUN status=cleanup_error kind=${e.kind} detail=${e.detail}\n"),
+            }
+            next_cln = std.u64.saturating_add(next_cln, cln_ns)
+            if next_cln <= now2 { next_cln = std.u64.saturating_add(now2, cln_ns) }
+        }
+        let now3: u64 = std.sys.Clock.now()
+        if now3 >= next_pause {
+            let os: outbox.OutboxStats = read_out_stats(out_stats)
+            let i: u64 = 0u64
+            while i < os.channels.len() {
+                let cs: outbox.ChannelStats = os.channels.get(i) ?? outbox.ChannelStats {
+                    id: "".clone(), delivered: 0u64, failed: 0u64, paused: false, last_reason: "".clone(),
+                }
+                let prev: str = prev_reasons.get(i) ?? "".clone()
+                if cs.paused {
+                    if cs.last_reason != prev {
+                        print_line("RUN status=alert kind=channel_paused reason=${cs.last_reason}\n")
+                    }
+                    set_reason(mut prev_reasons, i, cs.last_reason.clone())
+                } else {
+                    if prev.len > 0u64 { set_reason(mut prev_reasons, i, "".clone()) }
+                }
+                i += 1u64
+            }
+            // 200 ms: aviso de pausa sem ocupar CPU
+            let wake: u64 = std.u64.saturating_add(now3, 200_000_000u64)
+            if next_pause < wake { next_pause = wake } else { next_pause = wake }
+        }
+        let now4: u64 = std.sys.Clock.now()
+        let target: u64 = std.num.min<u64>(std.num.min<u64>(next_rep, next_cln), next_pause)
+        let wait0: u64 = if target > now4 { target - now4 } else { 1_000_000u64 }
+        let wait_ns: u64 = if wait0 > 100_000_000u64 { 100_000_000u64 } else { wait0 }
+        if tok.wait_timeout(wait_ns) { break }
+    }
+}
+
+fn set_reason(mut list: Vec<str>, idx: u64, value: str) {
+    if idx < list.len() {
+        list[idx] = value.clone()
+    } else {
+        while list.len() < idx { list.push("".clone()) }
+        list.push(value.clone())
+    }
+}
+
+fn recovery_loop(
+    shared: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    arb: arbiter.ArbiterOptions,
+    tok: std.tasks.CancelToken,
+    interval_ms: u64,
+) -> () needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
+} {
+    let ms: u64 = if interval_ms < 100u64 { 100u64 } else { interval_ms }
+    let ns: u64 = std.u64.saturating_mul(ms, 1_000_000u64)
+    loop {
+        if tok.is_cancelled() { break }
+        let sum: arbiter.RecoverySummary = provide { OperateTokenSource(shared.share()) } {
+            arbiter.recover_unfinished(shared, arb.clone(), tok)
+        }
+        if sum.total > 0u64 || sum.error.len > 0u64 {
+            if sum.error.len > 0u64 {
+                print_line("RUN status=recovery_error reason=${sum.error}\n")
+            } else {
+                print_line("RUN status=recovery total=${sum.total} confirmed=${sum.confirmed} already_decided=${sum.already_decided} cancelled=${sum.cancelled} expired=${sum.expired} failed=${sum.failed} transport=${sum.transport} resent=${sum.resent}\n")
+            }
+        }
+        if tok.wait_timeout(ns) { break }
+    }
+}
+
+pub fn run_session(root: str, config: cfg.config.Config, opts: AppOptions, move st: store.Store) -> Result<(), AppError>
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random,
+        std.sys.Process, std.sys.ProcSys, std.sys.TlsRoots, std.sys.Signals, std.sys.Env,
+        std.os.Libc, http.Client, http.HostLookup, token.AvisoMcp, store.UmaskSys,
+        cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe,
+        std.tasks.Tasks
+    } {
+    let shared: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st)
+    defer release_shared_store(move shared)
+
+    let plan: ChannelPlan = channel_plan(config.clone())
+    match d_sync(shared, plan.sync_ids.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return Result.Err(e),
+    }
+    // Sem token MCP valido a ponte ficaria surda: sai como o observe.
+    match mcp_token_state(shared) {
+        TokenState.Present => (),
+        TokenState.Missing => return Result.Err(d_err("mcp_token_missing", "token MCP ausente ou vencido; rode login-mcp")),
+        TokenState.Expired => return Result.Err(d_err("mcp_token_missing", "token MCP ausente ou vencido; rode login-mcp")),
+        TokenState.Error { kind } => return Result.Err(d_err("store_error", kind.clone())),
+    }
+    match d_cleanup(shared, now_ms()) {
+        .Ok(_) => (),
+        .Err(e) => return Result.Err(e),
+    }
+
+    // Tokens operar: ausente/vencido nao impede o daemon; comandos que exigem operar recusam claro.
+    match operate_token_state(shared) {
+        TokenState.Present => (),
+        TokenState.Missing => print_line("RUN status=alert kind=operate_token reason=missing\n"),
+        TokenState.Expired => print_line("RUN status=alert kind=operate_token reason=expired\n"),
+        TokenState.Error { kind } => print_line("RUN status=alert kind=operate_token reason=${kind}\n"),
+    }
+
+    // Mailboxes dos canais ligados (preparadas antes das tarefas: std.Unsafe fica na thread principal).
+    let mailboxes: Vec<MailSpec> = Vec.new()
+    let inboxes: Vec<http_inbox.InboxOptions> = Vec.new()
+    let inbox_tmp: str = "".clone()
+    let totp_ids: Vec<str> = Vec.new()
+    let totp_secrets: Vec<Option<str>> = Vec.new()
+    let totp_missing: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < config.channels.len() {
+        let ch: cfg.config.Channel = config.channels.get(ci) ?? cfg.config.Channel {
+            id: "".clone(), enabled: false, level: "important".clone(), authenticator: true,
+            output: Option.None, input: Option.None,
+        }
+        ci += 1u64
+        if !ch.enabled { continue }
+        let secret_opt: Option<str> = match totp.load_secret(root.clone(), ch.id.clone()) {
+            .Ok(v) => v,
+            .Err(_) => Option.None,
+        }
+        totp_ids.push(ch.id.clone())
+        totp_secrets.push(secret_opt.clone())
+        if ch.authenticator && secret_opt is Option.None { totp_missing += 1u64 }
+        match ch.input {
+            Option.Some(inp) => {
+                if inp.adapter == "mailbox" {
+                    let mopts: mailbox.MailboxOptions = mailbox.MailboxOptions {
+                        poll_ms: 500u64,
+                        max_request_bytes: config.limits.mailbox_request_bytes,
+                        partial_write_grace_ms: 5_000u64,
+                        cleanup_age_days: Option.Some(30u64),
+                    }
+                    let mbr: Result<mailbox.Mailbox, mailbox.MailboxError> = try {
+                        Result.Ok(mailbox.prepare(inp.path.clone(), mopts)?)
+                    } catch { e => Result.Err(e) }
+                    let mb: mailbox.Mailbox = match mbr {
+                        .Ok(v) => v,
+                        .Err(e) => return Result.Err(d_err("mailbox_error", e.code.clone())),
+                    }
+                    mailbox.recover(mb.clone())
+                    mailbox.cleanup(mb.clone())
+                    mailboxes.push(MailSpec { channel: ch.id.clone(), mb: mb.clone() })
+                } else if inp.adapter == "http_inbox" {
+                    if inbox_tmp.len == 0u64 {
+                        match http_out.prepare_private_base("".clone()) {
+                            .Ok(v) => inbox_tmp = v,
+                            .Err(e) => return Result.Err(d_err("temp_error", e)),
+                        }
+                    }
+                    match http_inbox.options_for_channel(config.clone(), ch.clone(), root.clone(), inbox_tmp.clone()) {
+                        Option.Some(iopts) => inboxes.push(iopts),
+                        Option.None => (),
+                    }
+                }
+            },
+            Option.None => (),
+        }
+    }
+    if totp_missing > 0u64 {
+        print_line("RUN status=alert kind=totp_not_enrolled count=${totp_missing}\n")
+    }
+
+    let out_channels: Vec<outbox.ChannelSend> = outbox.config_channels(config.clone(), root.clone())
+    let out_opts: outbox.OutboxOptions = outbox.options_for_config(config.clone())
+    let out_stats_val: outbox.OutboxStats = outbox.new_stats(out_channels.clone())
+
+    let inst_name: str = if opts.name.len == 0u64 { config.installation_name.clone() } else { opts.name.clone() }
+    let reconcile_ms: u64 = if opts.event_reconcile_ms > 0u64 {
+        opts.event_reconcile_ms
+    } else {
+        std.u64.saturating_mul(config.intervals.reconcile_s, 1000u64)
+    }
+    let ev_opts: events.EventOptions = events.EventOptions {
+        base: config.t3_address.clone(),
+        rules: plan.rules.clone(),
+        locale: plan.locale,
+        reconcile_ms: reconcile_ms,
+        retry_ms: opts.event_retry_ms,
+        unreachable_alert_ms: opts.event_alert_ms,
+        request_ttl_ms: opts.event_request_ttl_ms,
+        tick_ms: opts.event_tick_ms,
+    }
+    let client: mcp.ClientOptions = mcp.ClientOptions {}
+    let start_ns: u64 = std.sys.Clock.now()
+    let stop_src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let stop: std.tasks.CancelToken = stop_src.token()
+    let stats: std.sync.Shared<std.sync.Mutex<events.StreamCounters>> = std.sync.Shared.new_mutex<events.StreamCounters>(events.new_stream_counters())
+    let out_stats: std.sync.Shared<std.sync.Mutex<outbox.OutboxStats>> = std.sync.Shared.new_mutex<outbox.OutboxStats>(out_stats_val)
+    let watch_state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    let ctx: CommandContext = CommandContext {
+        root: root.clone(),
+        config: config.clone(),
+        rules: plan.rules.clone(),
+        locale: plan.locale,
+        home: opts.home.clone(),
+        t3_home: opts.t3_home.clone(),
+        tmp: opts.tmp.clone(),
+        name: inst_name.clone(),
+        totp_ids: totp_ids.clone(),
+        totp_secrets: totp_secrets.clone(),
+        alert_log: true,
+        gate_claim_ms: opts.gate_claim_ms,
+        gate_send_ms: opts.gate_send_ms,
+        gate_marker: opts.gate_marker.clone(),
+    }
+    let arb_opts: arbiter.ArbiterOptions = arbiter.ArbiterOptions {
+        base: config.t3_address.clone(),
+        rules: plan.rules.clone(),
+        locale: plan.locale,
+        ws: ws_t3.WsOptions {},
+        test_gate_after_claim_ms: opts.gate_claim_ms,
+        test_gate_after_send_ms: opts.gate_send_ms,
+        test_gate_marker: opts.gate_marker.clone(),
+    }
+
+    print_line("RUN_OK channels=${plan.sync_ids.len()} mailbox=${mailboxes.len()} inbox=${inboxes.len()}\n")
+
+    let n_mail: u64 = mailboxes.len()
+    let n_inbox: u64 = inboxes.len()
+    let mb_list_s: std.sync.Shared<std.sync.Mutex<Vec<MailSpec>>> = std.sync.Shared.new_mutex<Vec<MailSpec>>(mailboxes)
+    let inboxes_s: std.sync.Shared<std.sync.Mutex<Vec<http_inbox.InboxOptions>>> = std.sync.Shared.new_mutex<Vec<http_inbox.InboxOptions>>(inboxes)
+    let ctx_s: std.sync.Shared<std.sync.Mutex<CommandContext>> = std.sync.Shared.new_mutex<CommandContext>(ctx)
+    let handler_ctx: std.sync.Shared<std.sync.Mutex<CommandContext>> = ctx_s
+    let handler_db: std.sync.Shared<std.sync.Mutex<store.Store>> = shared.share()
+    let run_res: Result<(), AppError> = provide { DaemonCommands(handler_ctx, move handler_db) } {
+        scope {
+            let watch_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let ws: std.tasks.CancelSource = stop_src.share()
+                let wst: std.sync.Shared<std.sync.Mutex<u64>> = watch_state.share()
+                watch_signals(move ws, move wst)
+            }
+            let rep_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let rs: std.tasks.CancelSource = stop_src.share()
+                defer std.tasks.CancelSource.close(move rs)
+                let rdb: std.sync.Shared<std.sync.Mutex<store.Store>> = shared.share()
+                let rst: std.sync.Shared<std.sync.Mutex<events.StreamCounters>> = stats.share()
+                let ost: std.sync.Shared<std.sync.Mutex<outbox.OutboxStats>> = out_stats.share()
+                report_loop(move rdb, move rst, move ost, rs.token(), start_ns, opts.report_ms, opts.cleanup_ms)
+            }
+            let rec_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                recovery_loop(shared, arb_opts.clone(), stop, opts.recover_ms)
+            }
+            let ev_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let db_ev: std.sync.Shared<std.sync.Mutex<store.Store>> = shared.share()
+                let db_tok: std.sync.Shared<std.sync.Mutex<store.Store>> = shared.share()
+                let st_ev: std.sync.Shared<std.sync.Mutex<events.StreamCounters>> = stats.share()
+                provide { StoreTokenSource(db_tok) } {
+                    events.run_events_stats(db_ev, ev_opts.clone(), client, stop, st_ev)
+                }
+            }
+            // Uma tarefa por mailbox e por inbox HTTP; tarefas lineares guardadas em Vec linear.
+            let mb_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            let mbi: u64 = 0u64
+            while mbi < n_mail {
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let mspec: MailSpec = std.sync.Shared.with_mutex<Vec<MailSpec>, MailSpec>(mb_list_s, |mut v: Vec<MailSpec>| -> MailSpec {
+                        v.get(mbi) ?? MailSpec {
+                            channel: "".clone(),
+                            mb: mailbox.Mailbox { root: "".clone(), inbox: "".clone(), outbox: "".clone(), done: "".clone(), opts: mailbox.MailboxOptions {} },
+                        }
+                    })
+                    mailbox.serve(mspec.mb, mspec.channel, stop)
+                }
+                mb_tasks.push(move t)
+                mbi += 1u64
+            }
+            let in_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            let ini: u64 = 0u64
+            while ini < n_inbox {
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let iopts: http_inbox.InboxOptions = std.sync.Shared.with_mutex<Vec<http_inbox.InboxOptions>, http_inbox.InboxOptions>(inboxes_s, |mut v: Vec<http_inbox.InboxOptions>| -> http_inbox.InboxOptions {
+                        v.get(ini) ?? http_inbox.InboxOptions {
+                            root: "".clone(), channel: "".clone(), url: "".clone(), max_poll_s: 2u64,
+                            max_body: 1_048_576u64, authenticator: true, curl_path: "".clone(), tmp_base: "".clone(),
+                            connect_timeout_s: 0u64, max_time_s: 0u64,
+                        }
+                    })
+                    let tok_db: std.sync.Shared<std.sync.Mutex<store.Store>> = shared.share()
+                    let work_db: std.sync.Shared<std.sync.Mutex<store.Store>> = shared.share()
+                    provide { OperateTokenSource(tok_db) } {
+                        let st_i = http_inbox.run_poll_loop(work_db, iopts, arb_opts.clone(), stop)
+                        let _ = st_i
+                    }
+                    release_shared_store(move work_db)
+                }
+                in_tasks.push(move t)
+                ini += 1u64
+            }
+
+            // Task principal: outbox (precisa de std.sys.Env, que nao cruza fork). Volta
+            // quando o sinal cancela o token; depois o restante e cancelado e aguardado.
+            outbox.run_outbox_stats(shared.share(), out_channels.clone(), out_opts.clone(), stop, out_stats.share())
+            std.tasks.CancelSource.cancel(stop_src)
+            let _ = std.tasks.Task.join_ok(move watch_task)
+            let _ = std.tasks.Task.join_ok(move rep_task)
+            let _ = std.tasks.Task.join_ok(move rec_task)
+            let _ = std.tasks.Task.join_ok(move ev_task)
+            for t in move mb_tasks { let _ = std.tasks.Task.join_ok(move t) }
+            for t in move in_tasks { let _ = std.tasks.Task.join_ok(move t) }
+        }
+        Result.Ok(())
+    }
+    std.tasks.CancelSource.close(move stop_src)
+    std.sync.Shared.release_mutex<Vec<MailSpec>>(move mb_list_s)
+    std.sync.Shared.release_mutex<Vec<http_inbox.InboxOptions>>(move inboxes_s)
+    std.sync.Shared.release_mutex<CommandContext>(move ctx_s)
+    std.sync.Shared.release_mutex<outbox.OutboxStats>(move out_stats)
+    std.sync.Shared.release_mutex<events.StreamCounters>(move stats)
+    let watch_failed: u64 = std.sync.Shared.with_mutex<u64, u64>(watch_state, |mut v: u64| -> u64 { v })
+    std.sync.Shared.release_mutex<u64>(move watch_state)
+    if inbox_tmp.len > 0u64 {
+        let _ = std.sys.Fs.remove_tree(inbox_tmp) ?? ()
+    }
+    match run_res {
+        .Ok(_) => {
+            if watch_failed != 0u64 { Result.Err(d_err("signal_error", "nao foi possivel escutar sinais")) } else { Result.Ok(()) }
+        },
+        .Err(e) => Result.Err(e),
+    }
+}
+
+// Executa um argv do handler fora da mailbox (comando `exec` do binario de prova).
+pub fn exec_command(
+    root: str,
+    config: cfg.config.Config,
+    opts: AppOptions,
+    move st: store.Store,
+    channel: str,
+    id: str,
+    argv: Vec<str>,
+    timeout_ms: u64,
+) -> Result<mailbox.CommandResult, AppError>
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random,
+        std.sys.Process, std.sys.ProcSys, std.sys.TlsRoots, std.os.Libc, http.HostLookup,
+        store.UmaskSys, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys,
+        std.Unsafe, std.tasks.Tasks
+    } {
+    let shared: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st)
+    defer release_shared_store(move shared)
+    let plan: ChannelPlan = channel_plan(config.clone())
+    match d_sync(shared, plan.sync_ids.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return Result.Err(e),
+    }
+    let totp_ids: Vec<str> = Vec.new()
+    let totp_secrets: Vec<Option<str>> = Vec.new()
+    let ci: u64 = 0u64
+    while ci < config.channels.len() {
+        let ch: cfg.config.Channel = config.channels.get(ci) ?? cfg.config.Channel {
+            id: "".clone(), enabled: false, level: "important".clone(), authenticator: true,
+            output: Option.None, input: Option.None,
+        }
+        ci += 1u64
+        if !ch.enabled { continue }
+        let sec: Option<str> = match totp.load_secret(root.clone(), ch.id.clone()) {
+            .Ok(v) => v,
+            .Err(_) => Option.None,
+        }
+        totp_ids.push(ch.id.clone())
+        totp_secrets.push(sec)
+    }
+    let inst_name: str = if opts.name.len == 0u64 { config.installation_name.clone() } else { opts.name.clone() }
+    let stop_src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let stop: std.tasks.CancelToken = stop_src.token()
+    let ctx: CommandContext = CommandContext {
+        root: root.clone(),
+        config: config.clone(),
+        rules: plan.rules.clone(),
+        locale: plan.locale,
+        home: opts.home.clone(),
+        t3_home: opts.t3_home.clone(),
+        tmp: opts.tmp.clone(),
+        name: inst_name.clone(),
+        totp_ids: totp_ids,
+        totp_secrets: totp_secrets,
+        alert_log: false,
+        gate_claim_ms: opts.gate_claim_ms,
+        gate_send_ms: opts.gate_send_ms,
+        gate_marker: opts.gate_marker.clone(),
+    }
+    let res: mailbox.CommandResult = scope {
+        let st: std.tasks.CancelToken = std.tasks.scope_token()
+        run(shared, ctx, channel, id, argv, timeout_ms, st)
+    }
+    std.tasks.CancelSource.cancel(stop_src)
+    std.tasks.CancelSource.close(move stop_src)
+    Result.Ok(res)
+}

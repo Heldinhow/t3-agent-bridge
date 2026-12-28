@@ -1,0 +1,69 @@
+{
+  "version": 2,
+  "installation": {
+    "name": "ponte-blood",
+    "locale": "pt-BR"
+  },
+  "t3": {
+    "address": "http://127.0.0.1:4891"
+  },
+  "channels": [
+    {
+      "id": "muse",
+      "enabled": true,
+      "level": "important",
+      "authenticator": false,
+      "output": {
+        "adapter": "webhook",
+        "url": "https://webhook.example.invalid/muse",
+        "auth": "bearer",
+        "format": "muse"
+      },
+      "input": {
+        "adapter": "mailbox",
+        "path": "/var/lib/ponte-blood/mailbox-muse"
+      }
+    },
+    {
+      "id": "max",
+      "enabled": true,
+      "level": "important",
+      "authenticator": true,
+      "output": {
+        "adapter": "webhook",
+        "url": "https://automation.example.invalid/webhook",
+        "auth": "standard-webhooks",
+        "format": "max"
+      },
+      "input": {
+        "adapter": "http_inbox",
+        "url": "https://inbox.example.invalid/max-inbox",
+        "max_poll_s": 2
+      }
+    },
+    {
+      "id": "desligado",
+      "enabled": false,
+      "level": "requests",
+      "authenticator": true,
+      "output": {
+        "adapter": "webhook",
+        "url": "https://webhook.example.invalid/outro",
+        "auth": "bearer",
+        "format": "canonical"
+      }
+    }
+  ],
+  "paths": {
+    "t3_cli": "/usr/local/bin/t3"
+  },
+  "intervals": {
+    "reconcile_s": 60
+  },
+  "limits": {
+    "mailbox_request_bytes": 524288,
+    "mailbox_output_bytes": 200000,
+    "webhook_body_bytes": 1048576,
+    "request_timeout_s": 600
+  }
+}

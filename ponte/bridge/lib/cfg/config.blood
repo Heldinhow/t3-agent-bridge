@@ -1,0 +1,1037 @@
+namespace cfg.config
+
+@derive(std.Show, std.Eq)
+pub struct ConfigError {
+    pub field: str,
+    pub reason: str,
+}
+
+pub fn ConfigError.message(e: ConfigError) -> str {
+    let s: str = "campo "
+    s.push(e.field)
+    s.push(": ")
+    s.push(e.reason)
+    s
+}
+
+@derive(std.Eq)
+pub struct OutputSpec {
+    pub adapter: str,
+    pub url: str,
+    pub auth: str,
+    pub format: str,
+}
+
+@derive(std.Eq)
+pub struct InputSpec {
+    pub adapter: str,
+    pub path: str,
+    pub url: str,
+    pub max_poll_s: u64,
+}
+
+@derive(std.Eq)
+pub struct Channel {
+    pub id: str,
+    pub enabled: bool,
+    pub level: str,
+    pub authenticator: bool,
+    pub output: Option<OutputSpec>,
+    pub input: Option<InputSpec>,
+}
+
+@derive(std.Show, std.Eq)
+pub struct Intervals {
+    pub reconcile_s: u64,
+}
+
+@derive(std.Show, std.Eq)
+pub struct Limits {
+    pub mailbox_request_bytes: u64,
+    pub mailbox_output_bytes: u64,
+    pub webhook_body_bytes: u64,
+    pub request_timeout_s: u64,
+}
+
+@derive(std.Eq)
+pub struct Config {
+    pub version: u64,
+    pub installation_name: str,
+    pub locale: str,
+    pub t3_address: str,
+    pub channels: Vec<Channel>,
+    pub t3_cli_path: str,
+    pub intervals: Intervals,
+    pub limits: Limits,
+}
+
+pub const MAX_CONFIG_BYTES: u64 = 65536u64
+pub const MAX_CHANNELS: u64 = 16u64
+pub const DEFAULT_INSTALLATION_NAME: str = "ponte-blood"
+pub const DEFAULT_LOCALE: str = "pt-BR"
+
+fn err(field: str, reason: str) -> ConfigError {
+    ConfigError { field: field.clone(), reason: reason.clone() }
+}
+
+fn slice_str(s: str, from: u64, to: u64) -> str {
+    if from >= to || to > s.len() { return "".clone() }
+    let b: [u8] = s
+    std.text.from_utf8_slice(b[from..to]) ?? "".clone()
+}
+
+fn find_byte(s: str, target: u8, from: u64) -> Option<u64> {
+    let b: [u8] = s
+    let i: u64 = from
+    while i < b.len() {
+        if b[i] == target { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn has_space_or_control(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c <= 32u8 || c == 127u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn has_nul_or_control(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == 0u8 || c < 32u8 || c == 127u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn contains_ci(hay: str, needle: str) -> bool {
+    let h: [u8] = hay
+    let n: [u8] = needle
+    if n.len() == 0u64 || h.len() < n.len() { return false }
+    let i: u64 = 0u64
+    while i + n.len() <= h.len() {
+        let j: u64 = 0u64
+        let ok: bool = true
+        while j < n.len() && ok {
+            if lower_ascii(h[i + j]) != lower_ascii(n[j]) { ok = false }
+            j += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn key_looks_secret(key: str) -> bool {
+    contains_ci(key, "token") || contains_ci(key, "secret") || contains_ci(key, "password") || contains_ci(key, "bearer")
+}
+
+fn field_path(prefix: str, key: str) -> str {
+    if prefix.len() == 0u64 { key.clone() } else { "${prefix}.${key}" }
+}
+
+fn get_val(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0u64
+            while i < n {
+                if keys.get(i) == key { return .Some(values.get(i).clone()) }
+                i += 1u64
+            }
+            .None
+        },
+        std.json.Value.Null | std.json.Value.Bool { .. } | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. } | std.json.Value.List { .. } => .None,
+    }
+}
+
+fn in_allowed(key: str, allowed: [str]) -> bool {
+    for a in allowed {
+        if a == key { return true }
+    }
+    false
+}
+
+fn check_object_keys(v: std.json.Value, prefix: str, allowed: [str]) fails { ConfigError } {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            if keys.len() != values.len() {
+                fail err(if prefix.len() == 0u64 { "config".clone() } else { prefix.clone() }, "objeto invalido")
+            }
+            let n: u64 = keys.len()
+            for i in 0..n {
+                let k: str = keys.get(i)
+                let p: str = field_path(prefix, k)
+                let j: u64 = 0u64
+                while j < i {
+                    if keys.get(j) == k {
+                        fail err(p, "chave repetida")
+                    }
+                    j += 1u64
+                }
+                if !in_allowed(k, allowed) {
+                    fail err(p, "chave desconhecida")
+                }
+            }
+        },
+        _ => fail err(if prefix.len() == 0u64 { "config".clone() } else { prefix.clone() }, "esperado objeto"),
+    }
+}
+
+fn scan_secret_keys(v: std.json.Value, prefix: str) fails { ConfigError } {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0u64
+            while i < n {
+                let k: str = keys.get(i)
+                let p: str = field_path(prefix, k)
+                if key_looks_secret(k) {
+                    fail err(p, "chave com cara de segredo recusada")
+                }
+                scan_secret_keys(values.get(i), p)?
+                i += 1u64
+            }
+        },
+        std.json.Value.List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                scan_secret_keys(items.get(i), "${prefix}[${i}]")?
+                i += 1u64
+            }
+        },
+        std.json.Value.Null | std.json.Value.Bool { .. } | std.json.Value.Number { .. } | std.json.Value.Str { .. } => (),
+    }
+}
+
+fn opt_bool(v: std.json.Value, key: str, prefix: str, def: bool) -> bool fails { ConfigError } {
+    match get_val(v, key) {
+        .None => def,
+        .Some(x) => match x {
+            std.json.Value.Bool { value } => value,
+            _ => fail err(field_path(prefix, key), "esperado booleano"),
+        },
+    }
+}
+
+fn opt_u64(v: std.json.Value, key: str, prefix: str, def: u64, lo: u64, hi: u64) -> u64 fails { ConfigError } {
+    match get_val(v, key) {
+        .None => def,
+        .Some(x) => match x {
+            std.json.Value.Number { .. } => {
+                match x.as_u64() {
+                    .Some(n) => {
+                        if n < lo || n > hi {
+                            fail err(field_path(prefix, key), "valor fora da faixa ${lo}..${hi}")
+                        }
+                        n
+                    },
+                    .None => fail err(field_path(prefix, key), "esperado inteiro"),
+                }
+            },
+            _ => fail err(field_path(prefix, key), "esperado inteiro"),
+        },
+    }
+}
+
+fn opt_str(v: std.json.Value, key: str, prefix: str, def: str) -> str fails { ConfigError } {
+    match get_val(v, key) {
+        .None => def,
+        .Some(x) => match x {
+            std.json.Value.Str { value } => value,
+            _ => fail err(field_path(prefix, key), "esperado texto"),
+        },
+    }
+}
+
+fn req_str(v: std.json.Value, key: str, prefix: str) -> str fails { ConfigError } {
+    match get_val(v, key) {
+        .None => fail err(field_path(prefix, key), "obrigatorio"),
+        .Some(x) => match x {
+            std.json.Value.Str { value } => value,
+            _ => fail err(field_path(prefix, key), "esperado texto"),
+        },
+    }
+}
+
+fn valid_port_digits(s: str) -> Option<u64> {
+    if s.len() == 0u64 || s.len() > 5u64 { return .None }
+    let b: [u8] = s
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        val = val * 10u64 + (c - 48u8).to_u64()
+        i += 1u64
+    }
+    if val >= 1u64 && val <= 65535u64 { .Some(val) } else { .None }
+}
+
+fn valid_host_char(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || c == 45u8 || c == 46u8 || c == 95u8
+}
+
+fn valid_host(host: str) -> bool {
+    if host.len() == 0u64 || host.len() > 253u64 { return false }
+    let b: [u8] = host
+    let i: u64 = 0u64
+    while i < b.len() {
+        if !valid_host_char(b[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn validate_t3_url(s: str, field: str) fails { ConfigError } {
+    if s.len() == 0u64 || s.len() > 4096u64 || has_space_or_control(s) {
+        fail err(field, "URL invalida")
+    }
+    if std.text.starts_with(s, "https://") {
+        fail err(field, "endereco do T3 deve usar http")
+    }
+    if !std.text.starts_with(s, "http://") {
+        fail err(field, "URL invalida (use http://127.0.0.1:porta ou http://localhost:porta)")
+    }
+    let rest_start: u64 = 7u64
+    let b: [u8] = s
+    let rest: str = slice_str(s, rest_start, s.len())
+    let mut_end: u64 = rest.len()
+    let p1: Option<u64> = find_byte(rest, 47u8, 0u64)
+    match p1 {
+        .Some(i) => if i < mut_end { mut_end = i },
+        .None => (),
+    }
+    let q1: Option<u64> = find_byte(rest, 63u8, 0u64)
+    match q1 {
+        .Some(i) => if i < mut_end { mut_end = i },
+        .None => (),
+    }
+    let f1: Option<u64> = find_byte(rest, 35u8, 0u64)
+    match f1 {
+        .Some(i) => if i < mut_end { mut_end = i },
+        .None => (),
+    }
+    let authority: str = slice_str(rest, 0u64, mut_end)
+    if authority.len() == 0u64 { fail err(field, "URL invalida (sem host)") }
+    if find_byte(authority, 64u8, 0u64) is .Some(_) {
+        fail err(field, "usuario/senha na URL recusado")
+    }
+    let colon: Option<u64> = find_byte(authority, 58u8, 0u64)
+    let host: str = match colon {
+        .Some(i) => slice_str(authority, 0u64, i),
+        .None => fail err(field, "porta obrigatoria no endereco do T3"),
+    }
+    let port_s: str = match colon {
+        .Some(i) => slice_str(authority, i + 1u64, authority.len()),
+        .None => "".clone(),
+    }
+    match valid_port_digits(port_s) {
+        .Some(_) => (),
+        .None => fail err(field, "porta invalida"),
+    }
+    if !(host == "127.0.0.1" || host == "localhost") {
+        fail err(field, "host do T3 deve ser 127.0.0.1 ou localhost")
+    }
+    if rest.len() > mut_end {
+        let tail: str = slice_str(rest, mut_end, rest.len())
+        if !(tail == "/") {
+            fail err(field, "caminho ou consulta nao permitido no endereco do T3")
+        }
+    }
+}
+
+fn validate_https_url(s: str, field: str, required: bool) fails { ConfigError } {
+    if s.len() == 0u64 {
+        if required { fail err(field, "obrigatorio") }
+        return
+    }
+    if s.len() > 4096u64 || has_space_or_control(s) {
+        fail err(field, "URL invalida")
+    }
+    if std.text.starts_with(s, "http://") {
+        fail err(field, "URL de webhook deve usar https")
+    }
+    if !std.text.starts_with(s, "https://") {
+        fail err(field, "URL invalida (use https://host/...)")
+    }
+    let rest: str = slice_str(s, 8u64, s.len())
+    let mut_end: u64 = rest.len()
+    let p1: Option<u64> = find_byte(rest, 47u8, 0u64)
+    match p1 { .Some(i) => if i < mut_end { mut_end = i }, .None => () }
+    let q1: Option<u64> = find_byte(rest, 63u8, 0u64)
+    match q1 { .Some(i) => if i < mut_end { mut_end = i }, .None => () }
+    let f1: Option<u64> = find_byte(rest, 35u8, 0u64)
+    match f1 { .Some(i) => if i < mut_end { mut_end = i }, .None => () }
+    let authority: str = slice_str(rest, 0u64, mut_end)
+    if authority.len() == 0u64 { fail err(field, "URL invalida (sem host)") }
+    if find_byte(authority, 64u8, 0u64) is .Some(_) {
+        fail err(field, "usuario/senha na URL recusado")
+    }
+    let colon: Option<u64> = find_byte(authority, 58u8, 0u64)
+    let host: str = match colon {
+        .Some(i) => {
+            let h: str = slice_str(authority, 0u64, i)
+            let ps: str = slice_str(authority, i + 1u64, authority.len())
+            match valid_port_digits(ps) {
+                .Some(_) => (),
+                .None => fail err(field, "porta invalida"),
+            }
+            // recusa segundo ':' (IPv6 fica fora do formato aceito)
+            match find_byte(authority, 58u8, i + 1u64) {
+                .Some(_) => fail err(field, "host invalido"),
+                .None => (),
+            }
+            h
+        },
+        .None => authority,
+    }
+    if !valid_host(host) {
+        fail err(field, "host invalido")
+    }
+}
+
+// URL de webhook: https com host valido ou http apenas em loopback (127.0.0.1/[::1]),
+// sem userinfo, sem controle e sem fragmento. Caminho/consulta livres como no https.
+fn validate_webhook_url(s: str, field: str) fails { ConfigError } {
+    if std.text.starts_with(s, "http://") {
+        if s.len > 4096u64 || has_space_or_control(s) {
+            fail err(field, "URL invalida")
+        }
+        if find_byte(s, 35u8, 0u64) is .Some(_) {
+            fail err(field, "URL invalida (fragmento recusado)")
+        }
+        let rest: str = slice_str(s, 7u64, s.len())
+        let mut_end: u64 = rest.len()
+        match find_byte(rest, 47u8, 0u64) { .Some(i) => if i < mut_end { mut_end = i }, .None => () }
+        match find_byte(rest, 63u8, 0u64) { .Some(i) => if i < mut_end { mut_end = i }, .None => () }
+        let authority: str = slice_str(rest, 0u64, mut_end)
+        if authority.len() == 0u64 { fail err(field, "URL invalida (sem host)") }
+        if find_byte(authority, 64u8, 0u64) is .Some(_) {
+            fail err(field, "usuario/senha na URL recusado")
+        }
+        if authority.byte(0u64) == 91u8 {
+            let close: Option<u64> = find_byte(authority, 93u8, 0u64)
+            let cp: u64 = match close {
+                .Some(i) => i,
+                .None => fail err(field, "host invalido"),
+            }
+            let host: str = slice_str(authority, 0u64, cp + 1u64)
+            if host != "[::1]" { fail err(field, "URL de webhook http so em 127.0.0.1 ou [::1]") }
+            if cp + 1u64 < authority.len() {
+                if authority.byte(cp + 1u64) != 58u8 { fail err(field, "host invalido") }
+                let ps: str = slice_str(authority, cp + 2u64, authority.len())
+                match valid_port_digits(ps) {
+                    .Some(_) => (),
+                    .None => fail err(field, "porta invalida"),
+                }
+            }
+            return
+        }
+        let colon: Option<u64> = find_byte(authority, 58u8, 0u64)
+        let host: str = match colon {
+            .Some(i) => {
+                let ps: str = slice_str(authority, i + 1u64, authority.len())
+                match valid_port_digits(ps) {
+                    .Some(_) => (),
+                    .None => fail err(field, "porta invalida"),
+                }
+                match find_byte(authority, 58u8, i + 1u64) {
+                    .Some(_) => fail err(field, "host invalido"),
+                    .None => (),
+                }
+                slice_str(authority, 0u64, i)
+            },
+            .None => authority,
+        }
+        if host != "127.0.0.1" {
+            fail err(field, "URL de webhook deve usar https (http so em 127.0.0.1)")
+        }
+        return
+    }
+    validate_https_url(s, field, true)?
+}
+
+fn valid_installation_name(nome: str) -> bool {
+    if nome.len == 0u64 || nome.len > 48u64 { return false }
+    let c0: u8 = nome.byte(0u64)
+    if !((c0 >= 48u8 && c0 <= 57u8) || (c0 >= 97u8 && c0 <= 122u8)) { return false }
+    let i: u64 = 1u64
+    while i < nome.len {
+        let c: u8 = nome.byte(i)
+        if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 122u8) || c == 45u8) { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn valid_channel_id(s: str) -> bool {
+    if s.len < 1u64 || s.len > 32u64 { return false }
+    if s == "external" { return false }
+    let i: u64 = 0u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        let alpha: bool = b >= 97u8 && b <= 122u8
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if i == 0u64 {
+            if !(alpha || digit) { return false }
+        } else {
+            if !(alpha || digit || b == 95u8 || b == 45u8) { return false }
+        }
+        i += 1u64
+    }
+    true
+}
+
+// Caminho absoluto de configuracao: POSIX comeca em '/'; no Windows tambem aceita
+// unidade absoluta (X:\... ou X:/..., sem outro ':'), mantendo '/' para compatibilidade
+// com configuracoes e provas existentes. Quem consome (token, mailbox, secure_fs) aplica
+// a validacao estrita do seu sistema.
+fn caminho_absoluto_config(p: str) -> bool {
+    let b: [u8] = p
+    if b.len() == 0u64 { return false }
+    if b[0] == 47u8 { return true }
+    if std.os.target_os() == 2u8 {
+        if b.len() < 3u64 { return false }
+        let d: u8 = b[0]
+        let letra: bool = (d >= 65u8 && d <= 90u8) || (d >= 97u8 && d <= 122u8)
+        if !letra || b[1] != 58u8 || !(b[2] == 92u8 || b[2] == 47u8) { return false }
+        let i: u64 = 3u64
+        while i < b.len() {
+            if b[i] == 58u8 { return false }
+            i += 1u64
+        }
+        return true
+    }
+    false
+}
+
+fn validate_abs_path(p: str, field: str) fails { ConfigError } {
+    if p.len() > 4096u64 || has_nul_or_control(p) {
+        fail err(field, "caminho invalido")
+    }
+    if !caminho_absoluto_config(p) {
+        fail err(field, "caminho deve ser absoluto")
+    }
+}
+
+fn parse_version(root: std.json.Value) -> u64 fails { ConfigError } {
+    let v: std.json.Value = match get_val(root, "version") {
+        .Some(x) => x,
+        .None => fail err("version", "obrigatorio (formato antigo nao suportado; esperado version 2)"),
+    };
+    match v {
+        std.json.Value.Number { .. } => match v.as_u64() {
+            .Some(n) => {
+                if n == 2u64 { n } else { fail err("version", "versao nao suportada (esperado 2)") }
+            },
+            .None => fail err("version", "esperado inteiro 2"),
+        },
+        _ => fail err("version", "esperado inteiro 2"),
+    }
+}
+
+fn parse_installation(root: std.json.Value) -> (str, str) fails { ConfigError } {
+    match get_val(root, "installation") {
+        .None => (DEFAULT_INSTALLATION_NAME.clone(), DEFAULT_LOCALE.clone()),
+        .Some(iv) => {
+            check_object_keys(iv, "installation", ["name", "locale"])?
+            let name: str = opt_str(iv, "name", "installation", DEFAULT_INSTALLATION_NAME)?
+            if !valid_installation_name(name) {
+                fail err("installation.name", "nome invalido (use [a-z0-9][a-z0-9-]{0,47})")
+            }
+            let locale: str = opt_str(iv, "locale", "installation", DEFAULT_LOCALE)?
+            if !(locale == "pt-BR" || locale == "en") {
+                fail err("installation.locale", "esperado pt-BR ou en")
+            }
+            (name, locale)
+        },
+    }
+}
+
+fn parse_t3(v: std.json.Value) -> str fails { ConfigError } {
+    let tv: std.json.Value = match get_val(v, "t3") {
+        .Some(x) => x,
+        .None => fail err("t3", "obrigatorio"),
+    };
+    check_object_keys(tv, "t3", ["address"])?
+    let addr: str = req_str(tv, "address", "t3")?
+    validate_t3_url(addr, "t3.address")?
+    addr
+}
+
+fn parse_level(v: std.json.Value, prefix: str) -> str fails { ConfigError } {
+    let level: str = opt_str(v, "level", prefix, "important")?
+    if !(level == "all" || level == "important" || level == "requests") {
+        fail err("${prefix}.level", "nivel desconhecido (use all, important ou requests)")
+    }
+    level
+}
+
+// Registro de adaptadores de saida: um adaptador novo e uma linha aqui e um parser.
+fn parse_output_adapter(name: str, v: std.json.Value, prefix: str) -> OutputSpec fails { ConfigError } {
+    if name == "webhook" { return parse_output_webhook(v, prefix)? }
+    fail err(field_path(prefix, "adapter"), "adaptador desconhecido")
+}
+
+// Registro de formatos do adaptador webhook: um formato novo entra aqui e no
+// formatador de lib/outbox. Os tres nomes sao os formatos nomeados do projeto.
+pub fn format_known(f: str) -> bool {
+    f == "canonical" || f == "muse" || f == "max"
+}
+
+fn parse_output_webhook(v: std.json.Value, prefix: str) -> OutputSpec fails { ConfigError } {
+    check_object_keys(v, prefix, ["adapter", "url", "auth", "format"])?
+    let raw_url: str = req_str(v, "url", prefix)?
+    validate_webhook_url(raw_url, "${prefix}.url")?
+    let auth: str = opt_str(v, "auth", prefix, "bearer")?
+    if !(auth == "bearer" || auth == "standard-webhooks") {
+        fail err("${prefix}.auth", "esperado bearer ou standard-webhooks")
+    }
+    let format: str = opt_str(v, "format", prefix, "canonical")?
+    if !format_known(format) {
+        fail err("${prefix}.format", "formato desconhecido (use canonical, muse ou max)")
+    }
+    OutputSpec { adapter: "webhook".clone(), url: raw_url, auth: auth, format: format }
+}
+
+fn parse_output(v: std.json.Value, prefix: str) -> OutputSpec fails { ConfigError } {
+    match v {
+        std.json.Value.Object { .. } => (),
+        _ => fail err(prefix, "esperado objeto"),
+    }
+    let adapter: str = req_str(v, "adapter", prefix)?
+    parse_output_adapter(adapter, v, prefix)?
+}
+
+// Registro de adaptadores de entrada: um adaptador novo e uma linha aqui e um parser.
+fn parse_input_adapter(name: str, v: std.json.Value, prefix: str) -> InputSpec fails { ConfigError } {
+    if name == "mailbox" { return parse_input_mailbox(v, prefix)? }
+    if name == "http_inbox" { return parse_input_http_inbox(v, prefix)? }
+    fail err(field_path(prefix, "adapter"), "adaptador desconhecido")
+}
+
+fn parse_input_mailbox(v: std.json.Value, prefix: str) -> InputSpec fails { ConfigError } {
+    check_object_keys(v, prefix, ["adapter", "path"])?
+    let path: str = req_str(v, "path", prefix)?
+    validate_abs_path(path, "${prefix}.path")?
+    InputSpec { adapter: "mailbox".clone(), path: path, url: "".clone(), max_poll_s: 0u64 }
+}
+
+fn parse_input_http_inbox(v: std.json.Value, prefix: str) -> InputSpec fails { ConfigError } {
+    check_object_keys(v, prefix, ["adapter", "url", "max_poll_s"])?
+    let raw_url: str = req_str(v, "url", prefix)?
+    validate_https_url(raw_url, "${prefix}.url", true)?
+    let poll: u64 = opt_u64(v, "max_poll_s", prefix, 2u64, 1u64, 60u64)?
+    InputSpec { adapter: "http_inbox".clone(), path: "".clone(), url: raw_url, max_poll_s: poll }
+}
+
+fn parse_input(v: std.json.Value, prefix: str) -> InputSpec fails { ConfigError } {
+    match v {
+        std.json.Value.Object { .. } => (),
+        _ => fail err(prefix, "esperado objeto"),
+    }
+    let adapter: str = req_str(v, "adapter", prefix)?
+    parse_input_adapter(adapter, v, prefix)?
+}
+
+fn parse_channel(v: std.json.Value, prefix: str) -> Channel fails { ConfigError } {
+    check_object_keys(v, prefix, ["id", "enabled", "level", "authenticator", "output", "input"])?
+    let id: str = req_str(v, "id", prefix)?
+    if !valid_channel_id(id) {
+        let reason: str = if id == "external" { "id reservado (nunca external)" } else { "id invalido (1 a 32, [a-z0-9][a-z0-9_-]*)" }
+        fail err("${prefix}.id", reason)
+    }
+    let enabled: bool = opt_bool(v, "enabled", prefix, true)?
+    let level: str = parse_level(v, prefix)?
+    let authenticator: bool = opt_bool(v, "authenticator", prefix, true)?
+    let output: Option<OutputSpec> = match get_val(v, "output") {
+        .None => Option.None,
+        .Some(ov) => Option.Some(parse_output(ov, "${prefix}.output")?),
+    }
+    let input: Option<InputSpec> = match get_val(v, "input") {
+        .None => Option.None,
+        .Some(iv) => Option.Some(parse_input(iv, "${prefix}.input")?),
+    }
+    Channel { id: id, enabled: enabled, level: level, authenticator: authenticator, output: output, input: input }
+}
+
+fn parse_channels(root: std.json.Value) -> Vec<Channel> fails { ConfigError } {
+    let cv: std.json.Value = match get_val(root, "channels") {
+        .Some(x) => x,
+        .None => fail err("channels", "obrigatorio"),
+    };
+    match cv {
+        std.json.Value.List { items } => {
+            if items.len() > MAX_CHANNELS {
+                fail err("channels", "lista de canais longa demais (maximo 16)")
+            }
+            let out: Vec<Channel> = Vec.new()
+            let ids: Vec<str> = Vec.new()
+            let i: u64 = 0u64
+            while i < items.len() {
+                let prefix: str = "channels[${i}]"
+                let ch: Channel = parse_channel(items.get(i).clone(), prefix.clone())?
+                let j: u64 = 0u64
+                while j < ids.len() {
+                    let prev: str = ids.get(j) ?? "".clone()
+                    if prev == ch.id {
+                        fail err("${prefix}.id", "id repetido")
+                    }
+                    j += 1u64
+                }
+                ids.push(ch.id.clone())
+                out.push(ch)
+                i += 1u64
+            }
+            out
+        },
+        _ => fail err("channels", "esperado lista"),
+    }
+}
+
+fn parse_paths(v: std.json.Value) -> str fails { ConfigError } {
+    let pv: std.json.Value = match get_val(v, "paths") {
+        .Some(x) => x,
+        .None => fail err("paths", "obrigatorio"),
+    };
+    check_object_keys(pv, "paths", ["t3_cli"])?
+    let cli: str = req_str(pv, "t3_cli", "paths")?
+    validate_abs_path(cli, "paths.t3_cli")?
+    cli
+}
+
+fn parse_intervals(v: std.json.Value) -> Intervals fails { ConfigError } {
+    match get_val(v, "intervals") {
+        .None => Intervals { reconcile_s: 60u64 },
+        .Some(iv) => {
+            check_object_keys(iv, "intervals", ["reconcile_s"])?
+            let rec: u64 = opt_u64(iv, "reconcile_s", "intervals", 60u64, 5u64, 3600u64)?
+            Intervals { reconcile_s: rec }
+        },
+    }
+}
+
+fn parse_limits(v: std.json.Value) -> Limits fails { ConfigError } {
+    let def: Limits = Limits {
+        mailbox_request_bytes: 524288u64,
+        mailbox_output_bytes: 200000u64,
+        webhook_body_bytes: 1048576u64,
+        request_timeout_s: 600u64,
+    }
+    match get_val(v, "limits") {
+        .None => def,
+        .Some(lv) => {
+            check_object_keys(lv, "limits", ["mailbox_request_bytes", "mailbox_output_bytes", "webhook_body_bytes", "request_timeout_s"])?
+            let a: u64 = opt_u64(lv, "mailbox_request_bytes", "limits", def.mailbox_request_bytes, 1024u64, 16777216u64)?
+            let b: u64 = opt_u64(lv, "mailbox_output_bytes", "limits", def.mailbox_output_bytes, 1024u64, 16777216u64)?
+            let c: u64 = opt_u64(lv, "webhook_body_bytes", "limits", def.webhook_body_bytes, 1024u64, 16777216u64)?
+            let d: u64 = opt_u64(lv, "request_timeout_s", "limits", def.request_timeout_s, 1u64, 3600u64)?
+            Limits {
+                mailbox_request_bytes: a,
+                mailbox_output_bytes: b,
+                webhook_body_bytes: c,
+                request_timeout_s: d,
+            }
+        },
+    }
+}
+
+pub fn parse_text(text: str) -> Config fails { ConfigError } {
+    if text.len() > MAX_CONFIG_BYTES {
+        fail err("config", "arquivo acima de 65536 bytes")
+    }
+    let p_res: Result<std.json.Value, std.json.Bad> = try {
+        Result<std.json.Value, std.json.Bad>.Ok(std.json.Value.parse(text)?)
+    } catch {
+        e => Result<std.json.Value, std.json.Bad>.Err(e),
+    };
+    let root: std.json.Value = match p_res {
+        .Ok(v) => v,
+        .Err(e) => fail err("config", "JSON invalido no byte ${e.at}"),
+    };
+    scan_secret_keys(root, "")?
+    match root {
+        std.json.Value.Object { .. } => (),
+        _ => fail err("config", "raiz deve ser objeto"),
+    }
+    let version: u64 = parse_version(root)?
+    check_object_keys(root, "", ["version", "installation", "t3", "channels", "paths", "intervals", "limits"])?
+    let (installation_name, locale): (str, str) = parse_installation(root)?
+    let t3_address: str = parse_t3(root)?
+    let channels: Vec<Channel> = parse_channels(root)?
+    let t3_cli_path: str = parse_paths(root)?
+    let intervals: Intervals = parse_intervals(root)?
+    let limits: Limits = parse_limits(root)?
+    Config {
+        version: version,
+        installation_name: installation_name,
+        locale: locale,
+        t3_address: t3_address,
+        channels: channels,
+        t3_cli_path: t3_cli_path,
+        intervals: intervals,
+        limits: limits,
+    }
+}
+
+pub fn parse_bytes(bytes: [u8]) -> Config fails { ConfigError } {
+    if bytes.len() > MAX_CONFIG_BYTES {
+        fail err("config", "arquivo acima de 65536 bytes")
+    }
+    let s_res: Result<str, std.Malformed> = try {
+        Result<str, std.Malformed>.Ok(std.text.from_utf8_slice(bytes)?)
+    } catch {
+        e => Result<str, std.Malformed>.Err(e),
+    };
+    match s_res {
+        .Ok(s) => parse_text(s)?,
+        .Err(_) => fail err("config", "UTF-8 invalido"),
+    }
+}
+
+pub fn load_config(root: str) -> Config needs { std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { ConfigError } {
+    let raw_res: Result<str, cfg.secure_fs.SecureError> = try {
+        Result<str, cfg.secure_fs.SecureError>.Ok(cfg.secure_fs.read_secret(root, "config.json", MAX_CONFIG_BYTES)?)
+    } catch {
+        e => Result<str, cfg.secure_fs.SecureError>.Err(e),
+    };
+    let raw: str = match raw_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            if e.code == "too_large" {
+                fail err("config", "arquivo acima de 65536 bytes")
+            } else if e.code == "invalid_utf8" {
+                fail err("config", "UTF-8 invalido")
+            } else {
+                fail err("config", "arquivo recusado (${e.code})")
+            }
+        },
+    };
+    parse_text(raw)?
+}
+
+// ---------- exibição ----------
+
+impl std.Show for OutputSpec {
+    fn show(x: Self, mut s: str) {
+        s.push("OutputSpec { adapter: \"")
+        s.push(x.adapter)
+        s.push("\", url: \"")
+        s.push(redact_url(x.url))
+        s.push("\", auth: \"")
+        s.push(x.auth)
+        s.push("\", format: \"")
+        s.push(x.format)
+        s.push("\" }")
+    }
+}
+
+impl std.Show for InputSpec {
+    fn show(x: Self, mut s: str) {
+        s.push("InputSpec { adapter: \"")
+        s.push(x.adapter)
+        s.push("\"")
+        if x.adapter == "mailbox" {
+            s.push(", path: \"")
+            s.push(x.path)
+            s.push("\"")
+        } else if x.adapter == "http_inbox" {
+            s.push(", url: \"")
+            s.push(redact_url(x.url))
+            s.push("\", max_poll_s: ")
+            s.push(std.text.show(x.max_poll_s))
+        }
+        s.push(" }")
+    }
+}
+
+impl std.Show for Channel {
+    fn show(x: Self, mut s: str) {
+        s.push("Channel { id: \"")
+        s.push(x.id)
+        s.push("\", enabled: ")
+        std.text.push_bool(mut s, x.enabled)
+        s.push(", level: \"")
+        s.push(x.level)
+        s.push("\", authenticator: ")
+        std.text.push_bool(mut s, x.authenticator)
+        s.push(", output: ")
+        match x.output {
+            .Some(o) => s.push(std.text.show(o)),
+            .None => s.push("none"),
+        }
+        s.push(", input: ")
+        match x.input {
+            .Some(i) => s.push(std.text.show(i)),
+            .None => s.push("none"),
+        }
+        s.push(" }")
+    }
+}
+
+impl std.Show for Config {
+    fn show(x: Self, mut s: str) {
+        s.push("Config { version: ")
+        s.push(std.text.show(x.version))
+        s.push(", installation_name: \"")
+        s.push(x.installation_name)
+        s.push("\", locale: \"")
+        s.push(x.locale)
+        s.push("\", t3_address: \"")
+        s.push(x.t3_address)
+        s.push("\", channels: [")
+        let i: u64 = 0u64
+        while i < x.channels.len() {
+            if i > 0u64 { s.push(", ") }
+            let ch: Channel = x.channels.get(i) ?? Channel {
+                id: "".clone(), enabled: false, level: "important".clone(), authenticator: true,
+                output: Option.None, input: Option.None,
+            }
+            s.push(std.text.show(ch))
+            i += 1u64
+        }
+        s.push("], t3_cli_path: \"")
+        s.push(x.t3_cli_path)
+        s.push("\", intervals: ")
+        s.push(std.text.show(x.intervals))
+        s.push(", limits: ")
+        s.push(std.text.show(x.limits))
+        s.push(" }")
+    }
+}
+
+pub fn redact_url(url: str) -> str {
+    if url.len() == 0u64 { return "".clone() }
+    if has_space_or_control(url) || url.len() > 4096u64 { return "<url-oculta>".clone() }
+    let scheme: str = if std.text.starts_with(url, "https://") {
+        "https"
+    } else if std.text.starts_with(url, "http://") {
+        "http"
+    } else {
+        return "<url-oculta>".clone()
+    };
+    let rest_start: u64 = if scheme == "https" { 8u64 } else { 7u64 }
+    let rest: str = slice_str(url, rest_start, url.len())
+    let mut_end: u64 = rest.len()
+    match find_byte(rest, 47u8, 0u64) { .Some(i) => if i < mut_end { mut_end = i }, .None => () }
+    match find_byte(rest, 63u8, 0u64) { .Some(i) => if i < mut_end { mut_end = i }, .None => () }
+    match find_byte(rest, 35u8, 0u64) { .Some(i) => if i < mut_end { mut_end = i }, .None => () }
+    let authority: str = slice_str(rest, 0u64, mut_end)
+    if authority.len() == 0u64 { return "${scheme}://<url-oculta>".clone() }
+    // esconde qualquer userinfo antes do host
+    let hostpart: str = match find_byte(authority, 64u8, 0u64) {
+        .Some(i) => slice_str(authority, i + 1u64, authority.len()),
+        .None => authority,
+    };
+    if hostpart.len() == 0u64 { return "${scheme}://<url-oculta>".clone() }
+    let colon: Option<u64> = find_byte(hostpart, 58u8, 0u64)
+    let host_only: str = match colon {
+        .Some(i) => slice_str(hostpart, 0u64, i),
+        .None => hostpart.clone(),
+    }
+    let port: str = match colon {
+        .Some(i) => {
+            let ps: str = slice_str(hostpart, i + 1u64, hostpart.len())
+            match valid_port_digits(ps) {
+                .Some(_) => ":${ps}",
+                .None => return "${scheme}://<url-oculta>".clone(),
+            }
+        },
+        .None => "".clone(),
+    }
+    if !valid_host(host_only) { return "${scheme}://<url-oculta>".clone() }
+    let has_tail: bool = rest.len() > mut_end
+    if has_tail {
+        "${scheme}://${host_only}${port}/<oculto>"
+    } else {
+        "${scheme}://${host_only}${port}"
+    }
+}
+
+fn output_value(o: OutputSpec) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("adapter", std.json.Value.Str { value: o.adapter.clone() })
+    obj.push("url", std.json.Value.Str { value: redact_url(o.url) })
+    obj.push("auth", std.json.Value.Str { value: o.auth.clone() })
+    obj.push("format", std.json.Value.Str { value: o.format.clone() })
+    obj.finish()
+}
+
+fn input_value(x: InputSpec) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("adapter", std.json.Value.Str { value: x.adapter.clone() })
+    if x.adapter == "mailbox" {
+        obj.push("path", std.json.Value.Str { value: x.path.clone() })
+    } else if x.adapter == "http_inbox" {
+        obj.push("url", std.json.Value.Str { value: redact_url(x.url) })
+        obj.push("max_poll_s", std.json.Value.from_u64(x.max_poll_s))
+    }
+    obj.finish()
+}
+
+fn channel_value(c: Channel) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("id", std.json.Value.Str { value: c.id.clone() })
+    obj.push("enabled", std.json.Value.Bool { value: c.enabled })
+    obj.push("level", std.json.Value.Str { value: c.level.clone() })
+    obj.push("authenticator", std.json.Value.Bool { value: c.authenticator })
+    match c.output {
+        .Some(o) => obj.push("output", output_value(o)),
+        .None => (),
+    }
+    match c.input {
+        .Some(i) => obj.push("input", input_value(i)),
+        .None => (),
+    }
+    obj.finish()
+}
+
+pub fn display(c: Config) -> str {
+    let root = std.json.object()
+    root.push("version", std.json.Value.from_u64(c.version))
+    let inst = std.json.object()
+    inst.push("name", std.json.Value.Str { value: c.installation_name.clone() })
+    inst.push("locale", std.json.Value.Str { value: c.locale.clone() })
+    root.push("installation", inst.finish())
+    let t3 = std.json.object()
+    t3.push("address", std.json.Value.Str { value: c.t3_address.clone() })
+    root.push("t3", t3.finish())
+    let chans: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < c.channels.len() {
+        let ch: Channel = c.channels.get(i) ?? Channel {
+            id: "".clone(), enabled: false, level: "important".clone(), authenticator: true,
+            output: Option.None, input: Option.None,
+        }
+        chans.push(channel_value(ch))
+        i += 1u64
+    }
+    root.push("channels", std.json.Value.List { items: move chans })
+    let paths = std.json.object()
+    paths.push("t3_cli", std.json.Value.Str { value: c.t3_cli_path.clone() })
+    root.push("paths", paths.finish())
+    let iv = std.json.object()
+    iv.push("reconcile_s", std.json.Value.from_u64(c.intervals.reconcile_s))
+    root.push("intervals", iv.finish())
+    let lm = std.json.object()
+    lm.push("mailbox_request_bytes", std.json.Value.from_u64(c.limits.mailbox_request_bytes))
+    lm.push("mailbox_output_bytes", std.json.Value.from_u64(c.limits.mailbox_output_bytes))
+    lm.push("webhook_body_bytes", std.json.Value.from_u64(c.limits.webhook_body_bytes))
+    lm.push("request_timeout_s", std.json.Value.from_u64(c.limits.request_timeout_s))
+    root.push("limits", lm.finish())
+    root.finish().encode()
+}

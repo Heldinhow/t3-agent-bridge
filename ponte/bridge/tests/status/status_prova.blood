@@ -1,0 +1,208 @@
+namespace status_prova
+
+// Programa de teste do modulo status. Nao imprime tokens: o token vem de arquivo
+// temporario apontado por --token-file e so e entregue ao mcp.TokenSource.
+
+fn out(s: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out("${s}\n") ?? ()
+}
+
+fn clean(s: str) -> str {
+    let b: [u8] = s
+    let res: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c < 0x20u8 || c == 0x7fu8 {
+            res.push_byte(63u8)
+        } else {
+            res.push_byte(c)
+        }
+        i += 1u64
+    }
+    match (try res.into_str()) {
+        .Ok(v) => v,
+        .Err(_) => "?".clone(),
+    }
+}
+
+fn b64(s: str) -> str {
+    let b: [u8] = s
+    std.enc.base64_str(b, std.enc.Base64.Standard)
+}
+
+fn bool_txt(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+layer TokenFile(path: str): mcp.TokenSource needs { std.sys.Fs } {
+    fn token() -> Option<mcp.Token> {
+        let text_opt: Option<str> = try {
+            Option.Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+            std.Malformed { .. } => Option.None,
+        }
+        match text_opt {
+            .Some(t) => {
+                let s: str = t.trim()
+                if s.len == 0u64 { Option.None } else { Option.Some(mcp.Token.from_str(s)) }
+            },
+            .None => Option.None,
+        }
+    }
+}
+
+fn arg_val(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i + 1u64 < n {
+        if args[i] == flag { return Option.Some(args[i + 1u64].clone()) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn str_arg(args: Vec<str>, flag: str, fallback: str) -> str {
+    match arg_val(args, flag) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+fn u64_arg(args: Vec<str>, flag: str, fallback: u64) -> u64 {
+    match arg_val(args, flag) {
+        .Some(v) => {
+            let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(v)?) } catch { _ => Option.None }
+            match parsed { .Some(n) => n, .None => fallback }
+        },
+        .None => fallback,
+    }
+}
+
+fn opts_from_args(args: Vec<str>) -> mcp.ClientOptions {
+    let base: mcp.ClientOptions = mcp.ClientOptions {}
+    mcp.ClientOptions {
+        connect_timeout_ms: u64_arg(args.clone(), "--connect-timeout-ms", base.connect_timeout_ms),
+        headers_timeout_ms: u64_arg(args.clone(), "--headers-timeout-ms", base.headers_timeout_ms),
+        query_timeout_ms: u64_arg(args.clone(), "--query-timeout-ms", base.query_timeout_ms),
+        heartbeat_ms: base.heartbeat_ms,
+        backoff_min_ms: base.backoff_min_ms,
+        backoff_max_ms: base.backoff_max_ms,
+        refused_retry_ms: base.refused_retry_ms,
+        max_event_bytes: base.max_event_bytes,
+        max_response_bytes: base.max_response_bytes,
+        max_stream_bytes: base.max_stream_bytes,
+        max_total: u64_arg(args.clone(), "--max-total", base.max_total),
+        page_limit: u64_arg(args.clone(), "--page-limit", base.page_limit),
+        max_pages: u64_arg(args.clone(), "--max-pages", base.max_pages),
+        stop_after_events: base.stop_after_events,
+    }
+}
+
+fn result_kind(res: mailbox.CommandResult) -> str {
+    match res {
+        mailbox.CommandResult.Ran { ok, exit_code, stdout, stderr, truncated, error } => {
+            let code_txt: str = match exit_code {
+                Option.Some(c) => "${c}",
+                Option.None => "-",
+            }
+            let err_txt: str = match error {
+                Option.Some(e) => b64(e),
+                Option.None => "-",
+            }
+            "RAN ok=${bool_txt(ok)} exit_code=${code_txt} truncated=${bool_txt(truncated)} error_b64=${err_txt} stdout_b64=${b64(stdout)} stderr_b64=${b64(stderr)}"
+        },
+        mailbox.CommandResult.Failed { error } => "FAILED error=${clean(error)}",
+    }
+}
+
+fn cmd_status(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let base: str = str_arg(args.clone(), "--base", "")
+    let opts: mcp.ClientOptions = opts_from_args(args)
+    let res: Result<str, status.StatusError> = scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        status.status_json(base, opts, tok)
+    }
+    match res {
+        .Ok(text) => out("OK ${text}"),
+        .Err(e) => out("ERR kind=${clean(e.kind)} detail=${clean(e.detail)}"),
+    }
+    0u8
+}
+
+fn cmd_health(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let base: str = str_arg(args.clone(), "--base", "")
+    let opts: mcp.ClientOptions = opts_from_args(args)
+    let res: Result<str, status.StatusError> = scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        status.health_json(base, opts, tok)
+    }
+    match res {
+        .Ok(text) => out("OK ${text}"),
+        .Err(e) => out("ERR kind=${clean(e.kind)} detail=${clean(e.detail)}"),
+    }
+    0u8
+}
+
+fn cmd_command(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let base: str = str_arg(args.clone(), "--base", "")
+    let sub: str = str_arg(args.clone(), "--sub", "")
+    let opts: mcp.ClientOptions = opts_from_args(args)
+    let res: mailbox.CommandResult = scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        status.run_command(sub, base, opts, tok)
+    }
+    out(result_kind(res))
+    0u8
+}
+
+fn cmd_classify(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let res: mailbox.Classification = status.classify_argv(args)
+    match res {
+        mailbox.Classification.Quick { .. } => out("QUICK"),
+        mailbox.Classification.Waiting { .. } => out("WAITING"),
+        mailbox.Classification.Refused { reason } => out("REFUSED ${clean(reason)}"),
+    }
+    0u8
+}
+
+fn dispatch(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if args.len() == 0u64 {
+        out("ERROR kind=usage detail=no_command")
+        return 2u8
+    }
+    let cmd: str = args[0].clone()
+    let rest: Vec<str> = Vec.new()
+    let i: u64 = 1u64
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i += 1u64
+    }
+    if cmd == "status" { return cmd_status(rest) }
+    if cmd == "health" { return cmd_health(rest) }
+    if cmd == "command" { return cmd_command(rest) }
+    if cmd == "classify" { return cmd_classify(rest) }
+    if cmd == "schema" {
+        out(status.schema_removed_json())
+        out("REASON ${status.schema_removed_reason()}")
+        return 0u8
+    }
+    out("ERROR kind=usage detail=unknown_command")
+    2u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        TokenFile(str_arg(std.os.args(), "--token-file", "")),
+    } {
+        let args: Vec<str> = std.os.args()
+        dispatch(args)
+    }
+}

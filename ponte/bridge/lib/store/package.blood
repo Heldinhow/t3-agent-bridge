@@ -1,0 +1,8 @@
+Package {
+    name: "store"
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "cfg", source: .Path { path: "../cfg" }, caps: [.Clock, .Fs], allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["umask"] }
+}

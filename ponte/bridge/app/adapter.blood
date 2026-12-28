@@ -1,0 +1,183 @@
+namespace app
+
+// Adaptador de produção: armazenamento de tokens sobre o store (uma conexão SQLite
+// no processo). Falha de gravação é ambígua: relê o banco antes de responder; se a
+// releitura falha, devolve o motivo distinto "incerto" para o chamador não revogar token.
+
+pub service RawTokens {
+    fn put(registro: token.Registro, now: i64) fails { token.ErroArmazenamento };
+    fn get(nome: str) -> Option<token.Registro> fails { token.ErroArmazenamento };
+}
+
+pub layer ConsoleNotice: token.AvisoMcp needs { std.sys.Stdio } {
+    fn mostrar_url(url: str) {
+        let _ = std.sys.Stdio.write_out("AUTH_URL ${url}\n") ?? ()
+    }
+    fn evento(nome: str, detalhe: str) {
+        let line: str = if detalhe.len > 0u64 { "${nome} ${detalhe}\n" } else { "${nome}\n" }
+        let _ = std.sys.Stdio.write_out(line) ?? ()
+    }
+}
+
+fn out_line(text: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(text) ?? ()
+}
+
+pub fn print_line(text: str) needs { std.sys.Stdio } {
+    out_line(text)
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000i64
+}
+
+fn store_motive(e: store.StoreError) -> str {
+    match e {
+        store.StoreError.Corrupt => "store_corrupt",
+        store.StoreError.SchemaTooNew => "store_schema",
+        store.StoreError.Missing => "store_missing",
+        store.StoreError.AlreadyExists => "store_exists",
+        store.StoreError.InvalidInput => "store_invalid",
+        store.StoreError.Busy => "store_busy",
+        store.StoreError.Full => "store_full",
+        store.StoreError.Io => "store_io",
+    }
+}
+
+fn session_text(s: Option<str>) -> str {
+    match s {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+}
+
+fn session_option(s: str) -> Option<str> {
+    if s.len() == 0u64 { Option.None } else { Option.Some(s.clone()) }
+}
+
+pub fn same_record(a: token.Registro, b: token.Registro) -> bool {
+    a.nome == b.nome
+        && token.Segredo.revele(a.segredo) == token.Segredo.revele(b.segredo)
+        && a.escopo == b.escopo
+        && a.emitido_em == b.emitido_em
+        && a.expira_em == b.expira_em
+        && same_session(a.sessao, b.sessao)
+        && a.issuer == b.issuer
+}
+
+fn same_session(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y,
+            .None => false,
+        },
+        .None => match b {
+            .Some(_) => false,
+            .None => true,
+        },
+    }
+}
+
+fn load_token(mut st: store.Store, nome: str) -> Result<Option<token.Registro>, store.StoreError>
+    needs { std.sys.Fs, std.sys.Clock } {
+    // now=0: token vencido continua sendo devolvido completo; token.status decide validade.
+    let res: Result<store.TokenResult, store.StoreError> = try {
+        Result.Ok(store.get_token(mut st, nome, 0i64)?)
+    } catch { e => Result.Err(e) }
+    match res {
+        .Ok(store.TokenResult.Found { value, scope, emitido_em, expires_at, session_id, issuer }) => {
+            Result.Ok(Option.Some(token.Registro.novo(
+                nome, value, scope, emitido_em, expires_at, session_option(session_id), issuer,
+            )))
+        },
+        .Ok(store.TokenResult.Missing) => Result.Ok(Option.None),
+        .Ok(store.TokenResult.Expired { .. }) => Result.Err(store.StoreError.Corrupt),
+        .Err(e) => Result.Err(e),
+    }
+}
+
+fn put_token_base(mut st: store.Store, registro: token.Registro, now: i64) -> Result<(), store.StoreError>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let segredo: str = token.Segredo.revele(registro.segredo)
+    let sessao: str = session_text(registro.sessao)
+    let res: Result<store.TokenPutResult, store.StoreError> = try {
+        Result.Ok(store.put_token(
+            mut st, registro.nome, segredo, registro.escopo, registro.emitido_em,
+            registro.expira_em, sessao, registro.issuer, now,
+        )?)
+    } catch { e => Result.Err(e) }
+    match res {
+        .Ok(_) => Result.Ok(()),
+        .Err(e) => Result.Err(e),
+    }
+}
+
+fn close_store_mutex(move m: std.sync.Mutex<store.Store>) needs { std.sys.Fs } {
+    store.close_store(std.sync.Mutex.into_inner(move m))
+}
+
+// Camada base: traduz as operações cruas de token para o SQLite do store.
+pub layer StoreTokens(move m: std.sync.Mutex<store.Store>): RawTokens
+    needs { std.sys.Fs, std.sys.Clock } {
+    defer close_store_mutex(move m)
+    fn put(registro: token.Registro, now: i64) fails { token.ErroArmazenamento } {
+        let res: Result<(), token.ErroArmazenamento> = m.with(|mut st: store.Store| -> Result<(), token.ErroArmazenamento> {
+            let r: Result<(), store.StoreError> = put_token_base(mut st, registro, now)
+            match r {
+                .Ok(_) => Result.Ok(()),
+                .Err(e) => Result.Err(token.ErroArmazenamento { motivo: store_motive(e) }),
+            }
+        })
+        match res {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+    fn get(nome: str) -> Option<token.Registro> fails { token.ErroArmazenamento } {
+        let res: Result<Option<token.Registro>, token.ErroArmazenamento> = m.with(|mut st: store.Store| -> Result<Option<token.Registro>, token.ErroArmazenamento> {
+            let r: Result<Option<token.Registro>, store.StoreError> = load_token(mut st, nome)
+            match r {
+                .Ok(v) => Result.Ok(v),
+                .Err(e) => Result.Err(token.ErroArmazenamento { motivo: store_motive(e) }),
+            }
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+}
+
+// Camada de produção: implementa token.Armazenamento com a releitura de ambiguidade.
+pub layer StoreStorage: token.Armazenamento needs { RawTokens, std.sys.Fs, std.sys.Clock } {
+    fn salvar(registro: token.Registro) fails { token.ErroArmazenamento } {
+        let write_res: Result<(), token.ErroArmazenamento> = try {
+            RawTokens.put(registro, now_ms())?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        match write_res {
+            .Ok(_) => (),
+            .Err(e) => {
+                let reread: Result<Option<token.Registro>, token.ErroArmazenamento> = try {
+                    Result.Ok(RawTokens.get(registro.nome)?)
+                } catch { e2 => Result.Err(e2) }
+                match reread {
+                    .Ok(.Some(atual)) => {
+                        if !same_record(atual, registro) { fail e }
+                    },
+                    .Ok(.None) => fail e,
+                    .Err(_) => fail token.ErroArmazenamento { motivo: "incerto" },
+                }
+            },
+        }
+    }
+    fn carregar(nome: str) -> Option<token.Registro> fails { token.ErroArmazenamento } {
+        let res: Result<Option<token.Registro>, token.ErroArmazenamento> = try {
+            Result.Ok(RawTokens.get(nome)?)
+        } catch { e => Result.Err(e) }
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+}

@@ -1,0 +1,774 @@
+namespace arbiter_prova
+
+fn slice_str(s: str, from: u64, to: u64) -> str {
+    if from >= to || to > s.len { return "".clone() }
+    let b: [u8] = s
+    std.text.from_utf8_slice(b[from..to]) ?? ""
+}
+
+fn out_line(s: str) needs { std.sys.Stdio } {
+    let line: str = "${s}\n"
+    let _ = std.sys.Stdio.write_out(line) ?? ()
+}
+
+fn clean(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c < 0x20u8 || c == 0x7fu8 || c == 124u8 || c == 59u8 {
+            out.push_byte(63u8)
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    let r: Option<str> = try { Option.Some(out.into_str()?) } catch { std.Malformed { .. } => Option.None }
+    match r { .Some(v) => v, .None => "?".clone() }
+}
+
+fn opt_txt(o: Option<str>) -> str {
+    match o { .Some(s) => clean(s), .None => "-".clone() }
+}
+
+fn str_arg(args: Vec<str>, flag: str, fallback: str) -> str {
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i + 1u64 < n {
+        if args[i] == flag { return args[i + 1u64].clone() }
+        i += 1u64
+    }
+    fallback.clone()
+}
+
+fn u64_arg(args: Vec<str>, flag: str, fallback: u64) -> u64 {
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i + 1u64 < n {
+        if args[i] == flag { return std.num.parse_u64(args[i + 1u64].clone()) ?? fallback }
+        i += 1u64
+    }
+    fallback
+}
+
+fn has_flag(args: Vec<str>, flag: str) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == flag { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn parse_rules(spec: str) -> Vec<events.ChannelRule> {
+    let out: Vec<events.ChannelRule> = Vec.new()
+    let b: [u8] = spec
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= b.len {
+        let at_end: bool = i == b.len
+        if at_end || b[i] == 44u8 {
+            if i > start {
+                let item: str = slice_str(spec, start, i)
+                let cpos: u64 = item.len()
+                let j: u64 = 0u64
+                let found: bool = false
+                while j < item.len {
+                    if item.byte(j) == 58u8 {
+                        cpos = j
+                        found = true
+                        break
+                    }
+                    j += 1u64
+                }
+                let cid: str = if found { slice_str(item, 0u64, cpos) } else { item.clone() }
+                let lvl_s: str = if found { slice_str(item, cpos + 1u64, item.len()) } else { "all".clone() }
+                let lvl: events.Level = if lvl_s == "requests" { events.Level.Requests }
+                    else if lvl_s == "important" { events.Level.Important }
+                    else { events.Level.All }
+                if cid.len() > 0u64 {
+                    out.push(events.ChannelRule { id: cid, level: lvl })
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn channel_ids(rules: Vec<events.ChannelRule>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < rules.len() {
+        let r: events.ChannelRule = rules.get(i) ?? events.ChannelRule { id: "".clone(), level: events.Level.Important }
+        out.push(r.id)
+        i += 1u64
+    }
+    out
+}
+
+fn err_name(e: store.StoreError) -> str {
+    match e {
+        store.StoreError.Corrupt => "corrupt".clone(),
+        store.StoreError.SchemaTooNew => "schema_too_new".clone(),
+        store.StoreError.Missing => "missing".clone(),
+        store.StoreError.AlreadyExists => "already_exists".clone(),
+        store.StoreError.InvalidInput => "invalid_input".clone(),
+        store.StoreError.Busy => "busy".clone(),
+        store.StoreError.Full => "full".clone(),
+        store.StoreError.Io => "io".clone(),
+    }
+}
+
+layer TokenFile(path: str): mcp.TokenSource needs { std.sys.Fs } {
+    fn token() -> Option<mcp.Token> {
+        let text_opt: Option<str> = try {
+            Option.Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+            std.Malformed { .. } => Option.None,
+        }
+        match text_opt {
+            .Some(t) => {
+                let s: str = t.trim()
+                if s.len == 0u64 { Option.None } else { Option.Some(mcp.Token.from_str(s)) }
+            },
+            .None => Option.None,
+        }
+    }
+}
+
+fn cmd_prep_dir(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let p: str = str_arg(args, "--dir", "")
+    let r: Result<str, cfg.secure_fs.SecureError> = try { Result.Ok(cfg.secure_fs.prepare_root(p)?) } catch { e => Result.Err(e) }
+    match r {
+        .Ok(v) => { out_line("PREP_OK path=${v}"); 0u8 },
+        .Err(e) => { out_line("PREP_ERR code=${e.code}"); 1u8 },
+    }
+}
+
+fn cmd_create_db(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let dbp: str = str_arg(args.clone(), "--db", "")
+    let rules: Vec<events.ChannelRule> = parse_rules(str_arg(args.clone(), "--rules", ""))
+    let ids: Vec<str> = if rules.len() > 0u64 { channel_ids(rules) } else { let v: Vec<str> = Vec.new(); v.push("alpha".clone()); v.push("beta".clone()); v.push("gamma".clone()); v }
+    let res: Result<store.Store, store.StoreError> = try { Result.Ok(store.create_store(dbp)?) } catch { e => Result.Err(e) }
+    match res {
+        .Err(e) => { out_line("CREATE_ERR error=${err_name(e)}"); 1u8 },
+        .Ok(st) => {
+            let sc: Result<store.SyncChannelsResult, store.StoreError> = try { Result.Ok(store.sync_channels(mut st, ids)?) } catch { e => Result.Err(e) }
+            match sc {
+                .Ok(v) => { store.close_store(move st); out_line("CREATE_OK novos=${v.novos} ativados=${v.ativados}"); 0u8 },
+                .Err(e) => { store.close_store(move st); out_line("CREATE_ERR error=${err_name(e)}"); 1u8 },
+            }
+        },
+    }
+}
+
+fn cmd_seed(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let dbp: str = str_arg(args.clone(), "--db", "")
+    let file: str = str_arg(args.clone(), "--file", "")
+    let res: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(dbp)?) } catch { e => Result.Err(e) }
+    let st: store.Store = match res {
+        .Ok(s) => s,
+        .Err(e) => { out_line("SEED_ERR error=${err_name(e)}"); return 1u8 },
+    }
+    let text_opt: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(file)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    let text: str = match text_opt { .Some(t) => t, .None => { store.close_store(move st); out_line("SEED_ERR error=file"); return 1u8 } }
+    let n: u64 = 0u64
+    let b: [u8] = text
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= b.len {
+        if i == b.len || b[i] == 10u8 {
+            let end: u64 = if i > start && b[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            if end > start {
+                let line: str = slice_str(text, start, end)
+                let tab: u64 = line.len()
+                let j: u64 = 0u64
+                let has_tab: bool = false
+                while j < line.len {
+                    if line.byte(j) == 9u8 { tab = j; has_tab = true; break }
+                    j += 1u64
+                }
+                if has_tab {
+                    let rid: str = slice_str(line, 0u64, tab)
+                    let th: str = slice_str(line, tab + 1u64, line.len())
+                    let r: Result<store.OpenResult, store.StoreError> = try { Result.Ok(store.open_request(mut st, rid, th, 0i64, 0i64)?) } catch { e => Result.Err(e) }
+                    match r {
+                        .Ok(_) => { n += 1u64 },
+                        .Err(e) => { out_line("SEED_ERR error=${err_name(e)}"); store.close_store(move st); return 1u8 },
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    store.close_store(move st)
+    out_line("SEED_OK n=${n}")
+    0u8
+}
+
+fn mk_opts(base: str, rules_spec: str) -> arbiter.ArbiterOptions {
+    let rules: Vec<events.ChannelRule> = parse_rules(rules_spec)
+    arbiter.ArbiterOptions { base: base.clone(), rules: rules, locale: events.Locale.PtBr, ws: ws_t3.WsOptions {} }
+}
+
+fn print_result(prefix: str, r: arbiter.AnswerResult) needs { std.sys.Stdio } {
+    let ans: u64 = if r.answered { 1u64 } else { 0u64 }
+    out_line("${prefix} answered=${ans} request_id=${clean(r.request_id)} thread_id=${clean(r.thread_id)} kind=${clean(r.kind)} decision=${clean(r.decision)} outcome=${clean(r.outcome)} winner_channel=${opt_txt(r.winner_channel)} winner_decision=${opt_txt(r.winner_decision)} code=${opt_txt(r.code)} error=${opt_txt(r.error)}")
+}
+
+fn cmd_answer_approval(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let dbp: str = str_arg(args.clone(), "--db", "")
+    let base: str = str_arg(args.clone(), "--base", "")
+    let rules: str = str_arg(args.clone(), "--rules", "alpha:all,beta:important,gamma:important")
+    let res: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(dbp)?) } catch { e => Result.Err(e) }
+    let st: store.Store = match res { .Ok(s) => s, .Err(e) => { out_line("OPEN_ERR error=${err_name(e)}"); return 1u8 } }
+    let db: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st)
+    let opts: arbiter.ArbiterOptions = mk_opts(base, rules)
+    let call: arbiter.ApprovalCall = arbiter.ApprovalCall {
+        channel: str_arg(args.clone(), "--channel", ""),
+        request_id: str_arg(args.clone(), "--request-id", ""),
+        response: str_arg(args.clone(), "--response", ""),
+        user_approved: has_flag(args.clone(), "--user-approved"),
+        answer_id: str_arg(args.clone(), "--answer-id", ""),
+        code: if has_flag(args.clone(), "--code") { Option.Some(str_arg(args.clone(), "--code", "")) } else { Option.None },
+    }
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let stop: std.tasks.CancelToken = src.token()
+    let r: arbiter.AnswerResult = arbiter.answer_approval(db, opts, call, stop)
+    let _ = std.tasks.CancelSource.close(move src)
+    print_result("RESULT".clone(), r)
+    std.sync.Shared.release_mutex_with<store.Store>(move db) { move v => store.close_store(move v) }
+    0u8
+}
+
+fn cmd_answer_question(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let dbp: str = str_arg(args.clone(), "--db", "")
+    let base: str = str_arg(args.clone(), "--base", "")
+    let rules: str = str_arg(args.clone(), "--rules", "alpha:all,beta:important,gamma:important")
+    let res: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(dbp)?) } catch { e => Result.Err(e) }
+    let st: store.Store = match res { .Ok(s) => s, .Err(e) => { out_line("OPEN_ERR error=${err_name(e)}"); return 1u8 } }
+    let db: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st)
+    let opts: arbiter.ArbiterOptions = mk_opts(base, rules)
+    let call: arbiter.QuestionCall = arbiter.QuestionCall {
+        channel: str_arg(args.clone(), "--channel", ""),
+        request_id: str_arg(args.clone(), "--request-id", ""),
+        text: str_arg(args.clone(), "--text", ""),
+        answer_id: str_arg(args.clone(), "--answer-id", ""),
+        user_approved: has_flag(args.clone(), "--user-approved"),
+        code: if has_flag(args.clone(), "--code") { Option.Some(str_arg(args.clone(), "--code", "")) } else { Option.None },
+    }
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let stop: std.tasks.CancelToken = src.token()
+    let r: arbiter.AnswerResult = arbiter.answer_question(db, opts, call, stop)
+    let _ = std.tasks.CancelSource.close(move src)
+    print_result("RESULT".clone(), r)
+    std.sync.Shared.release_mutex_with<store.Store>(move db) { move v => store.close_store(move v) }
+    0u8
+}
+
+fn cmd_answer_request(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let dbp: str = str_arg(args.clone(), "--db", "")
+    let base: str = str_arg(args.clone(), "--base", "")
+    let rules: str = str_arg(args.clone(), "--rules", "alpha:all,beta:important,gamma:important")
+    let res: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(dbp)?) } catch { e => Result.Err(e) }
+    let st: store.Store = match res { .Ok(s) => s, .Err(e) => { out_line("OPEN_ERR error=${err_name(e)}"); return 1u8 } }
+    let db: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st)
+    let opts: arbiter.ArbiterOptions = mk_opts(base, rules)
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let stop: std.tasks.CancelToken = src.token()
+    let r: arbiter.AnswerResult = arbiter.answer_request(
+        db, opts,
+        str_arg(args.clone(), "--channel", ""),
+        str_arg(args.clone(), "--request-id", ""),
+        str_arg(args.clone(), "--response", ""),
+        has_flag(args.clone(), "--user-approved"),
+        str_arg(args.clone(), "--answer-id", ""),
+        if has_flag(args.clone(), "--code") { Option.Some(str_arg(args.clone(), "--code", "")) } else { Option.None },
+        stop,
+    )
+    let _ = std.tasks.CancelSource.close(move src)
+    print_result("RESULT".clone(), r)
+    std.sync.Shared.release_mutex_with<store.Store>(move db) { move v => store.close_store(move v) }
+    0u8
+}
+
+fn cmd_recover(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let dbp: str = str_arg(args.clone(), "--db", "")
+    let base: str = str_arg(args.clone(), "--base", "")
+    let rules: str = str_arg(args.clone(), "--rules", "alpha:all,beta:important,gamma:important")
+    let res: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(dbp)?) } catch { e => Result.Err(e) }
+    let st: store.Store = match res { .Ok(s) => s, .Err(e) => { out_line("OPEN_ERR error=${err_name(e)}"); return 1u8 } }
+    let db: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st)
+    let opts: arbiter.ArbiterOptions = mk_opts(base, rules)
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let stop: std.tasks.CancelToken = src.token()
+    let s: arbiter.RecoverySummary = arbiter.recover_unfinished(db, opts, stop)
+    let _ = std.tasks.CancelSource.close(move src)
+    out_line("RECOVER total=${s.total} confirmed=${s.confirmed} already_decided=${s.already_decided} cancelled=${s.cancelled} expired=${s.expired} failed=${s.failed} transport=${s.transport} resent=${s.resent} error=${clean(s.error)}")
+    std.sync.Shared.release_mutex_with<store.Store>(move db) { move v => store.close_store(move v) }
+    0u8
+}
+
+struct TaskOut {
+    idx: u64,
+    res: arbiter.AnswerResult,
+}
+
+struct TaskSpec {
+    channel: str,
+    response: str,
+    answer_id: str,
+    user_approved: bool,
+    code: Option<str>,
+}
+
+fn parse_specs(spec: str) -> Vec<TaskSpec> {
+    let out: Vec<TaskSpec> = Vec.new()
+    let b: [u8] = spec
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= b.len {
+        if i == b.len || b[i] == 59u8 {
+            if i > start {
+                let seg: str = slice_str(spec, start, i)
+                let fields: Vec<str> = Vec.new()
+                let sb: [u8] = seg
+                let fstart: u64 = 0u64
+                let j: u64 = 0u64
+                while j <= sb.len {
+                    if j == sb.len || sb[j] == 58u8 {
+                        fields.push(slice_str(seg, fstart, j))
+                        fstart = j + 1u64
+                    }
+                    j += 1u64
+                }
+                let ch: str = fields.get(0u64) ?? "".clone()
+                let resp: str = fields.get(1u64) ?? "".clone()
+                let aid: str = fields.get(2u64) ?? "".clone()
+                let ua: str = fields.get(3u64) ?? "no".clone()
+                let code_s: str = fields.get(4u64) ?? "".clone()
+                out.push(TaskSpec {
+                    channel: ch,
+                    response: resp,
+                    answer_id: aid,
+                    user_approved: ua == "yes",
+                    code: if code_s.len() > 0u64 { Option.Some(code_s) } else { Option.None },
+                })
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn dispute_once(
+    db_shared: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: arbiter.ArbiterOptions,
+    rid: str,
+    mode: str,
+    specs: Vec<TaskSpec>,
+) -> Vec<TaskOut>
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let db2: std.sync.Shared<std.sync.Mutex<store.Store>> = db_shared.share()
+    let results: std.sync.Shared<std.sync.Mutex<Vec<TaskOut>>> = std.sync.Shared.new_mutex<Vec<TaskOut>>(Vec.new())
+    let results2: std.sync.Shared<std.sync.Mutex<Vec<TaskOut>>> = results.share()
+    let n: u64 = specs.len()
+    std.tasks.parallel_for(n, |idx: u64| {
+        let sp: TaskSpec = specs.get(idx) ?? TaskSpec { channel: "".clone(), response: "".clone(), answer_id: "".clone(), user_approved: false, code: Option.None }
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let stop: std.tasks.CancelToken = src.token()
+        let r: arbiter.AnswerResult = if mode == "question" {
+            arbiter.answer_question(db2, opts.clone(), arbiter.QuestionCall { channel: sp.channel, request_id: rid.clone(), text: sp.response, answer_id: sp.answer_id, user_approved: sp.user_approved, code: sp.code }, stop)
+        } else if mode == "request" {
+            arbiter.answer_request(db2, opts.clone(), sp.channel, rid.clone(), sp.response, sp.user_approved, sp.answer_id, sp.code, stop)
+        } else {
+            arbiter.answer_approval(db2, opts.clone(), arbiter.ApprovalCall { channel: sp.channel, request_id: rid.clone(), response: sp.response, user_approved: sp.user_approved, answer_id: sp.answer_id, code: sp.code }, stop)
+        }
+        let _ = std.tasks.CancelSource.close(move src)
+        std.sync.Shared.with_mutex<Vec<TaskOut>, ()>(results2, |mut v: Vec<TaskOut>| -> () {
+            v.push(TaskOut { idx: idx, res: r })
+        })
+    })
+    std.sync.Shared.release_mutex_with<store.Store>(move db2) { move v => store.close_store(move v) }
+    std.sync.Shared.release_mutex_with<Vec<TaskOut>>(move results2) { move v => () }
+    let all: Vec<TaskOut> = std.sync.Shared.with_mutex<Vec<TaskOut>, Vec<TaskOut>>(results, |mut v: Vec<TaskOut>| -> Vec<TaskOut> { std.mem.take<Vec<TaskOut>>(mut v) })
+    std.sync.Shared.release_mutex_with<Vec<TaskOut>>(move results) { move v => () }
+    all
+}
+
+fn print_task(rid: str, specs: Vec<TaskSpec>, t: TaskOut) needs { std.sys.Stdio } {
+    let sp: TaskSpec = specs.get(t.idx) ?? TaskSpec { channel: "".clone(), response: "".clone(), answer_id: "".clone(), user_approved: false, code: Option.None }
+    let ans: u64 = if t.res.answered { 1u64 } else { 0u64 }
+    out_line("TASK rid=${clean(rid)} idx=${t.idx} channel=${clean(sp.channel)} answer_id=${clean(sp.answer_id)} answered=${ans} outcome=${clean(t.res.outcome)} decision=${clean(t.res.decision)} winner_channel=${opt_txt(t.res.winner_channel)} winner_decision=${opt_txt(t.res.winner_decision)} code=${opt_txt(t.res.code)} error=${opt_txt(t.res.error)}")
+}
+
+fn cmd_dispute(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let dbp: str = str_arg(args.clone(), "--db", "")
+    let base: str = str_arg(args.clone(), "--base", "")
+    let rules: str = str_arg(args.clone(), "--rules", "alpha:all,beta:important,gamma:important")
+    let rid: str = str_arg(args.clone(), "--request-id", "")
+    let mode: str = str_arg(args.clone(), "--mode", "approval")
+    let specs: Vec<TaskSpec> = parse_specs(str_arg(args.clone(), "--spec", ""))
+    let res: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(dbp)?) } catch { e => Result.Err(e) }
+    let st: store.Store = match res { .Ok(s) => s, .Err(e) => { out_line("OPEN_ERR error=${err_name(e)}"); return 1u8 } }
+    let db: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st)
+    let opts: arbiter.ArbiterOptions = mk_opts(base, rules)
+    let sh: std.sync.Shared<std.sync.Mutex<store.Store>> = db.share()
+    let all: Vec<TaskOut> = dispute_once(sh, opts, rid.clone(), mode, specs.clone())
+    std.sync.Shared.release_mutex_with<store.Store>(move sh) { move v => store.close_store(move v) }
+    let i: u64 = 0u64
+    while i < all.len() {
+        print_task(rid.clone(), specs.clone(), all.get(i) ?? TaskOut { idx: 0u64, res: arbiter.AnswerResult { answered: false, request_id: "".clone(), thread_id: "".clone(), kind: "".clone(), decision: "".clone(), outcome: "".clone(), winner_channel: Option.None, winner_decision: Option.None, code: Option.None, error: Option.None } })
+        i += 1u64
+    }
+    out_line("DISPUTE_DONE rid=${clean(rid)} n=${specs.len()} got=${all.len()}")
+    std.sync.Shared.release_mutex_with<store.Store>(move db) { move v => store.close_store(move v) }
+    0u8
+}
+
+fn cmd_dispute_batch(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let dbp: str = str_arg(args.clone(), "--db", "")
+    let base: str = str_arg(args.clone(), "--base", "")
+    let rules: str = str_arg(args.clone(), "--rules", "alpha:all,beta:important,gamma:important")
+    let file: str = str_arg(args.clone(), "--file", "")
+    let mode: str = str_arg(args.clone(), "--mode", "approval")
+    let res: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(dbp)?) } catch { e => Result.Err(e) }
+    let st: store.Store = match res { .Ok(s) => s, .Err(e) => { out_line("OPEN_ERR error=${err_name(e)}"); return 1u8 } }
+    let db: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st)
+    let opts: arbiter.ArbiterOptions = mk_opts(base, rules)
+    let text_opt: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(file)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    let text: str = match text_opt { .Some(t) => t, .None => { out_line("BATCH_ERR error=file"); std.sync.Shared.release_mutex_with<store.Store>(move db) { move v => store.close_store(move v) }; return 1u8 } }
+    let b: [u8] = text
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let done: u64 = 0u64
+    while i <= b.len {
+        if i == b.len || b[i] == 10u8 {
+            let end: u64 = if i > start && b[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            if end > start {
+                let line: str = slice_str(text, start, end)
+                let tab: u64 = line.len()
+                let j: u64 = 0u64
+                let has_tab: bool = false
+                while j < line.len {
+                    if line.byte(j) == 9u8 { tab = j; has_tab = true; break }
+                    j += 1u64
+                }
+                if has_tab {
+                    let rid: str = slice_str(line, 0u64, tab)
+                    let spec_s: str = slice_str(line, tab + 1u64, line.len())
+                    let specs: Vec<TaskSpec> = parse_specs(spec_s)
+                    let sh2: std.sync.Shared<std.sync.Mutex<store.Store>> = db.share()
+                    let all: Vec<TaskOut> = dispute_once(sh2, opts.clone(), rid.clone(), mode.clone(), specs.clone())
+                    std.sync.Shared.release_mutex_with<store.Store>(move sh2) { move v => store.close_store(move v) }
+                    let k: u64 = 0u64
+                    while k < all.len() {
+                        print_task(rid.clone(), specs.clone(), all.get(k) ?? TaskOut { idx: 0u64, res: arbiter.AnswerResult { answered: false, request_id: "".clone(), thread_id: "".clone(), kind: "".clone(), decision: "".clone(), outcome: "".clone(), winner_channel: Option.None, winner_decision: Option.None, code: Option.None, error: Option.None } })
+                        k += 1u64
+                    }
+                    done += 1u64
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out_line("BATCH_DONE requests=${done}")
+    std.sync.Shared.release_mutex_with<store.Store>(move db) { move v => store.close_store(move v) }
+    0u8
+}
+
+fn cmd_events_run(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let dbp: str = str_arg(args.clone(), "--db", "")
+    let base: str = str_arg(args.clone(), "--base", "")
+    let rules: Vec<events.ChannelRule> = parse_rules(str_arg(args.clone(), "--rules", "alpha:all,beta:important"))
+    let dur: u64 = u64_arg(args.clone(), "--duration-ms", 800u64)
+    let res: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(dbp)?) } catch { e => Result.Err(e) }
+    let st: store.Store = match res { .Ok(s) => s, .Err(e) => { out_line("OPEN_ERR error=${err_name(e)}"); return 1u8 } }
+    let shared: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st)
+    let opts: events.EventOptions = events.EventOptions {
+        base: base,
+        rules: rules,
+        locale: events.Locale.PtBr,
+        reconcile_ms: 60_000u64,
+        retry_ms: 1_000u64,
+        unreachable_alert_ms: 120_000u64,
+        request_ttl_ms: 86_400_000u64,
+        tick_ms: 25u64,
+    }
+    let client: mcp.ClientOptions = mcp.ClientOptions {}
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    out_line("EVENTS_START")
+    scope {
+        let timer: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let ts: std.tasks.CancelSource = src.share()
+            defer std.tasks.CancelSource.close(move ts)
+            std.time.sleep(std.time.millis(dur.to_i64()))
+            std.tasks.CancelSource.cancel(ts)
+        }
+        let tok: std.tasks.CancelToken = src.token()
+        events.run_events(move shared, opts, client, tok)
+        let _ = std.tasks.Task.join_ok(move timer)
+    }
+    let _ = std.tasks.CancelSource.close(move src)
+    out_line("EVENTS_STOPPED")
+    0u8
+}
+
+
+fn cmd_pending_ids(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let base: str = str_arg(args.clone(), "--base", "")
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let stop: std.tasks.CancelToken = src.token()
+    let r: Result<Vec<ws_t3.PendingRequest>, ws_t3.WsError> = ws_t3.pending(base, ws_t3.WsOptions {}, stop)
+    let _ = std.tasks.CancelSource.close(move src)
+    match r {
+        .Err(e) => { out_line("ERR code=${e.code} detail=${clean(e.detail)}"); 2u8 },
+        .Ok(list) => {
+            let i: u64 = 0u64
+            while i < list.len() {
+                let p: ws_t3.PendingRequest = list.get(i) ?? ws_t3.PendingRequest { request_id: "".clone(), thread_id: "".clone(), thread_title: "".clone(), kind: "".clone(), provider_kind: "".clone(), summary: "".clone(), choices: Vec.new(), questions: Vec.new(), answerable: false, unanswerable_reason: "".clone() }
+                out_line("PEND thread=${clean(p.thread_id)} request=${clean(p.request_id)} kind=${clean(p.kind)} provider_kind=${clean(p.provider_kind)} choices=${p.choices.len()} answerable=${p.answerable} summary=${clean(p.summary)}")
+                i += 1u64
+            }
+            out_line("PENDING_DONE count=${list.len()}")
+            0u8
+        },
+    }
+}
+
+fn cmd_ws_respond(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let base: str = str_arg(args.clone(), "--base", "")
+    let tid: str = str_arg(args.clone(), "--thread-id", "")
+    let rid: str = str_arg(args.clone(), "--request-id", "")
+    let dec: str = str_arg(args.clone(), "--decision", "")
+    let cid: str = str_arg(args.clone(), "--command-id", "")
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let stop: std.tasks.CancelToken = src.token()
+    let r: Result<ws_t3.RespondResult, ws_t3.WsError> = ws_t3.respond_approval(base, tid, rid, dec, cid, ws_t3.WsOptions {}, stop)
+    let _ = std.tasks.CancelSource.close(move src)
+    match r {
+        .Err(e) => { out_line("ERR code=${e.code} detail=${clean(e.detail)}"); 2u8 },
+        .Ok(x) => {
+            match x {
+                ws_t3.RespondResult.Success { sequence } => out_line("WSRESP class=success sequence=${sequence}"),
+                ws_t3.RespondResult.FailureResolved => out_line("WSRESP class=failure_resolved"),
+                ws_t3.RespondResult.FailureNotFound => out_line("WSRESP class=failure_not_found"),
+                ws_t3.RespondResult.FailureCancelled => out_line("WSRESP class=failure_cancelled"),
+                ws_t3.RespondResult.FailureExpired => out_line("WSRESP class=failure_expired"),
+                ws_t3.RespondResult.FailurePreviouslyRejected { detail } => out_line("WSRESP class=failure_previously_rejected detail=${clean(detail)}"),
+                ws_t3.RespondResult.FailureNotResumable { reason } => out_line("WSRESP class=failure_not_resumable reason=${clean(reason)}"),
+                ws_t3.RespondResult.FailureOther { detail } => out_line("WSRESP class=failure_other detail=${clean(detail)}"),
+                ws_t3.RespondResult.Transport { reason } => out_line("WSRESP class=transport reason=${clean(reason)}"),
+            }
+            0u8
+        },
+    }
+}
+
+fn cmd_send_and_die(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let dbp: str = str_arg(args.clone(), "--db", "")
+    let base: str = str_arg(args.clone(), "--base", "")
+    let channel: str = str_arg(args.clone(), "--channel", "")
+    let rid: str = str_arg(args.clone(), "--request-id", "")
+    let thread_id: str = str_arg(args.clone(), "--thread-id", "")
+    let answer_id: str = str_arg(args.clone(), "--answer-id", "")
+    let response: str = str_arg(args.clone(), "--response", "")
+    let sent_file: str = str_arg(args.clone(), "--sent-file", "")
+    let dec: str = match ws_t3.approval_decision(response.clone()) { .Ok(d) => d, .Err(e) => { out_line("ERR code=${e.code}"); return 2u8 } }
+    let res: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(dbp)?) } catch { e => Result.Err(e) }
+    let st: store.Store = match res { .Ok(s) => s, .Err(e) => { out_line("OPEN_ERR error=${err_name(e)}"); return 1u8 } }
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let cr: Result<store.ClaimResult, store.StoreError> = try { Result.Ok(store.claim_request(mut st, rid.clone(), channel.clone(), dec.clone(), answer_id.clone(), now)?) } catch { e => Result.Err(e) }
+    let claim: store.ClaimResult = match cr {
+        .Ok(c) => c,
+        .Err(e) => { store.close_store(move st); out_line("CLAIM_ERR ${err_name(e)}"); return 1u8 },
+    }
+    let cmd_id: str = match claim {
+        store.ClaimResult.Won { command_id, .. } => command_id,
+        _ => { store.close_store(move st); out_line("CLAIM_LOST"); return 1u8 },
+    }
+    store.close_store(move st)
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let stop: std.tasks.CancelToken = src.token()
+    let rr: Result<ws_t3.RespondResult, ws_t3.WsError> = ws_t3.respond_approval(base, thread_id.clone(), rid.clone(), dec, cmd_id.clone(), ws_t3.WsOptions {}, stop)
+    let _ = std.tasks.CancelSource.close(move src)
+    match rr {
+        .Ok(ws_t3.RespondResult.Success { sequence }) => {
+            let _ = sequence
+            if sent_file.len() > 0u64 { let _ = std.sys.write_text(sent_file.clone(), cmd_id.clone()) ?? () }
+            out_line("SENT ${clean(cmd_id)}")
+        },
+        .Ok(_) => { out_line("SENT_OTHER"); },
+        .Err(e) => { out_line("SEND_ERR code=${e.code}"); return 2u8 },
+    }
+    let _ = std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.sys.SIGKILL) ?? ()
+    0u8
+}
+
+fn cmd_claim_and_die(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let dbp: str = str_arg(args.clone(), "--db", "")
+    let channel: str = str_arg(args.clone(), "--channel", "")
+    let rid: str = str_arg(args.clone(), "--request-id", "")
+    let answer_id: str = str_arg(args.clone(), "--answer-id", "")
+    let response: str = str_arg(args.clone(), "--response", "")
+    let dec: str = match ws_t3.approval_decision(response.clone()) { .Ok(d) => d, .Err(e) => { out_line("ERR code=${e.code}"); return 2u8 } }
+    let res: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(dbp)?) } catch { e => Result.Err(e) }
+    let st: store.Store = match res { .Ok(s) => s, .Err(e) => { out_line("OPEN_ERR error=${err_name(e)}"); return 1u8 } }
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let cr: Result<store.ClaimResult, store.StoreError> = try { Result.Ok(store.claim_request(mut st, rid.clone(), channel.clone(), dec.clone(), answer_id.clone(), now)?) } catch { e => Result.Err(e) }
+    match cr {
+        .Ok(store.ClaimResult.Won { command_id, .. }) => {
+            out_line("CLAIMED ${clean(command_id)}")
+        },
+        .Ok(_) => { store.close_store(move st); out_line("CLAIM_LOST"); return 1u8 },
+        .Err(e) => { store.close_store(move st); out_line("CLAIM_ERR ${err_name(e)}"); return 1u8 },
+    }
+    store.close_store(move st)
+    let _ = std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.sys.SIGKILL) ?? ()
+    0u8
+}
+
+
+fn cmd_answer_batch(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let dbp: str = str_arg(args.clone(), "--db", "")
+    let base: str = str_arg(args.clone(), "--base", "")
+    let rules: str = str_arg(args.clone(), "--rules", "alpha:all,beta:important,gamma:important")
+    let file: str = str_arg(args.clone(), "--file", "")
+    let res: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(dbp)?) } catch { e => Result.Err(e) }
+    let st: store.Store = match res { .Ok(s) => s, .Err(e) => { out_line("OPEN_ERR error=${err_name(e)}"); return 1u8 } }
+    let db: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st)
+    let opts: arbiter.ArbiterOptions = mk_opts(base, rules)
+    let text_opt: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(file)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    let text: str = match text_opt { .Some(t) => t, .None => { out_line("ANSWER_BATCH_ERR error=file"); std.sync.Shared.release_mutex_with<store.Store>(move db) { move v => store.close_store(move v) }; return 1u8 } }
+    let b: [u8] = text
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let done: u64 = 0u64
+    let idx: u64 = 0u64
+    while i <= b.len {
+        if i == b.len || b[i] == 10u8 {
+            let end: u64 = if i > start && b[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            if end > start {
+                let line: str = slice_str(text, start, end)
+                let fields: Vec<str> = Vec.new()
+                let fstart: u64 = 0u64
+                let j: u64 = 0u64
+                while j <= line.len() {
+                    if j == line.len() || line.byte(j) == 9u8 {
+                        fields.push(slice_str(line, fstart, j))
+                        fstart = j + 1u64
+                    }
+                    j += 1u64
+                }
+                if fields.len() >= 5u64 {
+                    let rid: str = fields.get(0u64) ?? "".clone()
+                    let ch: str = fields.get(1u64) ?? "".clone()
+                    let resp: str = fields.get(2u64) ?? "".clone()
+                    let aid: str = fields.get(3u64) ?? "".clone()
+                    let ua: str = fields.get(4u64) ?? "no".clone()
+                    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+                    let stop: std.tasks.CancelToken = src.token()
+                    let r: arbiter.AnswerResult = arbiter.answer_approval(db, opts.clone(), arbiter.ApprovalCall { channel: ch.clone(), request_id: rid.clone(), response: resp, user_approved: ua == "yes", answer_id: aid.clone(), code: Option.None }, stop)
+                    let _ = std.tasks.CancelSource.close(move src)
+                    let ans: u64 = if r.answered { 1u64 } else { 0u64 }
+                    out_line("SEQ idx=${idx} rid=${clean(rid)} channel=${clean(ch)} answer_id=${clean(aid)} answered=${ans} outcome=${clean(r.outcome)} decision=${clean(r.decision)} winner_channel=${opt_txt(r.winner_channel)} winner_decision=${opt_txt(r.winner_decision)} code=${opt_txt(r.code)} error=${opt_txt(r.error)}")
+                    idx += 1u64
+                    done += 1u64
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out_line("ANSWER_BATCH_DONE n=${done}")
+    std.sync.Shared.release_mutex_with<store.Store>(move db) { move v => store.close_store(move v) }
+    0u8
+}
+
+fn dispatch(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, store.UmaskSys, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    if args.len() == 0u64 {
+        out_line("ERROR usage=no_command")
+        return 2u8
+    }
+    let cmd: str = args[0].clone()
+    let rest: Vec<str> = Vec.new()
+    let i: u64 = 1u64
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i += 1u64
+    }
+    if cmd == "prep-dir" { return cmd_prep_dir(rest) }
+    if cmd == "create-db" { return cmd_create_db(rest) }
+    if cmd == "seed" { return cmd_seed(rest) }
+    if cmd == "answer-approval" { return cmd_answer_approval(rest) }
+    if cmd == "answer-question" { return cmd_answer_question(rest) }
+    if cmd == "answer-request" { return cmd_answer_request(rest) }
+    if cmd == "recover" { return cmd_recover(rest) }
+    if cmd == "dispute" { return cmd_dispute(rest) }
+    if cmd == "dispute-batch" { return cmd_dispute_batch(rest) }
+    if cmd == "answer-batch" { return cmd_answer_batch(rest) }
+    if cmd == "events-run" { return cmd_events_run(rest) }
+    if cmd == "pending-ids" { return cmd_pending_ids(rest) }
+    if cmd == "ws-respond" { return cmd_ws_respond(rest) }
+    if cmd == "send-and-die" { return cmd_send_and_die(rest) }
+    if cmd == "claim-and-die" { return cmd_claim_and_die(rest) }
+    out_line("ERROR usage=unknown_command cmd=${clean(cmd)}")
+    2u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args0: Vec<str> = std.os.args()
+    let token_path: str = str_arg(args0, "--token-file", "")
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            http.LiteralLookup,
+            std.tasks.PoolTasks,
+            std.os.Libc,
+            std.sys.ProcSys,
+            store.UmaskSys,
+            cfg.secure_fs.UmaskSys,
+            cfg.secure_fs.AclSys,
+            cfg.secure_fs.WinSecSys,
+            TokenFile(token_path),
+        } {
+            let args: Vec<str> = std.os.args()
+            dispatch(args)
+        }
+    }
+}

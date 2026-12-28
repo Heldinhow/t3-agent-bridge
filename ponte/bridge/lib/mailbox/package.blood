@@ -1,0 +1,11 @@
+Package {
+    name: "mailbox"
+    version: "0.1.0"
+    src: "."
+    // ffi vazio: a biblioteca nao chama C, mas o contrato do compilador exige ffi declarado
+    // para poder listar std.Unsafe em needs (exigido por cfg.secure_fs no Windows).
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "cfg", source: .Path { path: "../cfg" }, caps: [.Clock, .Fs], allow_ffi: true }
+    ]
+}

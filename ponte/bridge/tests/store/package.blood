@@ -1,0 +1,10 @@
+Package {
+    name: "store_tests"
+    entry: "store.teste.main"
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Random]
+    ffi: Ffi { symbols: ["umask"] }
+    deps: [
+        Dep { name: "store", source: .Path { path: "../../lib/store" }, caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "cfg", source: .Path { path: "../../lib/cfg" }, caps: [.Clock, .Fs], allow_ffi: true }
+    ]
+}

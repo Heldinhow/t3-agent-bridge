@@ -1,0 +1,9 @@
+Package {
+    name: "runner_tests"
+    entry: "runner_prova.main"
+    ffi: Ffi { symbols: ["GetCurrentProcess", "GetProcessHandleCount"] }
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "runner", source: .Path { path: "../../lib/runner" }, caps: [.Process, .Clock, .Fs], allow_ffi: true }
+    ]
+}

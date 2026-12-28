@@ -1,0 +1,785 @@
+namespace app
+
+// Handler real dos comandos antigos da mailbox (bridge-ping, hellt3r.py,
+// hellt3a.py pending/answer/issue-token/renew, hellt3w.py). O canal e parametro
+// para answer; nada imprime segredo/token e erros sao texto nosso.
+
+@derive(std.Eq)
+pub struct CommandContext {
+    pub root: str,
+    pub config: cfg.config.Config,
+    pub rules: Vec<events.ChannelRule>,
+    pub locale: events.Locale,
+    pub home: str,
+    pub t3_home: str,
+    pub tmp: str,
+    pub name: str,
+    pub totp_ids: Vec<str>,
+    pub totp_secrets: Vec<Option<str>>,
+    pub alert_log: bool,
+    pub gate_claim_ms: u64,
+    pub gate_send_ms: u64,
+    pub gate_marker: str,
+}
+
+// Le token operar do banco a cada chamada (nunca guarda o valor).
+pub layer OperateTokenSource(move db: std.sync.Shared<std.sync.Mutex<store.Store>>): mcp.TokenSource
+    needs { std.sys.Fs, std.sys.Clock } {
+    defer release_shared_store(move db)
+    fn token() -> Option<mcp.Token> {
+        let now: i64 = now_ms()
+        let res: Result<store.TokenResult, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<store.TokenResult, store.StoreError>>(db, |mut st: store.Store| -> Result<store.TokenResult, store.StoreError> {
+            let r: Result<store.TokenResult, store.StoreError> = try {
+                Result.Ok(store.get_token(mut st, token.NOME_OPERATE.clone(), now)?)
+            } catch { e => Result.Err(e) }
+            r
+        })
+        match res {
+            .Ok(store.TokenResult.Found { value, .. }) => {
+                if value.len == 0u64 { Option.None } else { Option.Some(mcp.Token.from_str(value)) }
+            },
+            _ => Option.None,
+        }
+    }
+}
+
+fn raw_session_text(s: Option<str>) -> str {
+    match s {
+        .Some(v) => v.clone(),
+        .None => "".clone(),
+    }
+}
+
+fn raw_session_option(s: str) -> Option<str> {
+    if s.len == 0u64 { Option.None } else { Option.Some(s.clone()) }
+}
+
+fn raw_load_token(mut st: store.Store, nome: str) -> Result<Option<token.Registro>, store.StoreError>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<store.TokenResult, store.StoreError> = try {
+        Result.Ok(store.get_token(mut st, nome, 0i64)?)
+    } catch { e => Result.Err(e) }
+    match res {
+        .Ok(store.TokenResult.Found { value, scope, emitido_em, expires_at, session_id, issuer }) => {
+            Result.Ok(Option.Some(token.Registro.novo(nome, value, scope, emitido_em, expires_at, raw_session_option(session_id), issuer)))
+        },
+        .Ok(store.TokenResult.Missing) => Result.Ok(Option.None),
+        .Ok(store.TokenResult.Expired { .. }) => Result.Err(store.StoreError.Corrupt),
+        .Err(e) => Result.Err(e),
+    }
+}
+
+fn raw_put_token(mut st: store.Store, registro: token.Registro, now: i64) -> Result<(), store.StoreError>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let segredo: str = token.Segredo.revele(registro.segredo)
+    let sessao: str = raw_session_text(registro.sessao)
+    let res: Result<store.TokenPutResult, store.StoreError> = try {
+        Result.Ok(store.put_token(mut st, registro.nome, segredo, registro.escopo, registro.emitido_em, registro.expira_em, sessao, registro.issuer, now)?)
+    } catch { e => Result.Err(e) }
+    match res {
+        .Ok(_) => Result.Ok(()),
+        .Err(e) => Result.Err(e),
+    }
+}
+
+fn cmd_store_motive(e: store.StoreError) -> str {
+    match e {
+        store.StoreError.Corrupt => "store_corrupt".clone(),
+        store.StoreError.SchemaTooNew => "store_schema".clone(),
+        store.StoreError.Missing => "store_missing".clone(),
+        store.StoreError.AlreadyExists => "store_exists".clone(),
+        store.StoreError.InvalidInput => "store_invalid".clone(),
+        store.StoreError.Busy => "store_busy".clone(),
+        store.StoreError.Full => "store_full".clone(),
+        store.StoreError.Io => "store_io".clone(),
+    }
+}
+
+// Armazenamento de tokens sobre o banco compartilhado do daemon.
+pub layer SharedTokens(move db: std.sync.Shared<std.sync.Mutex<store.Store>>): RawTokens
+    needs { std.sys.Fs, std.sys.Clock } {
+    defer release_shared_store(move db)
+    fn put(registro: token.Registro, now: i64) fails { token.ErroArmazenamento } {
+        let res: Result<(), token.ErroArmazenamento> = std.sync.Shared.with_mutex<store.Store, Result<(), token.ErroArmazenamento>>(db, |mut st: store.Store| -> Result<(), token.ErroArmazenamento> {
+            let r: Result<(), store.StoreError> = raw_put_token(mut st, registro.clone(), now)
+            match r {
+                .Ok(_) => Result.Ok(()),
+                .Err(e) => Result.Err(token.ErroArmazenamento { motivo: cmd_store_motive(e) }),
+            }
+        })
+        match res {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+    fn get(nome: str) -> Option<token.Registro> fails { token.ErroArmazenamento } {
+        let res: Result<Option<token.Registro>, token.ErroArmazenamento> = std.sync.Shared.with_mutex<store.Store, Result<Option<token.Registro>, token.ErroArmazenamento>>(db, |mut st: store.Store| -> Result<Option<token.Registro>, token.ErroArmazenamento> {
+            let r: Result<Option<token.Registro>, store.StoreError> = raw_load_token(mut st, nome.clone())
+            match r {
+                .Ok(v) => Result.Ok(v),
+                .Err(e) => Result.Err(token.ErroArmazenamento { motivo: cmd_store_motive(e) }),
+            }
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// utilitarios de JSON, erros e tokens
+// ---------------------------------------------------------------------------
+
+fn bool_txt(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+fn json_str_or_null(v: Option<str>) -> std.json.Value {
+    match v {
+        .Some(s) => std.json.Value.Str { value: s.clone() },
+        .None => std.json.Value.Null,
+    }
+}
+
+fn err_json(code: str, message: str) -> str {
+    let o = std.json.object()
+    o.push("error", std.json.Value.Str { value: code.clone() })
+    o.push("message", std.json.Value.Str { value: message.clone() })
+    o.finish().encode()
+}
+
+fn ran_err(code: str, message: str, exit_code: i64) -> mailbox.CommandResult {
+    mailbox.CommandResult.Ran {
+        ok: false,
+        exit_code: Option.Some(exit_code),
+        stdout: "".clone(),
+        stderr: err_json(code.clone(), message.clone()),
+        truncated: false,
+        error: Option.Some("${code}: ${message}"),
+    }
+}
+
+fn ran_ok(move stdout: str) -> mailbox.CommandResult {
+    mailbox.CommandResult.Ran {
+        ok: true,
+        exit_code: Option.Some(0i64),
+        stdout: stdout,
+        stderr: "".clone(),
+        truncated: false,
+        error: Option.None,
+    }
+}
+
+pub fn exit_for_code(code: str) -> i64 {
+    if code == "USAGE" || code == "INVALID_REQUEST_ID" || code == "INVALID_ANSWER"
+        || code == "USER_APPROVAL_REQUIRED" || code == "INVALID_APPROVAL_RESPONSE" {
+        2i64
+    } else if code == "NO_TOKEN" || code == "TOKEN_EXISTS" || code == "TOKEN_INSECURE"
+        || code == "TOKEN_REJECTED" || code == "TOKEN_SCOPE" {
+        3i64
+    } else if code == "T3CLI_NOT_FOUND" || code == "ISSUE_FAILED" || code == "RENEW_FAILED" {
+        5i64
+    } else if code == "REQUEST_NOT_FOUND" || code == "REQUEST_NOT_PENDING" || code == "NOT_ANSWERABLE"
+        || code == "DETAILS_UNAVAILABLE" || code == "MULTI_QUESTION" || code == "ANSWER_NOT_A_CHOICE"
+        || code == "DECISION_NOT_OFFERED" {
+        6i64
+    } else if code == "SERVER_REJECTED" || code == "TOTP_REQUIRED" || code == "TOTP_INVALID"
+        || code == "TOTP_REUSED" || code == "TOTP_LOCKED" || code == "TOTP_NOT_ENROLLED"
+        || code == "REF_NOT_FOUND" || code == "REF_USED" || code == "REF_EXPIRED"
+        || code == "CHANNEL_INACTIVE" || code == "UNKNOWN_CHANNEL" {
+        7i64
+    } else {
+        4i64
+    }
+}
+
+pub enum TokenState {
+    Present,
+    Missing,
+    Expired,
+    Error { kind: str },
+}
+
+fn token_state(db: view std.sync.Shared<std.sync.Mutex<store.Store>>, nome: str) -> TokenState
+    needs { std.sys.Fs, std.sys.Clock } {
+    let now: i64 = now_ms()
+    let res: Result<store.TokenResult, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<store.TokenResult, store.StoreError>>(db, |mut st: store.Store| -> Result<store.TokenResult, store.StoreError> {
+        let r: Result<store.TokenResult, store.StoreError> = try {
+            Result.Ok(store.get_token(mut st, nome.clone(), now)?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+    match res {
+        .Ok(store.TokenResult.Found { value, .. }) => if value.len == 0u64 { TokenState.Missing } else { TokenState.Present },
+        .Ok(store.TokenResult.Expired { .. }) => TokenState.Expired,
+        .Ok(store.TokenResult.Missing) => TokenState.Missing,
+        .Err(e) => TokenState.Error { kind: cmd_store_motive(e) },
+    }
+}
+
+pub fn operate_token_state(db: view std.sync.Shared<std.sync.Mutex<store.Store>>) -> TokenState
+    needs { std.sys.Fs, std.sys.Clock } {
+    token_state(db, token.NOME_OPERATE.clone())
+}
+
+pub fn mcp_token_state(db: view std.sync.Shared<std.sync.Mutex<store.Store>>) -> TokenState
+    needs { std.sys.Fs, std.sys.Clock } {
+    token_state(db, token.NOME_MCP.clone())
+}
+
+fn token_state_name(st: TokenState) -> str {
+    match st {
+        TokenState.Present => "ok",
+        TokenState.Missing => "missing",
+        TokenState.Expired => "expired",
+        TokenState.Error { kind } => kind.clone(),
+    }
+}
+
+fn require_operate(db: view std.sync.Shared<std.sync.Mutex<store.Store>>, ctx: CommandContext) -> Option<mailbox.CommandResult>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    match operate_token_state(db) {
+        TokenState.Present => Option.None,
+        TokenState.Missing => {
+            if ctx.alert_log { print_line("RUN status=alert kind=operate_token reason=missing\n") }
+            Option.Some(ran_err("NO_TOKEN".clone(), "token de operacao ausente; rode python3 hellt3a.py issue-token".clone(), 3i64))
+        },
+        TokenState.Expired => {
+            if ctx.alert_log { print_line("RUN status=alert kind=operate_token reason=expired\n") }
+            Option.Some(ran_err("NO_TOKEN".clone(), "token de operacao vencido; rode python3 hellt3a.py renew".clone(), 3i64))
+        },
+        TokenState.Error { kind } => Option.Some(ran_err("STORE_ERROR".clone(), "erro no banco: ${kind}".clone(), 4i64)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// classificacao (porte do padrao antigo)
+// ---------------------------------------------------------------------------
+
+fn match_request_id(s: str) -> bool {
+    if s.len == 0u64 || s.len > 800u64 { return false }
+    let b: [u8] = s
+    let c0: u8 = b[0]
+    let ok0: bool = (c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8) || (c0 >= 48u8 && c0 <= 57u8)
+    if !ok0 { return false }
+    let i: u64 = 1u64
+    while i < b.len {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+            || c == 58u8 || c == 37u8 || c == 95u8 || c == 46u8 || c == 126u8 || c == 45u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn char_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for c: u32 in s.chars() {
+        let _ = c
+        n += 1u64
+    }
+    n
+}
+
+fn trimmed_empty(s: str) -> bool {
+    for c: u32 in s.chars() {
+        if c > 0x20u32 && c != 0x7fu32 { return false }
+    }
+    true
+}
+
+fn starts_dash_after_space(s: str) -> bool {
+    let seen: bool = false
+    for c: u32 in s.chars() {
+        if !seen {
+            if c == 0x20u32 || c == 0x09u32 || c == 0x0au32 || c == 0x0du32 || c == 0x0bu32 || c == 0x0cu32 {
+                continue
+            }
+            seen = true
+            if c == 45u32 { return true }
+            return false
+        }
+    }
+    false
+}
+
+fn parse_answer_ok(rest: Vec<str>) -> Option<str> {
+    let user_approved: bool = rest.len() > 0u64 && rest[rest.len() - 1u64] == "--user-approved"
+    let n: u64 = if user_approved { rest.len() - 1u64 } else { rest.len() }
+    if n != 2u64 {
+        return Option.Some("USAGE: usage: hellt3a.py issue-token | renew | pending | answer <request-id> <response> [--user-approved]")
+    }
+    let rid: str = rest[0].clone()
+    let response: str = rest[1].clone()
+    if !match_request_id(rid) {
+        return Option.Some("INVALID_REQUEST_ID: not a valid request id")
+    }
+    if response == "approve" || response == "deny" {
+        if !user_approved {
+            return Option.Some("USER_APPROVAL_REQUIRED: ${response} needs --user-approved, which records that the human made this decision")
+        }
+        return Option.None
+    }
+    if user_approved {
+        return Option.Some("USAGE: --user-approved only goes with approve or deny")
+    }
+    let rb: [u8] = response
+    let i: u64 = 0u64
+    while i < rb.len {
+        if rb[i] == 0u8 { return Option.Some("INVALID_ANSWER: the answer text is empty or invalid") }
+        i += 1u64
+    }
+    if trimmed_empty(response) {
+        return Option.Some("INVALID_ANSWER: the answer text is empty or invalid")
+    }
+    if char_count(response) > 4000u64 {
+        return Option.Some("INVALID_ANSWER: the answer text is over 4000 characters")
+    }
+    if starts_dash_after_space(response) {
+        return Option.Some("INVALID_ANSWER: the answer text must not start with a dash")
+    }
+    Option.None
+}
+
+pub fn classify(argv: Vec<str>) -> mailbox.Classification {
+    if argv.len() == 1u64 && argv[0] == "bridge-ping" {
+        return mailbox.Classification.Quick { forced_timeout_ms: Option.None }
+    }
+    if argv.len() < 2u64 || argv[0] != "python3" {
+        return mailbox.Classification.Refused { reason: "command not on the allowlist".clone() }
+    }
+    let tool: str = argv[1].clone()
+    if tool == "hellt3r.py" {
+        let rest: Vec<str> = Vec.new()
+        let i: u64 = 2u64
+        while i < argv.len() {
+            rest.push(argv[i].clone())
+            i += 1u64
+        }
+        let ok: bool = rest.len() == 1u64 && (rest[0] == "schema" || rest[0] == "health" || rest[0] == "status")
+        if ok {
+            return mailbox.Classification.Quick { forced_timeout_ms: Option.None }
+        }
+        return mailbox.Classification.Refused { reason: "hellt3r.py arguments not allowed".clone() }
+    }
+    if tool == "hellt3a.py" {
+        if argv.len() < 3u64 {
+            return mailbox.Classification.Refused { reason: "hellt3a.py arguments not allowed".clone() }
+        }
+        let command: str = argv[2].clone()
+        let rest: Vec<str> = Vec.new()
+        let i: u64 = 3u64
+        while i < argv.len() {
+            rest.push(argv[i].clone())
+            i += 1u64
+        }
+        if command == "answer" {
+            match parse_answer_ok(rest) {
+                Option.Some(reason) => return mailbox.Classification.Refused { reason: reason },
+                Option.None => return mailbox.Classification.Quick { forced_timeout_ms: Option.None },
+            }
+        }
+        let is_ok: bool = rest.len() == 0u64 && (command == "issue-token" || command == "pending" || command == "renew")
+        if is_ok {
+            let forced: Option<u64> = if command == "issue-token" || command == "renew" {
+                Option.Some(600_000u64)
+            } else {
+                Option.None
+            }
+            return mailbox.Classification.Quick { forced_timeout_ms: forced }
+        }
+        return mailbox.Classification.Refused { reason: "hellt3a.py arguments not allowed".clone() }
+    }
+    if tool == "hellt3w.py" {
+        return t3cli.classify_argv(argv)
+    }
+    mailbox.Classification.Refused { reason: "command not on the allowlist".clone() }
+}
+
+// ---------------------------------------------------------------------------
+// formatacao de pending/answer
+// ---------------------------------------------------------------------------
+
+fn choice_json(c: ws_t3.Choice) -> std.json.Value {
+    let o = std.json.object()
+    o.push("answer", std.json.Value.Str { value: c.answer.clone() })
+    if c.label.len > 0u64 { o.push("label", std.json.Value.Str { value: c.label.clone() }) }
+    if c.description.len > 0u64 { o.push("description", std.json.Value.Str { value: c.description.clone() }) }
+    if c.warning.len > 0u64 { o.push("warning", std.json.Value.Str { value: c.warning.clone() }) }
+    o.finish()
+}
+
+fn choices_json(list: Vec<ws_t3.Choice>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < list.len() {
+        let c: ws_t3.Choice = list.get(i) ?? ws_t3.Choice { answer: "".clone(), decision: "".clone(), label: "".clone(), description: "".clone(), warning: "".clone() }
+        out.push(choice_json(c))
+        i += 1u64
+    }
+    std.json.Value.List { items: move out }
+}
+
+fn questions_json(list: Vec<ws_t3.Question>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < list.len() {
+        let q: ws_t3.Question = list.get(i) ?? ws_t3.Question {
+            id: "".clone(), header: "".clone(), question: "".clone(), options: Vec.new(),
+            multi_select: false, allow_custom_answer: false, initial_answer: "".clone(), required: Option.None,
+        }
+        let o = std.json.object()
+        o.push("id", std.json.Value.Str { value: q.id.clone() })
+        o.push("question", std.json.Value.Str { value: q.question.clone() })
+        let ch: Vec<ws_t3.Choice> = ws_t3.question_choices(q.clone())
+        o.push("choices", choices_json(ch))
+        out.push(o.finish())
+        i += 1u64
+    }
+    std.json.Value.List { items: move out }
+}
+
+fn pending_item_json(p: ws_t3.PendingRequest) -> std.json.Value {
+    let o = std.json.object()
+    o.push("request_id", std.json.Value.Str { value: p.request_id.clone() })
+    o.push("thread_id", std.json.Value.Str { value: p.thread_id.clone() })
+    o.push("thread_title", std.json.Value.Str { value: p.thread_title.clone() })
+    let old_kind: str = if p.kind == "question" { "user-input".clone() } else { "approval".clone() }
+    o.push("kind", std.json.Value.Str { value: old_kind })
+    o.push("provider_kind", std.json.Value.Str { value: p.provider_kind.clone() })
+    o.push("created_at", std.json.Value.Null)
+    o.push("answerable", std.json.Value.Bool { value: p.answerable })
+    if p.summary.len > 0u64 { o.push("summary", std.json.Value.Str { value: p.summary.clone() }) }
+    if p.choices.len() > 0u64 { o.push("choices", choices_json(p.choices.clone())) }
+    if p.questions.len() > 0u64 { o.push("questions", questions_json(p.questions.clone())) }
+    if p.unanswerable_reason.len > 0u64 { o.push("unanswerable_reason", std.json.Value.Str { value: p.unanswerable_reason.clone() }) }
+    o.finish()
+}
+
+fn pending_json(list: Vec<ws_t3.PendingRequest>) -> str {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < list.len() {
+        let p: ws_t3.PendingRequest = list.get(i) ?? ws_t3.PendingRequest {
+            request_id: "".clone(), thread_id: "".clone(), thread_title: "".clone(), kind: "".clone(),
+            provider_kind: "".clone(), summary: "".clone(), choices: Vec.new(), questions: Vec.new(),
+            answerable: false, unanswerable_reason: "".clone(),
+        }
+        out.push(pending_item_json(p))
+        i += 1u64
+    }
+    std.json.Value.List { items: move out }.encode()
+}
+
+fn answer_success_json(res: arbiter.AnswerResult, user_approved: bool) -> str {
+    let o = std.json.object()
+    o.push("answered", std.json.Value.Bool { value: true })
+    o.push("request_id", std.json.Value.Str { value: res.request_id.clone() })
+    o.push("thread_id", std.json.Value.Str { value: res.thread_id.clone() })
+    let old_kind: str = if res.kind == "question" { "user-input".clone() } else { "approval".clone() }
+    o.push("kind", std.json.Value.Str { value: old_kind })
+    o.push("user_approved", std.json.Value.Bool { value: user_approved })
+    o.push("decision", std.json.Value.Str { value: res.decision.clone() })
+    o.push("ack", std.json.Value.Null)
+    o.push("outcome", std.json.Value.Str { value: res.outcome.clone() })
+    o.finish().encode()
+}
+
+fn answer_error_result(res: arbiter.AnswerResult, user_approved: bool) -> mailbox.CommandResult {
+    let _ = user_approved
+    let code: str = match res.code {
+        .Some(c) => c.clone(),
+        .None => {
+            if res.outcome == "already_decided" || res.outcome == "duplicate" { "REQUEST_NOT_PENDING".clone() }
+            else if res.outcome == "expired" { "REQUEST_NOT_FOUND".clone() }
+            else if res.outcome == "cancelled" { "REQUEST_NOT_FOUND".clone() }
+            else if res.outcome == "transport" { "TRANSPORT".clone() }
+            else if res.outcome == "failed" { "SERVER_REJECTED".clone() }
+            else { "SERVER_REJECTED".clone() }
+        },
+    }
+    let msg: str = match res.error {
+        .Some(e) => e.clone(),
+        .None => {
+            if res.outcome == "already_decided" || res.outcome == "duplicate" { "request ja decidido".clone() }
+            else if res.outcome == "expired" { "request expirado".clone() }
+            else if res.outcome == "cancelled" { "request cancelado".clone() }
+            else if res.outcome == "transport" { "falha de transporte com o T3".clone() }
+            else { "resposta recusada".clone() }
+        },
+    }
+    let o = std.json.object()
+    o.push("error", std.json.Value.Str { value: code.clone() })
+    o.push("message", std.json.Value.Str { value: msg.clone() })
+    o.push("outcome", std.json.Value.Str { value: res.outcome.clone() })
+    o.push("answered", std.json.Value.Bool { value: false })
+    o.push("request_id", std.json.Value.Str { value: res.request_id.clone() })
+    o.push("thread_id", std.json.Value.Str { value: res.thread_id.clone() })
+    o.push("kind", std.json.Value.Str { value: res.kind.clone() })
+    o.push("decision", std.json.Value.Str { value: res.decision.clone() })
+    match res.winner_channel.clone() {
+        .Some(v) => o.push("winner_channel", std.json.Value.Str { value: v }),
+        .None => o.push("winner_channel", std.json.Value.Null),
+    }
+    match res.winner_decision.clone() {
+        .Some(v) => o.push("winner_decision", std.json.Value.Str { value: v }),
+        .None => o.push("winner_decision", std.json.Value.Null),
+    }
+    mailbox.CommandResult.Ran {
+        ok: false,
+        exit_code: Option.Some(exit_for_code(code.clone())),
+        stdout: "".clone(),
+        stderr: o.finish().encode(),
+        truncated: false,
+        error: Option.Some("${code}: ${msg}"),
+    }
+}
+
+fn find_channel(config: cfg.config.Config, id: str) -> Option<cfg.config.Channel> {
+    let i: u64 = 0u64
+    while i < config.channels.len() {
+        let ch: cfg.config.Channel = config.channels.get(i) ?? cfg.config.Channel {
+            id: "".clone(), enabled: false, level: "important".clone(), authenticator: true,
+            output: Option.None, input: Option.None,
+        }
+        if ch.id == id { return Option.Some(ch) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn totp_secret_for(ctx: CommandContext, channel: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < ctx.totp_ids.len() && i < ctx.totp_secrets.len() {
+        let id_i: str = ctx.totp_ids.get(i) ?? "".clone()
+        if id_i == channel { return ctx.totp_secrets.get(i) ?? Option.None }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn answer_id_for(id: str, argv: Vec<str>) -> str {
+    if id.len > 0u64 { return "mb:${id}" }
+    let joined: str = ""
+    let i: u64 = 0u64
+    while i < argv.len() {
+        if i > 0u64 { joined.push(" ") }
+        joined.push(argv[i].clone())
+        i += 1u64
+    }
+    let b: [u8] = joined
+    let digest: [u8; 32] = std.crypto.sha256(b)
+    let hex: str = std.enc.hex_32(digest)
+    "exec:${hex}"
+}
+
+fn cli_cfg(ctx: CommandContext) -> token.ConfigCli {
+    let prazo: u64 = if ctx.config.limits.request_timeout_s > 0u64 {
+        let ms: u64 = std.u64.saturating_mul(ctx.config.limits.request_timeout_s, 1000u64)
+        if ms > 60_000u64 { 60_000u64 } else { ms }
+    } else { 30_000u64 }
+    token.ConfigCli {
+        caminho: ctx.config.t3_cli_path.clone(),
+        home: ctx.home.clone(),
+        t3_home: ctx.t3_home.clone(),
+        tmp: ctx.tmp.clone(),
+        prazo_ms: prazo,
+        nome_sessao: ctx.name.clone(),
+    }
+}
+
+fn arb_opts(ctx: CommandContext) -> arbiter.ArbiterOptions {
+    arbiter.ArbiterOptions {
+        base: ctx.config.t3_address.clone(),
+        rules: ctx.rules.clone(),
+        locale: ctx.locale,
+        ws: ws_t3.WsOptions {},
+        test_gate_after_claim_ms: ctx.gate_claim_ms,
+        test_gate_after_send_ms: ctx.gate_send_ms,
+        test_gate_marker: ctx.gate_marker.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// execucao
+// ---------------------------------------------------------------------------
+
+pub fn run(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    ctx: CommandContext,
+    channel: str,
+    id: str,
+    argv: Vec<str>,
+    timeout_ms: u64,
+    stop: std.tasks.CancelToken,
+) -> mailbox.CommandResult
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll,
+        std.sys.Random, std.sys.Process, std.sys.ProcSys, std.sys.TlsRoots,
+        http.HostLookup, std.tasks.Tasks
+    } {
+    if argv.len() == 1u64 && argv[0] == "bridge-ping" {
+        return ran_ok("{\"pong\":true}".clone())
+    }
+    if argv.len() < 3u64 || argv[0] != "python3" {
+        return mailbox.CommandResult.Failed { error: "command not on the allowlist".clone() }
+    }
+    let tool: str = argv[1].clone()
+    let command: str = argv[2].clone()
+    if tool == "hellt3r.py" {
+        let creq: mcp.ClientOptions = mcp.ClientOptions {}
+        return provide { StoreTokenSource(db.share()) } {
+            status.run_argv(argv.clone(), ctx.config.t3_address.clone(), creq, stop)
+        }
+    }
+    if tool == "hellt3a.py" {
+        if command == "pending" {
+            if argv.len() != 3u64 { return mailbox.CommandResult.Failed { error: "hellt3a.py arguments not allowed".clone() } }
+            match require_operate(db, ctx.clone()) {
+                Option.Some(err_res) => return err_res,
+                Option.None => (),
+            }
+            let res: Result<Vec<ws_t3.PendingRequest>, ws_t3.WsError> = provide { OperateTokenSource(db.share()) } {
+                ws_t3.pending(ctx.config.t3_address.clone(), ws_t3.WsOptions {}, stop)
+            }
+            match res {
+                .Ok(list) => return ran_ok(pending_json(list)),
+                .Err(e) => return ran_err(e.code.clone(), e.detail.clone(), exit_for_code(e.code)),
+            }
+        }
+        if command == "answer" {
+            let rest: Vec<str> = Vec.new()
+            let i: u64 = 3u64
+            while i < argv.len() {
+                rest.push(argv[i].clone())
+                i += 1u64
+            }
+            match parse_answer_ok(rest.clone()) {
+                Option.Some(reason) => {
+                    let code: str = if reason.starts_with("USAGE") { "USAGE".clone() }
+                        else if reason.starts_with("INVALID_REQUEST_ID") { "INVALID_REQUEST_ID".clone() }
+                        else if reason.starts_with("INVALID_ANSWER") { "INVALID_ANSWER".clone() }
+                        else if reason.starts_with("USER_APPROVAL_REQUIRED") { "USER_APPROVAL_REQUIRED".clone() }
+                        else { "USAGE".clone() }
+                    return ran_err(code.clone(), reason.clone(), exit_for_code(code.clone()))
+                },
+                Option.None => (),
+            }
+            let user_approved: bool = rest.len() > 0u64 && rest[rest.len() - 1u64] == "--user-approved"
+            let rid: str = rest[0].clone()
+            let response: str = rest[1].clone()
+            let parsed: Result<ws_t3.ParsedAnswer, ws_t3.WsError> = ws_t3.parse_answer(rid.clone(), response.clone(), user_approved)
+            let pa: ws_t3.ParsedAnswer = match parsed {
+                .Ok(v) => v,
+                .Err(e) => return ran_err(e.code.clone(), e.detail.clone(), exit_for_code(e.code)),
+            }
+            match require_operate(db, ctx.clone()) {
+                Option.Some(err_res) => return err_res,
+                Option.None => (),
+            }
+            if channel.len == 0u64 {
+                return ran_err("USAGE".clone(), "canal obrigatorio para answer".clone(), 2i64)
+            }
+            let ch: cfg.config.Channel = match find_channel(ctx.config.clone(), channel.clone()) {
+                Option.Some(c) => c,
+                Option.None => return ran_err("UNKNOWN_CHANNEL".clone(), "canal desconhecido".clone(), exit_for_code("UNKNOWN_CHANNEL".clone())),
+            }
+            let totp_required: bool = ch.authenticator
+            let totp_secret: Option<str> = if totp_required { totp_secret_for(ctx.clone(), channel.clone()) } else { Option.None }
+            let answer_id: str = answer_id_for(id.clone(), argv.clone())
+            let ar: arbiter.ArbiterOptions = arb_opts(ctx.clone())
+            let res: arbiter.AnswerResult = provide { OperateTokenSource(db.share()) } {
+                arbiter.answer_request_with_totp(
+                    db, ar, channel.clone(), pa.request_id.clone(), pa.response.clone(),
+                    pa.user_approved, answer_id.clone(), Option.None, Option.None, Option.None,
+                    totp_required, totp_secret, stop,
+                )
+            }
+            if res.outcome == "confirmed" {
+                return ran_ok(answer_success_json(res, user_approved))
+            }
+            if res.code is Option.Some { value: c } {
+                if c == "TOTP_NOT_ENROLLED" && ctx.alert_log {
+                    print_line("RUN status=alert kind=totp_not_enrolled reason=no_enrollment\n")
+                }
+            }
+            return answer_error_result(res, user_approved)
+        }
+        if command == "issue-token" {
+            if argv.len() != 3u64 { return mailbox.CommandResult.Failed { error: "hellt3a.py arguments not allowed".clone() } }
+            let cfg_cli: token.ConfigCli = cli_cfg(ctx.clone())
+            let r: Result<token.Registro, token.ErroToken> = try {
+                Result.Ok(token.issue_operate(cfg_cli, ctx.config.t3_address.clone())?)
+            } catch { e => Result.Err(e) }
+            let reg: token.Registro = match r {
+                .Ok(v) => v,
+                .Err(e) => return issue_error("ISSUE_FAILED", e.tipo.clone(), e.detalhe.clone()),
+            }
+            let saved: Result<(), token.ErroArmazenamento> = provide { SharedTokens(db.share()), StoreStorage } {
+                let s: Result<(), token.ErroArmazenamento> = try {
+                    token.Armazenamento.salvar(reg.clone())?
+                    Result.Ok(())
+                } catch { e => Result.Err(e) }
+                s
+            }
+            match saved {
+                .Ok(_) => {
+                    let o = std.json.object()
+                    o.push("issued", std.json.Value.Bool { value: true })
+                    o.push("kind", std.json.Value.Str { value: "operate".clone() })
+                    return ran_ok(o.finish().encode())
+                },
+                .Err(e) => return issue_error("ISSUE_FAILED", "armazenamento".clone(), e.motivo.clone()),
+            }
+        }
+        if command == "renew" {
+            if argv.len() != 3u64 { return mailbox.CommandResult.Failed { error: "hellt3a.py arguments not allowed".clone() } }
+            let cfg_cli: token.ConfigCli = cli_cfg(ctx.clone())
+            let r: Result<token.ResultadoRenovacao, token.ErroToken> = try {
+                let rr: Result<token.ResultadoRenovacao, token.ErroToken> = provide { SharedTokens(db.share()), StoreStorage } {
+                    let x: Result<token.ResultadoRenovacao, token.ErroToken> = try {
+                        Result.Ok(token.renew_operate(cfg_cli, ctx.config.t3_address.clone())?)
+                    } catch {
+                        token.ErroToken { tipo, detalhe } => Result.Err(token.ErroToken { tipo: tipo.clone(), detalhe: detalhe.clone() }),
+                        token.ErroArmazenamento { motivo } => Result.Err(token.ErroToken { tipo: "armazenamento".clone(), detalhe: motivo.clone() }),
+                    }
+                    x
+                }
+                Result.Ok(rr?)
+            } catch { e => Result.Err(e) }
+            let rr: token.ResultadoRenovacao = match r {
+                .Ok(v) => v,
+                .Err(e) => {
+                    if e.tipo == "sem_token" { return ran_err("NO_TOKEN".clone(), "nao ha token de operacao salvo para renovar".clone(), 3i64) }
+                    return issue_error("RENEW_FAILED", e.tipo.clone(), e.detalhe.clone())
+                },
+            }
+            let o = std.json.object()
+            o.push("renewed", std.json.Value.Bool { value: true })
+            o.push("kind", std.json.Value.Str { value: "operate".clone() })
+            o.push("revocation", std.json.Value.Str { value: token.Revogacao.nome(rr.revogacao) })
+            return ran_ok(o.finish().encode())
+        }
+        return mailbox.CommandResult.Failed { error: "hellt3a.py arguments not allowed".clone() }
+    }
+    if tool == "hellt3w.py" {
+        let cfg_cli: t3cli.Config = t3cli.Config {
+            cli_path: ctx.config.t3_cli_path.clone(),
+            home: ctx.home.clone(),
+            t3_home: ctx.t3_home.clone(),
+            tmp: ctx.tmp.clone(),
+            cwd: ctx.tmp.clone(),
+            timeout_ms: t3cli.TIMEOUT_MS,
+            max_output_bytes: ctx.config.limits.mailbox_output_bytes,
+        }
+        return t3cli.run_argv(argv.clone(), timeout_ms, cfg_cli)
+    }
+    mailbox.CommandResult.Failed { error: "command not on the allowlist".clone() }
+}
+
+fn issue_error(code: str, tipo: str, detalhe: str) -> mailbox.CommandResult {
+    let msg: str = "${tipo}: ${detalhe}"
+    ran_err(code.clone(), msg, exit_for_code(code))
+}

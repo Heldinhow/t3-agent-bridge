@@ -1,0 +1,10 @@
+Package {
+    name: "http_out"
+    version: "0.1.0"
+    src: "."
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "runner", source: .Path { path: "../runner" }, caps: [.Process, .Clock, .Fs], allow_ffi: true }
+        Dep { name: "cfg", source: .Path { path: "../cfg" }, caps: [.Clock, .Fs], allow_ffi: true }
+    ]
+}

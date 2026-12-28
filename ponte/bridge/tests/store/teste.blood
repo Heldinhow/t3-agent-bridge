@@ -1,0 +1,1454 @@
+namespace store.teste
+
+fn out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(s)? }
+
+fn tag_erro(e: store.StoreError) -> str {
+    match e {
+        .Corrupt => "ERRO_CORRUPT",
+        .SchemaTooNew => "ERRO_SCHEMA_NOVO",
+        .Missing => "ERRO_AUSENTE",
+        .AlreadyExists => "ERRO_JA_EXISTE",
+        .InvalidInput => "ERRO_INVALIDO",
+        .Busy => "ERRO_BUSY",
+        .Full => "ERRO_FULL",
+        .Io => "ERRO_IO",
+    }
+}
+
+fn morrer() needs { std.sys.Process, std.os.Libc } {
+    if std.os.target_os() == 2u8 {
+        // TerminateProcess implicito: exit sem rodar mais nada (equivale ao kill -9 para o commit)
+        std.os.exit(1u8)
+    } else {
+        let pid: u32 = std.sys.Process.pid()
+        let _ = std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL) ?? ()
+    }
+}
+
+fn cmd_prep_dir(dbp: str) -> u8 needs { std.sys.Stdio, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError } {
+    let r: Result<str, cfg.secure_fs.SecureError> = try { Result.Ok(cfg.secure_fs.prepare_root(dbp)?) } catch { e => Result.Err(e) }
+    match r {
+        .Ok(_) => { out("OK\n")?; 0u8 },
+        .Err(e) => { out("REFUSED ${e.code}\n")?; 1u8 },
+    }
+}
+
+fn abrir_teste(dbp: str) -> Result<store.Store, store.StoreError> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let r: Result<store.Store, store.StoreError> = try {
+        Result<store.Store, store.StoreError>.Ok(store.open_store(dbp)?)
+    } catch { e => Result<store.Store, store.StoreError>.Err(e) }
+    r
+}
+
+fn criar_teste(dbp: str) -> Result<store.Store, store.StoreError> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let r: Result<store.Store, store.StoreError> = try {
+        Result<store.Store, store.StoreError>.Ok(store.create_store(dbp)?)
+    } catch { e => Result<store.Store, store.StoreError>.Err(e) }
+    r
+}
+
+fn canal(nome: str) -> str { nome.clone() }
+
+fn tres() -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity(3u64)
+    v.push("alpha")
+    v.push("beta")
+    v.push("gamma")
+    v
+}
+
+fn caso(nome: str, ok: bool) -> u64 needs { std.sys.Stdio } {
+    if ok {
+        let _ = std.sys.Stdio.write_out("CASO $nome OK\n") ?? ()
+        0u64
+    } else {
+        let _ = std.sys.Stdio.write_out("CASO $nome FALHA\n") ?? ()
+        1u64
+    }
+}
+
+fn dois(canal1: str, p1: str, canal2: str, p2: str) -> Vec<store.ChannelPayload> {
+    let v: Vec<store.ChannelPayload> = Vec.with_capacity(2u64)
+    v.push(store.ChannelPayload { canal: canal1.clone(), payload: p1.clone() })
+    v.push(store.ChannelPayload { canal: canal2.clone(), payload: p2.clone() })
+    v
+}
+
+fn um(canal1: str, p1: str) -> Vec<store.ChannelPayload> {
+    let v: Vec<store.ChannelPayload> = Vec.with_capacity(1u64)
+    v.push(store.ChannelPayload { canal: canal1.clone(), payload: p1.clone() })
+    v
+}
+
+fn refs_um(canal1: str, codigo: str, ate: i64) -> Vec<store.ChannelRef> {
+    let v: Vec<store.ChannelRef> = Vec.with_capacity(1u64)
+    v.push(store.ChannelRef { canal: canal1.clone(), codigo: codigo.clone(), valida_ate: ate })
+    v
+}
+
+fn refs_dois(c1: str, cod1: str, c2: str, cod2: str, ate: i64) -> Vec<store.ChannelRef> {
+    let v: Vec<store.ChannelRef> = Vec.with_capacity(2u64)
+    v.push(store.ChannelRef { canal: c1.clone(), codigo: cod1.clone(), valida_ate: ate })
+    v.push(store.ChannelRef { canal: c2.clone(), codigo: cod2.clone(), valida_ate: ate })
+    v
+}
+
+fn refs_tres(cod_a: str, cod_b: str, cod_g: str, ate: i64) -> Vec<store.ChannelRef> {
+    let v: Vec<store.ChannelRef> = Vec.with_capacity(3u64)
+    v.push(store.ChannelRef { canal: "alpha".clone(), codigo: cod_a.clone(), valida_ate: ate })
+    v.push(store.ChannelRef { canal: "beta".clone(), codigo: cod_b.clone(), valida_ate: ate })
+    v.push(store.ChannelRef { canal: "gamma".clone(), codigo: cod_g.clone(), valida_ate: ate })
+    v
+}
+
+fn mover_se_existe(de: str, para: str) needs { std.sys.Fs } {
+    let ex: bool = std.sys.Fs.exists(de) ?? false
+    if ex {
+        let _ = try { std.sys.Fs.rename(de, para)?; true } catch { e => false }
+    }
+}
+
+fn cmd_init(dbp: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError } {
+    match criar_teste(dbp) {
+        .Ok(st) => {
+            let sc: Result<store.SyncChannelsResult, store.StoreError> = try { Result<store.SyncChannelsResult, store.StoreError>.Ok(store.sync_channels(mut st, tres())?) } catch { e => Result<store.SyncChannelsResult, store.StoreError>.Err(e) }
+            match sc {
+                .Ok(_) => { store.close_store(move st); out("OK\n")?; 0u8 },
+                .Err(e) => { store.close_store(move st); out("${tag_erro(e)}\n")?; 1u8 },
+            }
+        },
+        .Err(e) => { out("${tag_erro(e)}\n")?; 1u8 },
+    }
+}
+
+fn cmd_criar(dbp: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError } {
+    match criar_teste(dbp) {
+        .Ok(st) => { store.close_store(move st); out("OK\n")?; 0u8 },
+        .Err(e) => { out("${tag_erro(e)}\n")?; 1u8 },
+    }
+}
+
+fn cmd_abrir(dbp: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError } {
+    match abrir_teste(dbp) {
+        .Ok(st) => { store.close_store(move st); out("OK\n")?; 0u8 },
+        .Err(e) => { out("${tag_erro(e)}\n")?; 1u8 },
+    }
+}
+
+fn casos_eventos(mut st: store.Store) -> u64 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, store.StoreError } {
+    let falhas = 0u64
+    let agora: i64 = 1000i64
+    // canais configuráveis: registro, desativação, reativação, recusas
+    let s1: Result<store.SyncChannelsResult, store.StoreError> = try { Result<store.SyncChannelsResult, store.StoreError>.Ok(store.sync_channels(mut st, tres())?) } catch { e => Result<store.SyncChannelsResult, store.StoreError>.Err(e) }
+    falhas += caso("sync_tres", match s1 { .Ok(v) => v.novos == 3i64 && v.ativados == 0i64 && v.desativados == 0i64, _ => false })
+    let s2: Result<store.SyncChannelsResult, store.StoreError> = try { Result<store.SyncChannelsResult, store.StoreError>.Ok(store.sync_channels(mut st, tres())?) } catch { e => Result<store.SyncChannelsResult, store.StoreError>.Err(e) }
+    falhas += caso("sync_idempotente", match s2 { .Ok(v) => v.novos == 0i64 && v.ativados == 0i64 && v.desativados == 0i64, _ => false })
+    let s3: Result<store.SyncChannelsResult, store.StoreError> = try { Result<store.SyncChannelsResult, store.StoreError>.Ok(store.sync_channels(mut st, dos_canais("alpha", "beta"))?) } catch { e => Result<store.SyncChannelsResult, store.StoreError>.Err(e) }
+    falhas += caso("sync_desativa_gamma", match s3 { .Ok(v) => v.novos == 0i64 && v.ativados == 0i64 && v.desativados == 1i64, _ => false })
+    let s4: Result<store.SyncChannelsResult, store.StoreError> = try { Result<store.SyncChannelsResult, store.StoreError>.Ok(store.sync_channels(mut st, tres())?) } catch { e => Result<store.SyncChannelsResult, store.StoreError>.Err(e) }
+    falhas += caso("sync_reativa_gamma", match s4 { .Ok(v) => v.novos == 0i64 && v.ativados == 1i64 && v.desativados == 0i64, _ => false })
+    let sb1: Result<store.SyncChannelsResult, store.StoreError> = try { Result<store.SyncChannelsResult, store.StoreError>.Ok(store.sync_channels(mut st, um_canal("Maiusculo"))?) } catch { e => Result<store.SyncChannelsResult, store.StoreError>.Err(e) }
+    falhas += caso("sync_formato_invalido", match sb1 { .Err(e) => e is .InvalidInput, _ => false })
+    let sb2: Result<store.SyncChannelsResult, store.StoreError> = try { Result<store.SyncChannelsResult, store.StoreError>.Ok(store.sync_channels(mut st, um_canal("external"))?) } catch { e => Result<store.SyncChannelsResult, store.StoreError>.Err(e) }
+    falhas += caso("sync_external_reservado", match sb2 { .Err(e) => e is .InvalidInput, _ => false })
+    let sb3: Result<store.SyncChannelsResult, store.StoreError> = try { Result<store.SyncChannelsResult, store.StoreError>.Ok(store.sync_channels(mut st, tres())?) } catch { e => Result<store.SyncChannelsResult, store.StoreError>.Err(e) }
+    let _ = sb3
+
+    let r1: Result<store.RecordResult, store.StoreError> = try {
+        Result<store.RecordResult, store.StoreError>.Ok(store.record_event(mut st, "f1", "ev", dois("alpha", "pa1", "beta", "pb1"), Option<str>.Some("s1".clone()), Option<str>.Some("c1".clone()), agora)?)
+    } catch { e => Result<store.RecordResult, store.StoreError>.Err(e) }
+    falhas += caso("record_normal", match r1 { .Ok(v) => v is .New, .Err(_) => false })
+
+    let r2: Result<store.RecordResult, store.StoreError> = try {
+        Result<store.RecordResult, store.StoreError>.Ok(store.record_event(mut st, "f1", "ev", dois("alpha", "outro", "beta", "outro2"), Option<str>.Some("s1".clone()), Option<str>.Some("c2".clone()), agora)?)
+    } catch { e => Result<store.RecordResult, store.StoreError>.Err(e) }
+    falhas += caso("record_repetido", match r2 { .Ok(v) => v is .Repeated, .Err(_) => false })
+
+    let r3: Result<store.RecordResult, store.StoreError> = try {
+        Result<store.RecordResult, store.StoreError>.Ok(store.record_event(mut st, "f2", "ev", um("alpha", "pa2"), Option<str>.None, Option<str>.None, agora)?)
+    } catch { e => Result<store.RecordResult, store.StoreError>.Err(e) }
+    falhas += caso("record_sem_cursor", match r3 { .Ok(v) => v is .New, .Err(_) => false })
+
+    // canal inativo não recebe aviso novo
+    let sd: Result<store.SyncChannelsResult, store.StoreError> = try { Result<store.SyncChannelsResult, store.StoreError>.Ok(store.sync_channels(mut st, dos_canais("alpha", "beta"))?) } catch { e => Result<store.SyncChannelsResult, store.StoreError>.Err(e) }
+    let _ = sd
+    let r4: Result<store.RecordResult, store.StoreError> = try {
+        Result<store.RecordResult, store.StoreError>.Ok(store.record_event(mut st, "f-inativo", "ev", dois("alpha", "pa-in", "gamma", "pg-in"), Option<str>.None, Option<str>.None, agora)?)
+    } catch { e => Result<store.RecordResult, store.StoreError>.Err(e) }
+    falhas += caso("record_canal_inativo_ignorado", match r4 { .Ok(v) => v is .New, _ => false })
+    let sr: Result<store.SyncChannelsResult, store.StoreError> = try { Result<store.SyncChannelsResult, store.StoreError>.Ok(store.sync_channels(mut st, tres())?) } catch { e => Result<store.SyncChannelsResult, store.StoreError>.Err(e) }
+    let _ = sr
+
+    let rb1: Result<store.RecordResult, store.StoreError> = try {
+        Result<store.RecordResult, store.StoreError>.Ok(store.record_event(mut st, "fx", "ev", um("Mau", "x"), Option<str>.None, Option<str>.None, agora)?)
+    } catch { e => Result<store.RecordResult, store.StoreError>.Err(e) }
+    falhas += caso("record_canal_formato_invalido", match rb1 { .Err(e) => e is .InvalidInput, _ => false })
+    let rb2: Result<store.RecordResult, store.StoreError> = try {
+        Result<store.RecordResult, store.StoreError>.Ok(store.record_event(mut st, "fx", "ev", um("delta", "x"), Option<str>.None, Option<str>.None, agora)?)
+    } catch { e => Result<store.RecordResult, store.StoreError>.Err(e) }
+    falhas += caso("record_canal_nao_registrado", match rb2 { .Err(e) => e is .InvalidInput, _ => false })
+    let rb3: Result<store.RecordResult, store.StoreError> = try {
+        Result<store.RecordResult, store.StoreError>.Ok(store.record_event(mut st, "fx", "ev", dois("alpha", "a", "alpha", "b"), Option<str>.None, Option<str>.None, agora)?)
+    } catch { e => Result<store.RecordResult, store.StoreError>.Err(e) }
+    falhas += caso("record_canal_repetido", match rb3 { .Err(e) => e is .InvalidInput, _ => false })
+    let rb4: Result<store.RecordResult, store.StoreError> = try {
+        Result<store.RecordResult, store.StoreError>.Ok(store.record_event(mut st, "fx", "ev", um("alpha", "a"), Option<str>.Some("s".clone()), Option<str>.None, agora)?)
+    } catch { e => Result<store.RecordResult, store.StoreError>.Err(e) }
+    falhas += caso("record_cursor_incompleto", match rb4 { .Err(e) => e is .InvalidInput, _ => false })
+    let rb5: Result<store.RecordResult, store.StoreError> = try {
+        Result<store.RecordResult, store.StoreError>.Ok(store.record_event(mut st, "", "ev", um("alpha", "a"), Option<str>.None, Option<str>.None, agora)?)
+    } catch { e => Result<store.RecordResult, store.StoreError>.Err(e) }
+    falhas += caso("record_id_vazio", match rb5 { .Err(e) => e is .InvalidInput, _ => false })
+
+    // entrega e falhas
+    let d1: Result<store.DeliveryResult, store.StoreError> = try { Result<store.DeliveryResult, store.StoreError>.Ok(store.next_delivery(mut st, "alpha", agora)?) } catch { e => Result<store.DeliveryResult, store.StoreError>.Err(e) }
+    falhas += caso("entrega_alpha", match d1 { .Ok(v) => match v { .Item { fact_id, payload, attempts } => fact_id == "f1" && payload == "pa1" && attempts == 0i64, _ => false }, _ => false })
+    let mf1: Result<store.MarkResult, store.StoreError> = try { Result<store.MarkResult, store.StoreError>.Ok(store.mark_failed(mut st, "alpha", "f1", agora + 500i64)?) } catch { e => Result<store.MarkResult, store.StoreError>.Err(e) }
+    falhas += caso("mark_failed", match mf1 { .Ok(v) => v is .Marked, _ => false })
+    let d2: Result<store.DeliveryResult, store.StoreError> = try { Result<store.DeliveryResult, store.StoreError>.Ok(store.next_delivery(mut st, "alpha", agora + 100i64)?) } catch { e => Result<store.DeliveryResult, store.StoreError>.Err(e) }
+    falhas += caso("entrega_pula_bloqueado", match d2 { .Ok(v) => match v { .Item { fact_id, .. } => fact_id == "f2", _ => false }, _ => false })
+    let d3: Result<store.DeliveryResult, store.StoreError> = try { Result<store.DeliveryResult, store.StoreError>.Ok(store.next_delivery(mut st, "beta", agora)?) } catch { e => Result<store.DeliveryResult, store.StoreError>.Err(e) }
+    falhas += caso("entrega_beta_independente", match d3 { .Ok(v) => match v { .Item { fact_id, payload, attempts } => fact_id == "f1" && payload == "pb1" && attempts == 0i64, _ => false }, _ => false })
+    let md1: Result<store.MarkResult, store.StoreError> = try { Result<store.MarkResult, store.StoreError>.Ok(store.mark_delivered(mut st, "beta", "f1", agora)?) } catch { e => Result<store.MarkResult, store.StoreError>.Err(e) }
+    falhas += caso("mark_delivered", match md1 { .Ok(v) => v is .Marked, _ => false })
+    let md2: Result<store.MarkResult, store.StoreError> = try { Result<store.MarkResult, store.StoreError>.Ok(store.mark_delivered(mut st, "beta", "f1", agora)?) } catch { e => Result<store.MarkResult, store.StoreError>.Err(e) }
+    falhas += caso("mark_delivered_ja", match md2 { .Ok(v) => v is .AlreadyDelivered, _ => false })
+    let mf2: Result<store.MarkResult, store.StoreError> = try { Result<store.MarkResult, store.StoreError>.Ok(store.mark_failed(mut st, "beta", "f1", agora)?) } catch { e => Result<store.MarkResult, store.StoreError>.Err(e) }
+    falhas += caso("mark_failed_ja_entregue", match mf2 { .Ok(v) => v is .AlreadyDelivered, _ => false })
+    let d4: Result<store.DeliveryResult, store.StoreError> = try { Result<store.DeliveryResult, store.StoreError>.Ok(store.next_delivery(mut st, "alpha", agora + 600i64)?) } catch { e => Result<store.DeliveryResult, store.StoreError>.Err(e) }
+    falhas += caso("entrega_retentativa", match d4 { .Ok(v) => match v { .Item { fact_id, attempts, .. } => fact_id == "f1" && attempts == 1i64, _ => false }, _ => false })
+    let md3: Result<store.MarkResult, store.StoreError> = try { Result<store.MarkResult, store.StoreError>.Ok(store.mark_delivered(mut st, "alpha", "f1", agora + 600i64)?) } catch { e => Result<store.MarkResult, store.StoreError>.Err(e) }
+    falhas += caso("mark_delivered_retentativa", match md3 { .Ok(v) => v is .Marked, _ => false })
+    let md4: Result<store.MarkResult, store.StoreError> = try { Result<store.MarkResult, store.StoreError>.Ok(store.mark_delivered(mut st, "alpha", "nao-existe", agora)?) } catch { e => Result<store.MarkResult, store.StoreError>.Err(e) }
+    falhas += caso("mark_delivered_ausente", match md4 { .Ok(v) => v is .NotFound, _ => false })
+
+    // pausa/retomada e inativo
+    let ps: Result<(), store.StoreError> = try { store.pause_channel(mut st, "alpha", agora)?; Result<(), store.StoreError>.Ok(()) } catch { e => Result<(), store.StoreError>.Err(e) }
+    falhas += caso("pausar", match ps { .Ok(_) => true, .Err(_) => false })
+    let d6: Result<store.DeliveryResult, store.StoreError> = try { Result<store.DeliveryResult, store.StoreError>.Ok(store.next_delivery(mut st, "alpha", agora + 2000i64)?) } catch { e => Result<store.DeliveryResult, store.StoreError>.Err(e) }
+    falhas += caso("entrega_pausada", match d6 { .Ok(v) => v is .Paused, _ => false })
+    let pr: Result<(), store.StoreError> = try { store.resume_channel(mut st, "alpha", agora)?; Result<(), store.StoreError>.Ok(()) } catch { e => Result<(), store.StoreError>.Err(e) }
+    falhas += caso("retomar", match pr { .Ok(_) => true, .Err(_) => false })
+    let d8: Result<store.DeliveryResult, store.StoreError> = try { Result<store.DeliveryResult, store.StoreError>.Ok(store.next_delivery(mut st, "alpha", agora)?) } catch { e => Result<store.DeliveryResult, store.StoreError>.Err(e) }
+    falhas += caso("entrega_apos_retomar", match d8 { .Ok(v) => match v { .Item { fact_id, .. } => fact_id == "f2", _ => false }, _ => false })
+    let mfim = store.mark_delivered(mut st, "alpha", "f2", agora)?
+    let _ = mfim
+    let sd2: Result<store.SyncChannelsResult, store.StoreError> = try { Result<store.SyncChannelsResult, store.StoreError>.Ok(store.sync_channels(mut st, dos_canais("alpha", "beta"))?) } catch { e => Result<store.SyncChannelsResult, store.StoreError>.Err(e) }
+    let _ = sd2
+    let d9: Result<store.DeliveryResult, store.StoreError> = try { Result<store.DeliveryResult, store.StoreError>.Ok(store.next_delivery(mut st, "gamma", agora)?) } catch { e => Result<store.DeliveryResult, store.StoreError>.Err(e) }
+    falhas += caso("entrega_canal_inativo", match d9 { .Ok(v) => v is .Inactive, _ => false })
+    let d10: Result<store.DeliveryResult, store.StoreError> = try { Result<store.DeliveryResult, store.StoreError>.Ok(store.next_delivery(mut st, "delta", agora)?) } catch { e => Result<store.DeliveryResult, store.StoreError>.Err(e) }
+    falhas += caso("entrega_canal_desconhecido", match d10 { .Ok(v) => v is .UnknownChannel, _ => false })
+    let sr2: Result<store.SyncChannelsResult, store.StoreError> = try { Result<store.SyncChannelsResult, store.StoreError>.Ok(store.sync_channels(mut st, tres())?) } catch { e => Result<store.SyncChannelsResult, store.StoreError>.Err(e) }
+    let _ = sr2
+    let d11: Result<store.DeliveryResult, store.StoreError> = try { Result<store.DeliveryResult, store.StoreError>.Ok(store.next_delivery(mut st, "Mau", agora)?) } catch { e => Result<store.DeliveryResult, store.StoreError>.Err(e) }
+    falhas += caso("entrega_formato_invalido", match d11 { .Err(e) => e is .InvalidInput, _ => false })
+
+    // mark_delivered esvazia payload
+    let di = store.next_delivery(mut st, "alpha", agora)?
+    let di_ok = match di { .Item { fact_id, .. } => fact_id == "f-inativo", _ => false }
+    let mi = store.mark_delivered(mut st, "alpha", "f-inativo", agora)?
+    let _ = mi
+    let rp: Result<store.RecordResult, store.StoreError> = try { Result<store.RecordResult, store.StoreError>.Ok(store.record_event(mut st, "f-pay", "ev", um("alpha", "segredo-no-payload"), Option<str>.None, Option<str>.None, agora)?) } catch { e => Result<store.RecordResult, store.StoreError>.Err(e) }
+    let _ = rp
+    let dp = store.next_delivery(mut st, "alpha", agora)?
+    falhas += caso("payload_antes_entrega", di_ok && match dp { .Item { fact_id, payload, .. } => fact_id == "f-pay" && payload == "segredo-no-payload", _ => false })
+    let mp = store.mark_delivered(mut st, "alpha", "f-pay", agora)?
+    let _ = mp
+    falhas
+}
+
+fn dos_canais(a: str, b: str) -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity(2u64)
+    v.push(a.clone())
+    v.push(b.clone())
+    v
+}
+
+fn um_canal(a: str) -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity(1u64)
+    v.push(a.clone())
+    v
+}
+
+fn casos_record_request(mut st: store.Store) -> u64 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, store.StoreError } {
+    let falhas = 0u64
+    let agora: i64 = 1500i64
+    let r1: Result<store.RecordRequestResult, store.StoreError> = try {
+        Result<store.RecordRequestResult, store.StoreError>.Ok(store.record_request(mut st, "rf1", "ev", dois("alpha", "pm-r", "beta", "pg-r"), Option<str>.Some("rs".clone()), Option<str>.Some("rc1".clone()), "req-rec", "th-r", 0i64, refs_dois("alpha", "cod-ref-a", "beta", "cod-ref-b", agora + 500i64), agora)?)
+    } catch { e => Result<store.RecordRequestResult, store.StoreError>.Err(e) }
+    falhas += caso("record_request_novo", match r1 { .Ok(v) => v is .New, _ => false })
+    let r2: Result<store.RecordRequestResult, store.StoreError> = try {
+        Result<store.RecordRequestResult, store.StoreError>.Ok(store.record_request(mut st, "rf1", "ev", dois("alpha", "pm-r", "beta", "pg-r"), Option<str>.Some("rs".clone()), Option<str>.Some("rc1".clone()), "req-rec", "th-r", 0i64, refs_dois("alpha", "cod-ref-a", "beta", "cod-ref-b", agora + 500i64), agora)?)
+    } catch { e => Result<store.RecordRequestResult, store.StoreError>.Err(e) }
+    falhas += caso("record_request_repetido", match r2 { .Ok(v) => v is .Repeated, _ => false })
+    let r3: Result<store.RecordRequestResult, store.StoreError> = try {
+        Result<store.RecordRequestResult, store.StoreError>.Ok(store.record_request(mut st, "rf2", "ev", um("alpha", "pm-r2"), Option<str>.None, Option<str>.None, "req-rec2", "th-r2", 0i64, refs_um("alpha", "cod-ref-a", agora + 500i64), agora)?)
+    } catch { e => Result<store.RecordRequestResult, store.StoreError>.Err(e) }
+    falhas += caso("record_request_colisao", match r3 { .Ok(v) => v is .RefCollision, _ => false })
+    let r4: Result<store.RecordRequestResult, store.StoreError> = try {
+        Result<store.RecordRequestResult, store.StoreError>.Ok(store.record_request(mut st, "rf3", "ev", dois("alpha", "x", "alpha", "y"), Option<str>.None, Option<str>.None, "req-rec3", "th", 0i64, refs_um("alpha", "c", 1i64), agora)?)
+    } catch { e => Result<store.RecordRequestResult, store.StoreError>.Err(e) }
+    falhas += caso("record_request_canal_repetido", match r4 { .Err(e) => e is .InvalidInput, _ => false })
+    // canal inativo: ignora payload/ref do canal inativo e cria só do ativo
+    let sd = store.sync_channels(mut st, dos_canais("alpha", "beta"))?
+    let _ = sd
+    let r5 = store.record_request(mut st, "rf-inat", "ev", dois("alpha", "pa", "gamma", "pg"), Option<str>.None, Option<str>.None, "req-rec-inat", "th", 0i64, refs_dois("alpha", "cod-ri-a", "gamma", "cod-ri-g", agora + 500i64), agora)?
+    falhas += caso("record_request_inativo", r5 is .New)
+    let sr = store.sync_channels(mut st, tres())?
+    let _ = sr
+    falhas
+}
+
+fn casos_pedidos(mut st: store.Store) -> u64 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, store.StoreError } {
+    let falhas = 0u64
+    let agora: i64 = 2000i64
+    let o1: Result<store.OpenResult, store.StoreError> = try { Result<store.OpenResult, store.StoreError>.Ok(store.open_request(mut st, "r1", "t1", 0i64, agora)?) } catch { e => Result<store.OpenResult, store.StoreError>.Err(e) }
+    falhas += caso("open_request", match o1 { .Ok(v) => v is .Opened, _ => false })
+    let o2: Result<store.OpenResult, store.StoreError> = try { Result<store.OpenResult, store.StoreError>.Ok(store.open_request(mut st, "r1", "t1", 0i64, agora)?) } catch { e => Result<store.OpenResult, store.StoreError>.Err(e) }
+    falhas += caso("open_request_repetido", match o2 { .Ok(v) => v is .AlreadyExists, _ => false })
+    let o3: Result<store.OpenResult, store.StoreError> = try { Result<store.OpenResult, store.StoreError>.Ok(store.open_request(mut st, "", "t", 0i64, agora)?) } catch { e => Result<store.OpenResult, store.StoreError>.Err(e) }
+    falhas += caso("open_request_id_vazio", match o3 { .Err(e) => e is .InvalidInput, _ => false })
+    let o4 = store.open_request(mut st, "rexp", "t", agora - 1i64, agora)?
+    falhas += caso("open_request_expirado_criado", o4 is .Opened)
+    let cexp: Result<store.ClaimResult, store.StoreError> = try { Result<store.ClaimResult, store.StoreError>.Ok(store.claim_request(mut st, "rexp", "alpha", "aprovar", "ans-exp", agora)?) } catch { e => Result<store.ClaimResult, store.StoreError>.Err(e) }
+    falhas += caso("claim_expirado", match cexp { .Ok(v) => v is .Expired, _ => false })
+
+    let c1: Result<store.ClaimResult, store.StoreError> = try { Result<store.ClaimResult, store.StoreError>.Ok(store.claim_request(mut st, "r1", "alpha", "aprovar", "ans-1", agora)?) } catch { e => Result<store.ClaimResult, store.StoreError>.Err(e) }
+    falhas += caso("claim_venceu", match c1 { .Ok(v) => match v { .Won { request_id, command_id } => request_id == "r1" && command_id.len() > 4u64, _ => false }, _ => false })
+    let c2: Result<store.ClaimResult, store.StoreError> = try { Result<store.ClaimResult, store.StoreError>.Ok(store.claim_request(mut st, "r1", "beta", "negar", "ans-2", agora)?) } catch { e => Result<store.ClaimResult, store.StoreError>.Err(e) }
+    falhas += caso("claim_ja_decidido", match c2 { .Ok(v) => match v { .AlreadyDecided { request_id, canal, decisao, .. } => request_id == "r1" && canal == "alpha" && decisao == "aprovar", _ => false }, _ => false })
+    let c3: Result<store.ClaimResult, store.StoreError> = try { Result<store.ClaimResult, store.StoreError>.Ok(store.claim_request(mut st, "r1", "alpha", "negar", "ans-1", agora)?) } catch { e => Result<store.ClaimResult, store.StoreError>.Err(e) }
+    falhas += caso("claim_duplicada_devolve_vencedor", match c3 { .Ok(v) => match v { .DuplicateAnswer { pedido, canal, desfecho, command_id } => pedido == "r1" && canal == "alpha" && desfecho == "vencedor" && command_id is .Some(_), _ => false }, _ => false })
+    let c3b: Result<store.ClaimResult, store.StoreError> = try { Result<store.ClaimResult, store.StoreError>.Ok(store.claim_request(mut st, "r1", "beta", "aprovar", "ans-2", agora)?) } catch { e => Result<store.ClaimResult, store.StoreError>.Err(e) }
+    falhas += caso("claim_duplicada_perdedor", match c3b { .Ok(v) => match v { .DuplicateAnswer { pedido, canal, desfecho, command_id } => pedido == "r1" && canal == "beta" && desfecho == "ja_decidido" && command_id is .None, _ => false }, _ => false })
+    let c3c: Result<store.ClaimResult, store.StoreError> = try { Result<store.ClaimResult, store.StoreError>.Ok(store.claim_request(mut st, "r1", "alpha", "aprovar", "ans-exp", agora)?) } catch { e => Result<store.ClaimResult, store.StoreError>.Err(e) }
+    falhas += caso("claim_duplicada_expirado", match c3c { .Ok(v) => match v { .DuplicateAnswer { pedido, canal, desfecho, command_id } => pedido == "rexp" && canal == "alpha" && desfecho == "expirado" && command_id is .None, _ => false }, _ => false })
+    let c4: Result<store.ClaimResult, store.StoreError> = try { Result<store.ClaimResult, store.StoreError>.Ok(store.claim_request(mut st, "nao-existe", "alpha", "aprovar", "ans-x", agora)?) } catch { e => Result<store.ClaimResult, store.StoreError>.Err(e) }
+    falhas += caso("claim_nao_encontrado", match c4 { .Ok(v) => v is .NotFound, _ => false })
+    let c5: Result<store.ClaimResult, store.StoreError> = try { Result<store.ClaimResult, store.StoreError>.Ok(store.claim_request(mut st, "r1", "Mau", "aprovar", "ans-y", agora)?) } catch { e => Result<store.ClaimResult, store.StoreError>.Err(e) }
+    falhas += caso("claim_canal_formato_invalido", match c5 { .Err(e) => e is .InvalidInput, _ => false })
+    let c6: Result<store.ClaimResult, store.StoreError> = try { Result<store.ClaimResult, store.StoreError>.Ok(store.claim_request(mut st, "r1", "delta", "aprovar", "ans-z", agora)?) } catch { e => Result<store.ClaimResult, store.StoreError>.Err(e) }
+    falhas += caso("claim_canal_desconhecido", match c6 { .Ok(v) => v is .UnknownChannel, _ => false })
+
+    let uf: Result<Vec<store.UnfinishedRequest>, store.StoreError> = try { Result<Vec<store.UnfinishedRequest>, store.StoreError>.Ok(store.unfinished_requests(mut st)?) } catch { e => Result<Vec<store.UnfinishedRequest>, store.StoreError>.Err(e) }
+    falhas += caso("unfinished_contem_r1", match uf { .Ok(v) => v.len() == 1u64 && v[0].id == "r1" && v[0].decisao == "aprovar" && v[0].command_id.len() > 4u64, _ => false })
+
+    // canal desativado com pedido aberto: não reivindica
+    let oi = store.open_request(mut st, "r-inat", "t", 0i64, agora)?
+    let _ = oi
+    let sr = store.sync_channels(mut st, dos_canais("alpha", "beta"))?
+    let _ = sr
+    let ci: Result<store.ClaimResult, store.StoreError> = try { Result<store.ClaimResult, store.StoreError>.Ok(store.claim_request(mut st, "r-inat", "gamma", "aprovar", "ans-inat", agora)?) } catch { e => Result<store.ClaimResult, store.StoreError>.Err(e) }
+    falhas += caso("claim_canal_inativo", match ci { .Ok(v) => v is .ChannelInactive, _ => false })
+    let sr2 = store.sync_channels(mut st, tres())?
+    let _ = sr2
+
+    let f1: Result<store.FinishResult, store.StoreError> = try { Result<store.FinishResult, store.StoreError>.Ok(store.finish_request(mut st, "r1", store.FinishOutcome.Confirmed, agora, Option<str>.None, Option<str>.None, Option<store.NoticeSpec>.None)?) } catch { e => Result<store.FinishResult, store.StoreError>.Err(e) }
+    falhas += caso("finish_confirmado", match f1 { .Ok(v) => v is .Finished, _ => false })
+    let f2: Result<store.FinishResult, store.StoreError> = try { Result<store.FinishResult, store.StoreError>.Ok(store.finish_request(mut st, "r1", store.FinishOutcome.Confirmed, agora, Option<str>.None, Option<str>.None, Option<store.NoticeSpec>.None)?) } catch { e => Result<store.FinishResult, store.StoreError>.Err(e) }
+    falhas += caso("finish_ja_encerrado", match f2 { .Ok(v) => v is .AlreadyFinished, _ => false })
+    let f3: Result<store.FinishResult, store.StoreError> = try { Result<store.FinishResult, store.StoreError>.Ok(store.finish_request(mut st, "nao-existe", store.FinishOutcome.Failed, agora, Option<str>.None, Option<str>.None, Option<store.NoticeSpec>.None)?) } catch { e => Result<store.FinishResult, store.StoreError>.Err(e) }
+    falhas += caso("finish_nao_encontrado", match f3 { .Ok(v) => v is .NotFound, _ => false })
+    let o5 = store.open_request(mut st, "rab", "t", 0i64, agora)?
+    let _ = o5
+    let f4: Result<store.FinishResult, store.StoreError> = try { Result<store.FinishResult, store.StoreError>.Ok(store.finish_request(mut st, "rab", store.FinishOutcome.Confirmed, agora, Option<str>.None, Option<str>.None, Option<store.NoticeSpec>.None)?) } catch { e => Result<store.FinishResult, store.StoreError>.Err(e) }
+    falhas += caso("finish_confirmado_sem_claim", match f4 { .Ok(v) => v is .Invalid, _ => false })
+    let f5: Result<store.FinishResult, store.StoreError> = try { Result<store.FinishResult, store.StoreError>.Ok(store.finish_request(mut st, "rab", store.FinishOutcome.Cancelled, agora, Option<str>.None, Option<str>.None, Option<store.NoticeSpec>.None)?) } catch { e => Result<store.FinishResult, store.StoreError>.Err(e) }
+    falhas += caso("finish_cancelado_sem_claim", match f5 { .Ok(v) => v is .Finished, _ => false })
+    let cab: Result<store.ClaimResult, store.StoreError> = try { Result<store.ClaimResult, store.StoreError>.Ok(store.claim_request(mut st, "rab", "alpha", "aprovar", "ans-rab", agora)?) } catch { e => Result<store.ClaimResult, store.StoreError>.Err(e) }
+    falhas += caso("claim_apos_cancelado", match cab { .Ok(v) => v is .Expired, _ => false })
+
+    // resolvido fora da ponte em pedido aberto
+    let oe = store.open_request(mut st, "r-ext", "t", 0i64, agora)?
+    let _ = oe
+    let fe: Result<store.FinishResult, store.StoreError> = try { Result<store.FinishResult, store.StoreError>.Ok(store.finish_request(mut st, "r-ext", store.FinishOutcome.AlreadyDecided, agora, Option<str>.Some("decline".clone()), Option<str>.Some("external".clone()), Option<store.NoticeSpec>.None)?) } catch { e => Result<store.FinishResult, store.StoreError>.Err(e) }
+    falhas += caso("finish_ja_decidido_aberto_externo", match fe { .Ok(v) => v is .Finished, _ => false })
+    let ce: Result<store.ClaimResult, store.StoreError> = try { Result<store.ClaimResult, store.StoreError>.Ok(store.claim_request(mut st, "r-ext", "beta", "aprovar", "ans-ext", agora)?) } catch { e => Result<store.ClaimResult, store.StoreError>.Err(e) }
+    falhas += caso("claim_externo_ja_decidido", match ce { .Ok(v) => match v { .AlreadyDecided { request_id, canal, decisao_final, origem_final, .. } => request_id == "r-ext" && canal == "" && decisao_final == "decline" && origem_final == "external", _ => false }, _ => false })
+    let fe2: Result<store.FinishResult, store.StoreError> = try { Result<store.FinishResult, store.StoreError>.Ok(store.finish_request(mut st, "r-ext2", store.FinishOutcome.AlreadyDecided, agora, Option<str>.Some("decline".clone()), Option<str>.Some("external".clone()), Option<store.NoticeSpec>.None)?) } catch { e => Result<store.FinishResult, store.StoreError>.Err(e) }
+    let _ = fe2
+    let oe2 = store.open_request(mut st, "r-ext2", "t", 0i64, agora)?
+    let _ = oe2
+    let fe3: Result<store.FinishResult, store.StoreError> = try { Result<store.FinishResult, store.StoreError>.Ok(store.finish_request(mut st, "r-ext2", store.FinishOutcome.AlreadyDecided, agora, Option<str>.None, Option<str>.None, Option<store.NoticeSpec>.None)?) } catch { e => Result<store.FinishResult, store.StoreError>.Err(e) }
+    falhas += caso("finish_ja_decidido_sem_final_invalido", match fe3 { .Ok(v) => v is .Invalid, _ => false })
+
+    // reivindicou accept, T3 mostra decline: guarda intenção e final
+    let oo = store.open_request(mut st, "r-opp", "t", 0i64, agora)?
+    let _ = oo
+    let co = store.claim_request(mut st, "r-opp", "alpha", "accept", "ans-opp", agora)?
+    let _ = co
+    let fo: Result<store.FinishResult, store.StoreError> = try { Result<store.FinishResult, store.StoreError>.Ok(store.finish_request(mut st, "r-opp", store.FinishOutcome.Confirmed, agora, Option<str>.Some("decline".clone()), Option<str>.Some("external".clone()), Option<store.NoticeSpec>.None)?) } catch { e => Result<store.FinishResult, store.StoreError>.Err(e) }
+    falhas += caso("finish_final_diferente", match fo { .Ok(v) => v is .Finished, _ => false })
+
+    // finish com fato/aviso do desfecho na mesma transação
+    let on = store.open_request(mut st, "r-notice", "t", 0i64, agora)?
+    let _ = on
+    let cn = store.claim_request(mut st, "r-notice", "beta", "deny", "ans-notice", agora)?
+    let _ = cn
+    let notice = store.NoticeSpec {
+        fact_id: "f-fin".clone(),
+        fact_type: "resultado".clone(),
+        payloads: dois("alpha", "fin-a", "beta", "fin-b"),
+        stream: Option<str>.Some("res-s".clone()),
+        cursor: Option<str>.Some("res-c".clone()),
+    }
+    let fnr: Result<store.FinishResult, store.StoreError> = try { Result<store.FinishResult, store.StoreError>.Ok(store.finish_request(mut st, "r-notice", store.FinishOutcome.Confirmed, agora, Option<str>.None, Option<str>.None, Option<store.NoticeSpec>.Some(notice))?) } catch { e => Result<store.FinishResult, store.StoreError>.Err(e) }
+    falhas += caso("finish_com_aviso", match fnr { .Ok(v) => v is .Finished, _ => false })
+    let fp: Result<store.FinishResult, store.StoreError> = try { Result<store.FinishResult, store.StoreError>.Ok(store.finish_request(mut st, "r-notice2", store.FinishOutcome.Expired, agora, Option<str>.Some("x".clone()), Option<str>.None, Option<store.NoticeSpec>.None)?) } catch { e => Result<store.FinishResult, store.StoreError>.Err(e) }
+    falhas += caso("finish_final_par_invalido", match fp { .Err(e) => e is .InvalidInput, _ => false })
+
+    let o6 = store.open_request(mut st, "r-retomar", "t-retomar", 0i64, agora)?
+    let _ = o6
+    let cr: Result<store.ClaimResult, store.StoreError> = try { Result<store.ClaimResult, store.StoreError>.Ok(store.claim_request(mut st, "r-retomar", "gamma", "negar", "ans-retomar", agora)?) } catch { e => Result<store.ClaimResult, store.StoreError>.Err(e) }
+    falhas += caso("claim_retomar", match cr { .Ok(v) => match v { .Won { .. } => true, _ => false }, _ => false })
+    falhas
+}
+
+fn casos_refs_tokens(mut st: store.Store) -> u64 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, store.StoreError } {
+    let falhas = 0u64
+    let agora: i64 = 3000i64
+    let o = store.open_request(mut st, "rr", "tr", 0i64, agora)?
+    let _ = o
+    let p1: Result<store.RefPutResult, store.StoreError> = try { Result<store.RefPutResult, store.StoreError>.Ok(store.put_ref(mut st, "alpha", "rr", "codigo-secreto-um", agora + 100i64)?) } catch { e => Result<store.RefPutResult, store.StoreError>.Err(e) }
+    falhas += caso("ref_put", match p1 { .Ok(v) => v is .Stored, _ => false })
+    let p1b: Result<store.RefPutResult, store.StoreError> = try { Result<store.RefPutResult, store.StoreError>.Ok(store.put_ref(mut st, "alpha", "rr", "codigo-secreto-um", agora + 500i64)?) } catch { e => Result<store.RefPutResult, store.StoreError>.Err(e) }
+    falhas += caso("ref_colisao", match p1b { .Ok(v) => v is .Collision, _ => false })
+    let p2: Result<store.RefPutResult, store.StoreError> = try { Result<store.RefPutResult, store.StoreError>.Ok(store.put_ref(mut st, "alpha", "sem-pedido", "codigo-x", agora + 100i64)?) } catch { e => Result<store.RefPutResult, store.StoreError>.Err(e) }
+    falhas += caso("ref_put_pedido_ausente", match p2 { .Ok(v) => v is .RequestNotFound, _ => false })
+    let l1: Result<store.RefLookupResult, store.StoreError> = try { Result<store.RefLookupResult, store.StoreError>.Ok(store.lookup_ref(mut st, "alpha", "codigo-secreto-um", agora)?) } catch { e => Result<store.RefLookupResult, store.StoreError>.Err(e) }
+    falhas += caso("ref_lookup_leitura", match l1 { .Ok(v) => match v { .Found { request_id } => request_id == "rr", _ => false }, _ => false })
+    let l1b: Result<store.RefLookupResult, store.StoreError> = try { Result<store.RefLookupResult, store.StoreError>.Ok(store.lookup_ref(mut st, "alpha", "codigo-secreto-um", agora)?) } catch { e => Result<store.RefLookupResult, store.StoreError>.Err(e) }
+    falhas += caso("ref_lookup_nao_consome", match l1b { .Ok(v) => match v { .Found { request_id } => request_id == "rr", _ => false }, _ => false })
+    let l3: Result<store.RefLookupResult, store.StoreError> = try { Result<store.RefLookupResult, store.StoreError>.Ok(store.lookup_ref(mut st, "beta", "codigo-secreto-um", agora)?) } catch { e => Result<store.RefLookupResult, store.StoreError>.Err(e) }
+    falhas += caso("ref_lookup_outro_canal", match l3 { .Ok(v) => v is .NotFound, _ => false })
+    let p3: Result<store.RefPutResult, store.StoreError> = try { Result<store.RefPutResult, store.StoreError>.Ok(store.put_ref(mut st, "beta", "rr", "codigo-secreto-dois", agora + 10i64)?) } catch { e => Result<store.RefPutResult, store.StoreError>.Err(e) }
+    falhas += caso("ref_put_expirada", match p3 { .Ok(v) => v is .Stored, _ => false })
+    let l4: Result<store.RefLookupResult, store.StoreError> = try { Result<store.RefLookupResult, store.StoreError>.Ok(store.lookup_ref(mut st, "beta", "codigo-secreto-dois", agora + 20i64)?) } catch { e => Result<store.RefLookupResult, store.StoreError>.Err(e) }
+    falhas += caso("ref_lookup_expirado", match l4 { .Ok(v) => v is .Expired, _ => false })
+    let l5: Result<store.RefLookupResult, store.StoreError> = try { Result<store.RefLookupResult, store.StoreError>.Ok(store.lookup_ref(mut st, "alpha", "nao-existe", agora)?) } catch { e => Result<store.RefLookupResult, store.StoreError>.Err(e) }
+    falhas += caso("ref_lookup_ausente", match l5 { .Ok(v) => v is .NotFound, _ => false })
+
+    // claim_by_ref atômico
+    let cb: Result<store.ClaimResult, store.StoreError> = try { Result<store.ClaimResult, store.StoreError>.Ok(store.claim_by_ref(mut st, "alpha", "codigo-secreto-um", "aprovar", "ans-ref", agora)?) } catch { e => Result<store.ClaimResult, store.StoreError>.Err(e) }
+    falhas += caso("claim_by_ref_venceu", match cb { .Ok(v) => match v { .Won { request_id, command_id } => request_id == "rr" && command_id.len() > 4u64, _ => false }, _ => false })
+    let l6: Result<store.RefLookupResult, store.StoreError> = try { Result<store.RefLookupResult, store.StoreError>.Ok(store.lookup_ref(mut st, "alpha", "codigo-secreto-um", agora)?) } catch { e => Result<store.RefLookupResult, store.StoreError>.Err(e) }
+    falhas += caso("ref_usado_apos_claim", match l6 { .Ok(v) => v is .Used, _ => false })
+    let cb2: Result<store.ClaimResult, store.StoreError> = try { Result<store.ClaimResult, store.StoreError>.Ok(store.claim_by_ref(mut st, "alpha", "codigo-secreto-um", "aprovar", "ans-ref", agora)?) } catch { e => Result<store.ClaimResult, store.StoreError>.Err(e) }
+    falhas += caso("claim_by_ref_duplicada_idempotente", match cb2 { .Ok(v) => match v { .DuplicateAnswer { pedido, canal, desfecho, command_id } => pedido == "rr" && canal == "alpha" && desfecho == "vencedor" && command_id is .Some(_), _ => false }, _ => false })
+    let cb3: Result<store.ClaimResult, store.StoreError> = try { Result<store.ClaimResult, store.StoreError>.Ok(store.claim_by_ref(mut st, "alpha", "codigo-secreto-um", "aprovar", "ans-ref2", agora)?) } catch { e => Result<store.ClaimResult, store.StoreError>.Err(e) }
+    falhas += caso("claim_by_ref_usado", match cb3 { .Ok(v) => v is .RefUsed, _ => false })
+    let cb4: Result<store.ClaimResult, store.StoreError> = try { Result<store.ClaimResult, store.StoreError>.Ok(store.claim_by_ref(mut st, "beta", "codigo-secreto-dois", "negar", "ans-ref3", agora + 20i64)?) } catch { e => Result<store.ClaimResult, store.StoreError>.Err(e) }
+    falhas += caso("claim_by_ref_expirado", match cb4 { .Ok(v) => v is .RefExpired, _ => false })
+    let cb5: Result<store.ClaimResult, store.StoreError> = try { Result<store.ClaimResult, store.StoreError>.Ok(store.claim_by_ref(mut st, "alpha", "nao-existe", "aprovar", "ans-ref4", agora)?) } catch { e => Result<store.ClaimResult, store.StoreError>.Err(e) }
+    falhas += caso("claim_by_ref_nao_encontrado", match cb5 { .Ok(v) => v is .RefNotFound, _ => false })
+
+    // ref de canal inativo não é consumida
+    let oi = store.open_request(mut st, "rr-inat", "tr", 0i64, agora)?
+    let _ = oi
+    let pi = store.put_ref(mut st, "gamma", "rr-inat", "codigo-gama", agora + 1000i64)?
+    let _ = pi
+    let sd = store.sync_channels(mut st, dos_canais("alpha", "beta"))?
+    let _ = sd
+    let cbi: Result<store.ClaimResult, store.StoreError> = try { Result<store.ClaimResult, store.StoreError>.Ok(store.claim_by_ref(mut st, "gamma", "codigo-gama", "negar", "ans-gama", agora)?) } catch { e => Result<store.ClaimResult, store.StoreError>.Err(e) }
+    falhas += caso("claim_by_ref_canal_inativo", match cbi { .Ok(v) => v is .ChannelInactive, _ => false })
+    let sr = store.sync_channels(mut st, tres())?
+    let _ = sr
+    let l7: Result<store.RefLookupResult, store.StoreError> = try { Result<store.RefLookupResult, store.StoreError>.Ok(store.lookup_ref(mut st, "gamma", "codigo-gama", agora)?) } catch { e => Result<store.RefLookupResult, store.StoreError>.Err(e) }
+    falhas += caso("ref_intacta_apos_inativo", match l7 { .Ok(v) => match v { .Found { request_id } => request_id == "rr-inat", _ => false }, _ => false })
+    let cbi2: Result<store.ClaimResult, store.StoreError> = try { Result<store.ClaimResult, store.StoreError>.Ok(store.claim_by_ref(mut st, "gamma", "codigo-gama", "negar", "ans-gama2", agora)?) } catch { e => Result<store.ClaimResult, store.StoreError>.Err(e) }
+    falhas += caso("claim_by_ref_apos_reativar", match cbi2 { .Ok(v) => match v { .Won { request_id, .. } => request_id == "rr-inat", _ => false }, _ => false })
+
+    // tokens
+    let t1: Result<store.TokenPutResult, store.StoreError> = try { Result<store.TokenPutResult, store.StoreError>.Ok(store.put_token(mut st, "tok1", "valor-ficticio-um", "leitura", agora - 10i64, 0i64, "sess-1", "issuer-teste", agora)?) } catch { e => Result<store.TokenPutResult, store.StoreError>.Err(e) }
+    falhas += caso("token_criado", match t1 { .Ok(v) => !v.trocado && !v.limpeza_pendente, _ => false })
+    let g1: Result<store.TokenResult, store.StoreError> = try { Result<store.TokenResult, store.StoreError>.Ok(store.get_token(mut st, "tok1", agora)?) } catch { e => Result<store.TokenResult, store.StoreError>.Err(e) }
+    falhas += caso("token_get", match g1 { .Ok(v) => match v { .Found { value, scope, emitido_em, session_id, issuer, .. } => value == "valor-ficticio-um" && scope == "leitura" && emitido_em == agora - 10i64 && session_id == "sess-1" && issuer == "issuer-teste", _ => false }, _ => false })
+    let t2: Result<store.TokenPutResult, store.StoreError> = try { Result<store.TokenPutResult, store.StoreError>.Ok(store.put_token(mut st, "tok1", "valor-ficticio-dois", "operacao", agora - 5i64, 0i64, "sess-2", "issuer-teste", agora)?) } catch { e => Result<store.TokenPutResult, store.StoreError>.Err(e) }
+    falhas += caso("token_trocado", match t2 { .Ok(v) => v.trocado && !v.limpeza_pendente, _ => false })
+    let g2: Result<store.TokenResult, store.StoreError> = try { Result<store.TokenResult, store.StoreError>.Ok(store.get_token(mut st, "tok1", agora)?) } catch { e => Result<store.TokenResult, store.StoreError>.Err(e) }
+    falhas += caso("token_get_novo", match g2 { .Ok(v) => match v { .Found { value, scope, .. } => value == "valor-ficticio-dois" && scope == "operacao", _ => false }, _ => false })
+    let t3: Result<store.TokenPutResult, store.StoreError> = try { Result<store.TokenPutResult, store.StoreError>.Ok(store.put_token(mut st, "tok-exp", "valor-ficticio-tres", "leitura", agora, agora + 10i64, "sess-3", "issuer-teste", agora)?) } catch { e => Result<store.TokenPutResult, store.StoreError>.Err(e) }
+    let _ = t3
+    let g3: Result<store.TokenResult, store.StoreError> = try { Result<store.TokenResult, store.StoreError>.Ok(store.get_token(mut st, "tok-exp", agora + 20i64)?) } catch { e => Result<store.TokenResult, store.StoreError>.Err(e) }
+    falhas += caso("token_expirado_sessao", match g3 { .Ok(v) => match v { .Expired { session_id } => session_id == "sess-3", _ => false }, _ => false })
+    let g4: Result<store.TokenResult, store.StoreError> = try { Result<store.TokenResult, store.StoreError>.Ok(store.get_token(mut st, "nao-existe", agora)?) } catch { e => Result<store.TokenResult, store.StoreError>.Err(e) }
+    falhas += caso("token_ausente", match g4 { .Ok(v) => v is .Missing, _ => false })
+    let d1: Result<store.TokenDeleteResult, store.StoreError> = try { Result<store.TokenDeleteResult, store.StoreError>.Ok(store.delete_token(mut st, "tok1")?) } catch { e => Result<store.TokenDeleteResult, store.StoreError>.Err(e) }
+    falhas += caso("token_apagado", match d1 { .Ok(v) => v.apagado && !v.limpeza_pendente, _ => false })
+    let d2: Result<store.TokenDeleteResult, store.StoreError> = try { Result<store.TokenDeleteResult, store.StoreError>.Ok(store.delete_token(mut st, "tok1")?) } catch { e => Result<store.TokenDeleteResult, store.StoreError>.Err(e) }
+    falhas += caso("token_apagar_ausente", match d2 { .Ok(v) => !v.apagado && !v.limpeza_pendente, _ => false })
+    let g5: Result<store.TokenResult, store.StoreError> = try { Result<store.TokenResult, store.StoreError>.Ok(store.get_token(mut st, "tok1", agora)?) } catch { e => Result<store.TokenResult, store.StoreError>.Err(e) }
+    falhas += caso("token_get_apagado", match g5 { .Ok(v) => v is .Missing, _ => false })
+    let tb: Result<store.TokenPutResult, store.StoreError> = try { Result<store.TokenPutResult, store.StoreError>.Ok(store.put_token(mut st, "tokbad", "x", "leitura", agora, 0i64, "", "", agora)?) } catch { e => Result<store.TokenPutResult, store.StoreError>.Err(e) }
+    falhas += caso("token_issuer_vazio", match tb { .Err(e) => e is .InvalidInput, _ => false })
+    falhas
+}
+
+
+fn casos_inbox_totp(mut st: store.Store) -> u64 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, store.StoreError } {
+    let falhas = 0u64
+    let agora: i64 = 5000i64
+    // inbox_state: ausente -> set -> get; validacoes
+    let ig0 = store.inbox_get(mut st, "alpha")?
+    falhas += caso("inbox_ausente", ig0 is Option.None)
+    store.inbox_set(mut st, "alpha", 5i64, 4i64, "4|2026-12-28T00:00:00.000Z|abc".clone(), agora)?
+    let ig1: Result<Option<store.InboxState>, store.StoreError> = try { Result.Ok(store.inbox_get(mut st, "alpha")?) } catch { e => Result.Err(e) }
+    falhas += caso("inbox_set_get", match ig1 { .Ok(Option.Some(v)) => v.curso == 5i64 && v.ultimo_indice == 4i64 && v.ancora == "4|2026-12-28T00:00:00.000Z|abc" && v.atualizado_em == agora, _ => false })
+    let ib1: Result<(), store.StoreError> = try { store.inbox_set(mut st, "alpha", 5i64, 5i64, "x".clone(), agora)?; Result.Ok(()) } catch { e => Result.Err(e) }
+    falhas += caso("inbox_set_ultimo_igual_curso", match ib1 { .Err(e) => e is .InvalidInput, _ => false })
+    let ib2: Result<(), store.StoreError> = try { store.inbox_set(mut st, "alpha", 5i64, -1i64, "nao-vazio".clone(), agora)?; Result.Ok(()) } catch { e => Result.Err(e) }
+    falhas += caso("inbox_set_ancora_sem_ultimo", match ib2 { .Err(e) => e is .InvalidInput, _ => false })
+    let ib3: Result<(), store.StoreError> = try { store.inbox_set(mut st, "alpha", 0i64, 0i64, "".clone(), agora)?; Result.Ok(()) } catch { e => Result.Err(e) }
+    falhas += caso("inbox_set_curso_zero_ultimo_zero", match ib3 { .Err(e) => e is .InvalidInput, _ => false })
+    let ib4: Result<(), store.StoreError> = try { store.inbox_set(mut st, "delta", 1i64, 0i64, "x".clone(), agora)?; Result.Ok(()) } catch { e => Result.Err(e) }
+    falhas += caso("inbox_canal_desconhecido", match ib4 { .Err(e) => e is .InvalidInput, _ => false })
+    // has_delivered_open_request + ref_for + claim_by_ref_gated
+    let ref_r1: str = store.ref_for("alpha", "inb-req1")
+    falhas += caso("ref_for_formato", ref_r1.starts_with("r_") && ref_r1.len == 10u64)
+    let rf1: Vec<store.ChannelRef> = refs_um("alpha", "inb-code-1", agora + 100000i64)
+    let rrq: Vec<store.ChannelPayload> = um("alpha", "{}")
+    let rec1 = store.record_request(mut st, "inb-f1", "request.opened", rrq, Option<str>.None, Option<str>.None, "inb-req1", "th1", agora + 100000i64, rf1, agora)?
+    falhas += caso("inbox_record_request", rec1 is .New)
+    falhas += caso("inbox_nao_entregue_nao_consulta", !store.has_delivered_open_request(mut st, "alpha", agora)?)
+    let md = store.mark_delivered(mut st, "alpha", "inb-f1", agora + 1i64)?
+    falhas += caso("inbox_mark_delivered", md is .Marked)
+    falhas += caso("inbox_entregue_consulta", store.has_delivered_open_request(mut st, "alpha", agora + 2i64)?)
+    let cg1 = store.claim_by_ref_gated(mut st, "alpha", Option.Some("r_00000000".clone()), "inb-code-1", "accept", "ans-inb-1", agora + 3i64, Option.None, 5i64, 900000i64, 900000i64)?
+    falhas += caso("claim_ref_mismatch", cg1 is .RefMismatch)
+    falhas += caso("claim_ref_mismatch_nao_usa_ref", store.has_delivered_open_request(mut st, "alpha", agora + 4i64)?)
+    let cg2 = store.claim_by_ref_gated(mut st, "alpha", Option.Some(ref_r1.clone()), "inb-code-1", "accept", "ans-inb-1", agora + 5i64, Option.None, 5i64, 900000i64, 900000i64)?
+    falhas += caso("claim_ref_ok_vence", match cg2 { .Won { request_id, .. } => request_id == "inb-req1", _ => false })
+    falhas += caso("claim_ref_usada_nao_consulta", !store.has_delivered_open_request(mut st, "alpha", agora + 6i64)?)
+    let cg3 = store.claim_by_ref_gated(mut st, "alpha", Option.Some(store.ref_for("alpha", "inb-req1")), "inb-code-1", "decline", "ans-inb-2", agora + 7i64, Option.None, 5i64, 900000i64, 900000i64)?
+    falhas += caso("claim_ref_usada", cg3 is .RefUsed)
+    let li1: store.RefLookupInfo = store.lookup_ref_info(mut st, "alpha", "inb-code-1", agora + 8i64)?
+    falhas += caso("lookup_ref_info_usada", match li1 { .Used { request_id } => request_id == "inb-req1", _ => false })
+    let rf2: Vec<store.ChannelRef> = refs_um("alpha", "inb-code-2", agora + 100000i64)
+    let _ = store.record_request(mut st, "inb-f2", "request.opened", um("alpha", "{}"), Option<str>.None, Option<str>.None, "inb-req2", "th2", agora + 100000i64, rf2, agora)?
+    let _ = store.mark_delivered(mut st, "alpha", "inb-f2", agora + 1i64)?
+    let li2: store.RefLookupInfo = store.lookup_ref_info(mut st, "alpha", "inb-code-2", agora + 1000000i64)?
+    falhas += caso("lookup_ref_info_expirada", match li2 { .Expired { request_id } => request_id == "inb-req2", _ => false })
+    // TOTP: estado padrao, falhas, bloqueio, expiracao e claim atomico
+    let ts0 = store.totp_get(mut st, "alpha")?
+    falhas += caso("totp_estado_inicial", ts0.ultimo_passo == -1i64 && ts0.falhas == 0i64 && ts0.bloqueado_ate == 0i64)
+    let tnow: i64 = 1000000i64
+    let f1 = store.totp_fail(mut st, "alpha", tnow, 5i64, 900000i64, 900000i64)?
+    falhas += caso("totp_falha_1", match f1 { .Counted { falhas, bloqueado, .. } => falhas == 1i64 && !bloqueado, _ => false })
+    let f2 = store.totp_fail(mut st, "alpha", tnow + 1i64, 5i64, 900000i64, 900000i64)?
+    let f3 = store.totp_fail(mut st, "alpha", tnow + 2i64, 5i64, 900000i64, 900000i64)?
+    let f4 = store.totp_fail(mut st, "alpha", tnow + 3i64, 5i64, 900000i64, 900000i64)?
+    let f5 = store.totp_fail(mut st, "alpha", tnow + 4i64, 5i64, 900000i64, 900000i64)?
+    let _ = f2; let _ = f3; let _ = f4
+    falhas += caso("totp_falha_5_bloqueia", match f5 { .Counted { falhas, bloqueado, bloqueado_ate } => falhas == 5i64 && bloqueado && bloqueado_ate == tnow + 4i64 + 900000i64, _ => false })
+    let f6 = store.totp_fail(mut st, "alpha", tnow + 5i64, 5i64, 900000i64, 900000i64)?
+    falhas += caso("totp_bloqueado_retorna_locked", match f6 { .Locked { .. } => true, _ => false })
+    // durante bloqueio, claim com passo valido nao vence
+    let exp_far: i64 = 100_000_000_000i64
+    let _ = store.record_request(mut st, "inb-f3", "request.opened", um("alpha", "{}"), Option<str>.None, Option<str>.None, "inb-req3", "th3", exp_far, refs_um("alpha", "inb-code-3", exp_far), agora)?
+    let cg_lock = store.claim_by_ref_gated(mut st, "alpha", Option.Some(store.ref_for("alpha", "inb-req3")), "inb-code-3", "accept", "ans-inb-lock", tnow + 6i64, Option.Some(200i64), 5i64, 900000i64, 900000i64)?
+    falhas += caso("totp_claim_bloqueado", cg_lock is .TotpLocked)
+    // apos o prazo: nova falha comeca contagem do zero
+    let f7 = store.totp_fail(mut st, "alpha", tnow + 4i64 + 900000i64 + 1i64, 5i64, 900000i64, 900000i64)?
+    falhas += caso("totp_desbloqueia_apos_prazo", match f7 { .Counted { falhas, bloqueado, bloqueado_ate } => falhas == 1i64 && !bloqueado && bloqueado_ate == 0i64, _ => false })
+    // claim com passo consome e zera falhas; repetido no mesmo passo recusa e conta falha
+    let cg_t1 = store.claim_by_ref_gated(mut st, "alpha", Option.Some(store.ref_for("alpha", "inb-req3")), "inb-code-3", "accept", "ans-inb-t1", tnow + 900000i64 + 10i64, Option.Some(300i64), 5i64, 900000i64, 900000i64)?
+    falhas += caso("totp_claim_consome_passo", match cg_t1 { .Won { .. } => true, _ => false })
+    let ts_after = store.totp_get(mut st, "alpha")?
+    falhas += caso("totp_estado_apos_sucesso", ts_after.ultimo_passo == 300i64 && ts_after.falhas == 0i64 && ts_after.bloqueado_ate == 0i64)
+    let _ = store.record_request(mut st, "inb-f4", "request.opened", um("alpha", "{}"), Option<str>.None, Option<str>.None, "inb-req4", "th4", exp_far, refs_um("alpha", "inb-code-4", exp_far), agora)?
+    let cg_dup = store.claim_by_ref_gated(mut st, "alpha", Option.Some(store.ref_for("alpha", "inb-req3")), "inb-code-3", "accept", "ans-inb-t1", tnow + 900000i64 + 11i64, Option.Some(300i64), 5i64, 900000i64, 900000i64)?
+    falhas += caso("totp_duplicada_nao_conta_falha", match cg_dup { .DuplicateAnswer { .. } => true, _ => false })
+    let ts_dup = store.totp_get(mut st, "alpha")?
+    falhas += caso("totp_dup_estado_intacto", ts_dup.falhas == 0i64)
+    let cg_reuse = store.claim_by_ref_gated(mut st, "alpha", Option.Some(store.ref_for("alpha", "inb-req4")), "inb-code-4", "accept", "ans-inb-t2", tnow + 900000i64 + 12i64, Option.Some(300i64), 5i64, 900000i64, 900000i64)?
+    falhas += caso("totp_passo_repetido_recusa", cg_reuse is .TotpReused)
+    let ts_reuse = store.totp_get(mut st, "alpha")?
+    falhas += caso("totp_reuso_conta_falha", ts_reuse.falhas == 1i64 && ts_reuse.ultimo_passo == 300i64)
+    let cg_next = store.claim_by_ref_gated(mut st, "alpha", Option.Some(store.ref_for("alpha", "inb-req4")), "inb-code-4", "accept", "ans-inb-t3", tnow + 900000i64 + 13i64, Option.Some(301i64), 5i64, 900000i64, 900000i64)?
+    falhas += caso("totp_passo_novo_vence", match cg_next { .Won { .. } => true, _ => false })
+    let ts_next = store.totp_get(mut st, "alpha")?
+    falhas += caso("totp_novo_sucesso_zera_falhas", ts_next.ultimo_passo == 301i64 && ts_next.falhas == 0i64)
+    falhas
+}
+
+fn casos_limpeza(mut st: store.Store) -> u64 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, store.StoreError } {
+    let falhas = 0u64
+    let corte: i64 = 200000i64
+    let recente: i64 = 300000i64
+    let r1 = store.record_event(mut st, "f-old", "ev", dois("alpha", "p-old", "beta", "q-old"), Option<str>.None, Option<str>.None, 100i64)?
+    let _ = r1
+    let m1 = store.mark_delivered(mut st, "alpha", "f-old", 200i64)?
+    let m2 = store.mark_delivered(mut st, "beta", "f-old", 200i64)?
+    let _ = m1
+    let _ = m2
+    let r2 = store.record_event(mut st, "f-old-pend", "ev", um("alpha", "p-pend"), Option<str>.None, Option<str>.None, 100i64)?
+    let _ = r2
+    let r3 = store.record_event(mut st, "f-new", "ev", dois("alpha", "p-new", "beta", "q-new"), Option<str>.None, Option<str>.None, recente)?
+    let _ = r3
+    let m3 = store.mark_delivered(mut st, "alpha", "f-new", recente + 1i64)?
+    let m4 = store.mark_delivered(mut st, "beta", "f-new", recente + 1i64)?
+    let _ = m3
+    let _ = m4
+    // aviso pendente de canal desativado continua guardado
+    let r4 = store.record_event(mut st, "f-inat-pend", "ev", um("gamma", "p-gama"), Option<str>.None, Option<str>.None, 100i64)?
+    let _ = r4
+    let sd = store.sync_channels(mut st, dos_canais("alpha", "beta"))?
+    let _ = sd
+    let o1 = store.open_request(mut st, "req-old", "t", 0i64, 100i64)?
+    let _ = o1
+    let c1 = store.claim_request(mut st, "req-old", "alpha", "aprovar", "ans-old-1", 100i64)?
+    let _ = c1
+    let f1 = store.finish_request(mut st, "req-old", store.FinishOutcome.Confirmed, 200i64, Option<str>.None, Option<str>.None, Option<store.NoticeSpec>.None)?
+    let _ = f1
+    let o2 = store.open_request(mut st, "req-old2", "t", 0i64, 100i64)?
+    let _ = o2
+    let f2 = store.finish_request(mut st, "req-old2", store.FinishOutcome.Cancelled, 200i64, Option<str>.None, Option<str>.None, Option<store.NoticeSpec>.None)?
+    let _ = f2
+    let o3 = store.open_request(mut st, "req-aberto-old", "t", 0i64, 100i64)?
+    let _ = o3
+    let o4 = store.open_request(mut st, "req-reiv-old", "t", 0i64, 100i64)?
+    let _ = o4
+    let c4 = store.claim_request(mut st, "req-reiv-old", "beta", "negar", "ans-old-reiv", 100i64)?
+    let _ = c4
+    let sem_fila: Vec<store.ChannelPayload> = Vec.new()
+    let _ = store.record_event(mut st, "bridge.baseline", "bridge.baseline", sem_fila, Option<str>.None, Option<str>.None, 1i64)?
+    let o5 = store.open_request(mut st, "req-new", "t", 0i64, recente)?
+    let _ = o5
+    let c5 = store.claim_request(mut st, "req-new", "alpha", "aprovar", "ans-new", recente)?
+    let _ = c5
+    let f5 = store.finish_request(mut st, "req-new", store.FinishOutcome.Confirmed, recente + 1i64, Option<str>.None, Option<str>.None, Option<store.NoticeSpec>.None)?
+    let _ = f5
+
+    let lim: Result<store.CleanupResult, store.StoreError> = try { Result<store.CleanupResult, store.StoreError>.Ok(store.cleanup(mut st, store.DIAS_30_MS + corte)?) } catch { e => Result<store.CleanupResult, store.StoreError>.Err(e) }
+    falhas += caso("cleanup_contas", match lim { .Ok(v) => v.facts == 1i64 && v.notices == 2i64 && v.requests == 2i64, _ => false })
+    let ft_base = store.fact_time(mut st, "bridge.baseline")?
+    falhas += caso("cleanup_estado_da_ponte_fica", match ft_base { .Some(ms) => ms == 1i64, .None => false })
+    let r4d = store.next_delivery(mut st, "alpha", store.DIAS_30_MS + corte + 100000i64)?
+    falhas += caso("cleanup_pendente_fica", match r4d { .Item { fact_id, .. } => fact_id == "f-old-pend", _ => false })
+    let uf = store.unfinished_requests(mut st)?
+    falhas += caso("cleanup_reivindicado_fica", uf.len() == 1u64 && uf[0].id == "req-reiv-old")
+    let sr = store.sync_channels(mut st, tres())?
+    let _ = sr
+    let rg = store.next_delivery(mut st, "gamma", store.DIAS_30_MS + corte + 100000i64)?
+    falhas += caso("cleanup_inativo_pendente_fica", match rg { .Item { fact_id, .. } => fact_id == "f-inat-pend", _ => false })
+    falhas
+}
+
+fn cmd_casos(dbp: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError, store.StoreError } {
+    let st = match criar_teste(dbp) {
+        .Ok(s) => s,
+        .Err(e) => { out("${tag_erro(e)}\n")?; return 1u8 },
+    }
+    defer store.close_store(move st)
+    let falhas = 0u64
+    falhas += casos_eventos(mut st)?
+    falhas += casos_record_request(mut st)?
+    falhas += casos_pedidos(mut st)?
+    falhas += casos_refs_tokens(mut st)?
+    out("CASOS falhas=$falhas\n")?;
+    if falhas == 0u64 { 0u8 } else { 1u8 }
+}
+
+fn cmd_inbott(dbp: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError, store.StoreError } {
+    let st = match criar_teste(dbp) {
+        .Ok(s) => s,
+        .Err(e) => { out("${tag_erro(e)}\n")?; return 1u8 },
+    }
+    defer store.close_store(move st)
+    let sr = store.sync_channels(mut st, tres())?
+    let _ = sr
+    let falhas: u64 = casos_inbox_totp(mut st)?
+    out("INBOTT falhas=$falhas\n")?;
+    if falhas == 0u64 { 0u8 } else { 1u8 }
+}
+
+fn cmd_limpeza(dbp: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError, store.StoreError } {
+    let st = match criar_teste(dbp) {
+        .Ok(s) => s,
+        .Err(e) => { out("${tag_erro(e)}\n")?; return 1u8 },
+    }
+    defer store.close_store(move st)
+    let sr = store.sync_channels(mut st, tres())?
+    let _ = sr
+    let falhas: u64 = casos_limpeza(mut st)?
+    out("LIMPEZA falhas=$falhas\n")?;
+    if falhas == 0u64 { 0u8 } else { 1u8 }
+}
+
+fn cmd_retomar(dbp: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError, store.StoreError } {
+    let st = match abrir_teste(dbp) {
+        .Ok(s) => s,
+        .Err(e) => { out("${tag_erro(e)}\n")?; return 1u8 },
+    }
+    defer store.close_store(move st)
+    let uf: Vec<store.UnfinishedRequest> = store.unfinished_requests(mut st)?
+    out("RETOMAR n=${uf.len()}\n")?;
+    let i = 0u64
+    while i < uf.len() {
+        out("RETOMAR_ITEM pedido=${uf[i].id} canal=${uf[i].canal} decisao=${uf[i].decisao} command_id=${uf[i].command_id}\n")?;
+        i += 1u64
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// escrita de arquivos de controle e espera
+// ---------------------------------------------------------------------------
+
+fn escrever_arquivo(path: str, texto: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let b: Vec<u8> = std.bytes.of_str(texto)
+    std.sys.Fs.write_all(fd, b.view_of())?
+}
+
+fn escrever_fd(fd: std.os.Fd, texto: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b: Vec<u8> = std.bytes.of_str(texto)
+    std.sys.Fs.write_all(fd, b.view_of())?
+}
+
+fn esperar_arquivo(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let i = 0u64
+    while i < 30000u64 {
+        let ex: Result<bool, std.sys.IoError> = try { Result<bool, std.sys.IoError>.Ok(std.sys.Fs.exists(path)?) } catch { e => Result<bool, std.sys.IoError>.Err(e) }
+        match ex {
+            .Ok(v) => if v { return true },
+            .Err(_) => (),
+        }
+        std.time.sleep(std.time.millis(1i64))
+        i += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// queda injetada / trap
+// ---------------------------------------------------------------------------
+
+fn exec_crash(mut st: store.Store, op: str, i: u64, now: i64, hook: (u32) -> ()) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, store.StoreError } {
+    if op == "record_event" {
+        let fid: str = "f-$i"
+        let stn: str = "s-$i"
+        let cur: str = "c-$i"
+        let pm: str = "pm-$i"
+        let pg: str = "pg-$i"
+        let r = store.teste_record_event(mut st, fid, "ev", dois("alpha", pm, "beta", pg), Option<str>.Some(stn), Option<str>.Some(cur), now, hook)?
+        let _ = r
+    } else if op == "record_request" {
+        let fid: str = "rf-$i"
+        let rid: str = "rr-$i"
+        let th: str = "rt-$i"
+        let stn: str = "rs-$i"
+        let cur: str = "rc-$i"
+        let r = store.teste_record_request(mut st, fid, "ev", dois("alpha", "pm-$i", "beta", "pg-$i"), Option<str>.Some(stn), Option<str>.Some(cur), rid, th, 0i64, refs_dois("alpha", "rfa-$i", "beta", "rfb-$i", now + 100000i64), now, hook)?
+        let _ = r
+    } else if op == "claim_request" {
+        let rid: str = "r-$i"
+        let th: str = "t-$i"
+        let o = store.open_request(mut st, rid, th, 0i64, now)?
+        let _ = o
+        let canal: str = if (i % 2u64) == 0u64 { "alpha" } else { "beta" }
+        let dec: str = if (i % 2u64) == 0u64 { "aprovar" } else { "negar" }
+        let ans: str = "a-$i"
+        let r = store.teste_claim_request(mut st, rid, canal, dec, ans, now, hook)?
+        let _ = r
+    } else if op == "claim_by_ref" {
+        let rid: str = "rb-$i"
+        let th: str = "tb-$i"
+        let o = store.open_request(mut st, rid, th, 0i64, now)?
+        let _ = o
+        let code: str = "cb-$i"
+        let p = store.put_ref(mut st, "alpha", rid, code, now + 100000i64)?
+        let _ = p
+        let ans: str = "ab-$i"
+        let r = store.teste_claim_by_ref(mut st, "alpha", code, "aprovar", ans, now, hook)?
+        let _ = r
+    } else if op == "finish_request" {
+        let rid: str = "r-$i"
+        let th: str = "t-$i"
+        let o = store.open_request(mut st, rid, th, 0i64, now)?
+        let _ = o
+        let ans: str = "af-$i"
+        let c = store.claim_request(mut st, rid, "beta", "negar", ans, now)?
+        let _ = c
+        let nf: str = "fn-$i"
+        let ns: str = "fs-$i"
+        let nc: str = "fc-$i"
+        let notice = store.NoticeSpec {
+            fact_id: nf,
+            fact_type: "resultado".clone(),
+            payloads: dois("alpha", "fm-$i", "beta", "fg-$i"),
+            stream: Option<str>.Some(ns),
+            cursor: Option<str>.Some(nc),
+        }
+        let r = store.teste_finish_request(mut st, rid, store.FinishOutcome.Confirmed, now, Option<str>.None, Option<str>.None, Option<store.NoticeSpec>.Some(notice), hook)?
+        let _ = r
+    } else if op == "mark_delivered" {
+        let fid: str = "fd-$i"
+        let r0 = store.record_event(mut st, fid, "ev", dois("alpha", "pm-$i", "beta", "pg-$i"), Option<str>.None, Option<str>.None, now)?
+        let _ = r0
+        let r = store.teste_mark_delivered(mut st, "alpha", fid, now, hook)?
+        let _ = r
+    } else if op == "mark_failed" {
+        let fid: str = "ff-$i"
+        let r0 = store.record_event(mut st, fid, "ev", dois("alpha", "pm-$i", "beta", "pg-$i"), Option<str>.None, Option<str>.None, now)?
+        let _ = r0
+        let r = store.teste_mark_failed(mut st, "alpha", fid, now + 1000i64, hook)?
+        let _ = r
+    } else if op == "put_token" {
+        let tn: str = "tk-$i"
+        let tv: str = "vl-$i"
+        let ss: str = "ss-$i"
+        let r = store.teste_put_token(mut st, tn, tv, "teste", now - 1i64, 0i64, ss, "issuer-teste", now, hook, false)?
+        let _ = r
+    } else if op == "sync_channels" {
+        let ini = store.sync_channels(mut st, dos_canais("alpha", "beta"))?
+        let _ = ini
+        let alvo = dos_canais("alpha", "gamma")
+        let r = store.teste_sync_channels(mut st, alvo, hook)?
+        let _ = r
+    } else if op == "cleanup" {
+        if i == 0u64 {
+            let rp = store.record_event(mut st, "prot-pend", "ev", um("alpha", "prot-p"), Option<str>.None, Option<str>.None, 0i64)?
+            let _ = rp
+            let op1 = store.open_request(mut st, "prot-aberto", "t", 0i64, 0i64)?
+            let _ = op1
+            let op2 = store.open_request(mut st, "prot-reiv", "t", 0i64, 0i64)?
+            let _ = op2
+            let cp = store.claim_request(mut st, "prot-reiv", "alpha", "aprovar", "ans-prot", 0i64)?
+            let _ = cp
+        }
+        let fc: str = "fc-$i"
+        let r0 = store.record_event(mut st, fc, "ev", dois("alpha", "m-$i", "beta", "g-$i"), Option<str>.None, Option<str>.None, 0i64)?
+        let _ = r0
+        let d1 = store.mark_delivered(mut st, "alpha", fc, 1i64)?
+        let d2 = store.mark_delivered(mut st, "beta", fc, 1i64)?
+        let _ = d1
+        let _ = d2
+        let rc: str = "rc-$i"
+        let o = store.open_request(mut st, rc, "t", 0i64, 0i64)?
+        let _ = o
+        let f = store.finish_request(mut st, rc, store.FinishOutcome.Cancelled, 1i64, Option<str>.None, Option<str>.None, Option<store.NoticeSpec>.None)?
+        let _ = f
+        let r = store.teste_cleanup(mut st, store.DIAS_30_MS + 10i64, hook)?
+        let _ = r
+    }
+    out("CRASH_RETORNOU op=$op i=$i\n")?;
+    0u8
+}
+
+fn cmd_crash(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError, store.StoreError } {
+    let dbp: str = args[1].clone()
+    let op: str = args[2].clone()
+    let modo: str = args[3].clone()
+    let i: u64 = std.num.parse_u64(args[4].clone()) ?? 0u64
+    let now: i64 = std.num.parse_i64(args[5].clone()) ?? 0i64
+    let st = match abrir_teste(dbp) {
+        .Ok(s) => s,
+        .Err(e) => { out("${tag_erro(e)}\n")?; return 1u8 },
+    }
+    defer store.close_store(move st)
+    let alvo: u32 = if modo == "depois" { 2u32 } else { 1u32 }
+    if modo == "trap" {
+        let idx: u64 = 99u64
+        return exec_crash(mut st, op, i, now, { p: u32 =>
+            if p == alvo {
+                let xs: [u64; 2] = [1u64, 2u64]
+                let _ = xs[idx]
+                ()
+            }
+        })?
+    } else {
+        return exec_crash(mut st, op, i, now, { p: u32 =>
+            if p == alvo {
+                morrer()
+            }
+        })?
+    }
+}
+
+fn cmd_crash_create(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError, store.StoreError } {
+    let dbp: str = args[1].clone()
+    let alvo: u32 = (std.num.parse_u64(args[2].clone()) ?? 1u64).to_u32()
+    let st = provide { store.UmaskSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+        let r: Result<store.Store, store.StoreError> = try {
+            Result<store.Store, store.StoreError>.Ok(store.teste_create_store(dbp, { p: u32 =>
+                if p == alvo {
+                    morrer()
+                }
+            })?)
+        } catch { e => Result<store.Store, store.StoreError>.Err(e) }
+        r
+    }
+    match st {
+        .Ok(s) => { store.close_store(move s); out("OK\n")?; 0u8 },
+        .Err(e) => { out("${tag_erro(e)}\n")?; 1u8 },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// disputa, permissões, tokens, full, benchmark e WAL
+// ---------------------------------------------------------------------------
+
+fn cmd_semear(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError, store.StoreError } {
+    let dbp: str = args[1].clone()
+    let n: u64 = std.num.parse_u64(args[2].clone()) ?? 0u64
+    let st = match abrir_teste(dbp) {
+        .Ok(s) => s,
+        .Err(e) => { out("${tag_erro(e)}\n")?; return 1u8 },
+    }
+    defer store.close_store(move st)
+    let i = 1u64
+    while i <= n {
+        let rid: str = "p$i"
+        let th: str = "th$i"
+        let r = store.open_request(mut st, rid, th, 0i64, 1000i64)?
+        let _ = r
+        i += 1u64
+    }
+    out("SEMEADO n=$n\n")?;
+    0u8
+}
+
+fn cmd_semear_ref(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError, store.StoreError } {
+    let dbp: str = args[1].clone()
+    let n: u64 = std.num.parse_u64(args[2].clone()) ?? 0u64
+    let st = match abrir_teste(dbp) {
+        .Ok(s) => s,
+        .Err(e) => { out("${tag_erro(e)}\n")?; return 1u8 },
+    }
+    defer store.close_store(move st)
+    let i = 1u64
+    while i <= n {
+        let fid: str = "srf-$i"
+        let rid: str = "p$i"
+        let th: str = "th$i"
+        let cod_a: str = "c-alpha-$i"
+        let cod_b: str = "c-beta-$i"
+        let cod_g: str = "c-gamma-$i"
+        let vazio: Vec<store.ChannelPayload> = Vec.new()
+        let r = store.record_request(mut st, fid, "ev", vazio, Option<str>.None, Option<str>.None, rid, th, 0i64, refs_tres(cod_a, cod_b, cod_g, 100000000i64), 1000i64)?
+        let _ = r
+        i += 1u64
+    }
+    out("SEMEADO_REF n=$n\n")?;
+    0u8
+}
+
+fn cmd_disputar(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError, store.StoreError } {
+    let dbp: str = args[1].clone()
+    let canal: str = args[2].clone()
+    let dec: str = args[3].clone()
+    let n: u64 = std.num.parse_u64(args[4].clone()) ?? 0u64
+    let logp: str = args[5].clone()
+    let bar: str = args[6].clone()
+    let modo: str = if args.len() > 7u64 { args[7].clone() } else { "pedido".clone() }
+    let st = match abrir_teste(dbp) {
+        .Ok(s) => s,
+        .Err(e) => { out("${tag_erro(e)}\n")?; return 1u8 },
+    }
+    defer store.close_store(move st)
+    out("PRONTO canal=$canal\n")?;
+    if !esperar_arquivo(bar) { out("ERRO_BARREIRA\n")?; return 1u8 }
+    let fd: std.os.Fd = std.sys.Fs.open(logp, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let wins = 0u64
+    let loses = 0u64
+    let ocupado: u64 = 0u64
+    let k = 0u64
+    while k < n {
+        let i: u64 = if canal == "alpha" {
+            k + 1u64
+        } else if canal == "beta" {
+            n - k
+        } else {
+            ((k * 7u64) % n) + 1u64
+        }
+        let rid: str = "p$i"
+        let ans: str = "a-$canal-$i"
+        let rr: Result<store.ClaimResult, store.StoreError> = try {
+            if modo == "ref" {
+                let cod: str = "c-$canal-$i"
+                Result<store.ClaimResult, store.StoreError>.Ok(store.claim_by_ref(mut st, canal.clone(), cod, dec.clone(), ans, 1000i64)?)
+            } else {
+                Result<store.ClaimResult, store.StoreError>.Ok(store.claim_request(mut st, rid, canal.clone(), dec.clone(), ans, 1000i64)?)
+            }
+        } catch { e => Result<store.ClaimResult, store.StoreError>.Err(e) }
+        let r: store.ClaimResult = match move rr {
+            .Ok(v) => v,
+            .Err(e) => {
+                // Tres programas em laco fechado podem deixar um deles sem a vez alem do limite do
+                // store. Busy quer dizer "nada gravado": quem chama repete a mesma resposta.
+                if e is .Busy && ocupado < 50u64 { ocupado += 1u64; continue }
+                out("DISPUTA_ERRO canal=$canal k=$k ${tag_erro(e)}\n")?
+                return 1u8
+            },
+        }
+        match r {
+            .Won { request_id, command_id } => {
+                let _ = request_id
+                wins += 1u64
+                escrever_fd(fd, "WIN $i $canal $dec $command_id\n")?
+            },
+            .AlreadyDecided { canal: wc, decisao: wd, .. } => {
+                loses += 1u64
+                escrever_fd(fd, "LOSE $i $canal $wc $wd\n")?
+            },
+            .DuplicateAnswer { .. } => { escrever_fd(fd, "DUP $i $canal\n")? },
+            .NotFound => { escrever_fd(fd, "NOTFOUND $i $canal\n")? },
+            .Expired => { escrever_fd(fd, "EXPIRED $i $canal\n")? },
+            .RefNotFound => { escrever_fd(fd, "REFNOTFOUND $i $canal\n")? },
+            .RefUsed => { escrever_fd(fd, "REFUSED $i $canal\n")? },
+            .RefExpired => { escrever_fd(fd, "REFEXPIRED $i $canal\n")? },
+            .ChannelInactive => { escrever_fd(fd, "INATIVO $i $canal\n")? },
+            .UnknownChannel => { escrever_fd(fd, "DESCONHECIDO $i $canal\n")? },
+            .RefMismatch => { escrever_fd(fd, "REF_MISMATCH $i $canal\n")? },
+            .TotpLocked => { escrever_fd(fd, "TOTP_LOCKED $i $canal\n")? },
+            .TotpReused => { escrever_fd(fd, "TOTP_REUSED $i $canal\n")? },
+        }
+        k += 1u64
+    }
+    out("DISPUTA_DONE canal=$canal wins=$wins loses=$loses ocupado=$ocupado\n")?;
+    0u8
+}
+
+fn cmd_manter(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError, store.StoreError } {
+    let dbp: str = args[1].clone()
+    let ready: str = args[2].clone()
+    let fid: str = args[3].clone()
+    let existia: bool = std.sys.Fs.exists(dbp) ?? false
+    let st = if existia {
+        match abrir_teste(dbp) { .Ok(s) => s, .Err(e) => { out("${tag_erro(e)}\n")?; return 1u8 } }
+    } else {
+        match criar_teste(dbp) {
+            .Ok(s) => {
+                let sc: Result<store.SyncChannelsResult, store.StoreError> = try { Result<store.SyncChannelsResult, store.StoreError>.Ok(store.sync_channels(mut s, tres())?) } catch { e => Result<store.SyncChannelsResult, store.StoreError>.Err(e) }
+                match sc {
+                    .Ok(_) => s,
+                    .Err(e) => { store.close_store(move s); out("${tag_erro(e)}\n")?; return 1u8 },
+                }
+            },
+            .Err(e) => { out("${tag_erro(e)}\n")?; return 1u8 },
+        }
+    }
+    defer store.close_store(move st)
+    let r = store.record_event(mut st, fid, "ev", um("alpha", "p"), Option<str>.None, Option<str>.None, 1000i64)?
+    let _ = r
+    escrever_arquivo(ready, "READY\n")?
+    out("MANTER_ABERTO\n")?;
+    std.time.sleep(std.time.millis(15000i64))
+    0u8
+}
+
+fn cmd_token_bruto(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError, store.StoreError } {
+    let dbp: str = args[1].clone()
+    let dir: str = args[2].clone()
+    let velho: str = "TOKEN_FICTICIO_VELHO_A1B2C3D4E5F6"
+    let novo: str = "TOKEN_FICTICIO_NOVO_0F9E8D7C6B5A"
+    let st = match abrir_teste(dbp) { .Ok(s) => s, .Err(e) => { out("${tag_erro(e)}\n")?; return 1u8 } }
+    defer store.close_store(move st)
+    let p1 = store.put_token(mut st, "tok", velho, "leitura", 999i64, 0i64, "sess-1", "issuer-teste", 1000i64)?
+    let _ = p1
+    escrever_arquivo("$dir/fase1", "1")?
+    if !esperar_arquivo("$dir/ack1") { out("ERRO_ACK1\n")?; return 1u8 }
+    let p2 = store.put_token(mut st, "tok", novo, "operacao", 1999i64, 0i64, "sess-2", "issuer-teste", 2000i64)?
+    let _ = p2
+    let g2 = store.get_token(mut st, "tok", 2500i64)?
+    let ok2 = match g2 { .Found { value, .. } => value == novo, _ => false }
+    escrever_arquivo("$dir/fase2", "2")?
+    if !esperar_arquivo("$dir/ack2") { out("ERRO_ACK2\n")?; return 1u8 }
+    let apagou = store.delete_token(mut st, "tok")?
+    let g3 = store.get_token(mut st, "tok", 3500i64)?
+    let ok3 = (g3 is .Missing) && apagou.apagado && !apagou.limpeza_pendente
+    escrever_arquivo("$dir/fase3", "3")?
+    if !esperar_arquivo("$dir/ack3") { out("ERRO_ACK3\n")?; return 1u8 }
+    out("TOKEN_BRUTO trocado_ok=$ok2 apagado_ok=$ok3\n")?;
+    0u8
+}
+
+// modo: falha_open | falha_api | falha_apaga | kill_troca | kill_apaga
+fn cmd_token_manut(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError, store.StoreError } {
+    let dbp: str = args[1].clone()
+    let modo: str = args[2].clone()
+    let velho: str = "TOKEN_MANUT_VELHO_112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899"
+    let novo: str = "TOKEN_MANUT_NOVO_778899"
+    let st = match abrir_teste(dbp) { .Ok(s) => s, .Err(e) => { out("${tag_erro(e)}\n")?; return 1u8 } }
+    defer store.close_store(move st)
+    let p1 = store.put_token(mut st, "tok", velho, "leitura", 1000i64, 0i64, "sess-velha", "issuer-teste", 1000i64)?
+    let _ = p1
+    if modo == "falha_troca" || modo == "falha_api" || modo == "kill_troca" {
+        if modo == "kill_troca" {
+            let r = store.teste_put_token(mut st, "tok", novo, "operacao", 2000i64, 0i64, "sess-nova", "issuer-teste", 2000i64, { p: u32 =>
+                if p == 2u32 {
+                    morrer()
+                }
+            }, false)?
+            let _ = r
+        } else {
+            let falhar = modo == "falha_troca" || modo == "falha_api"
+            let r = store.teste_put_token(mut st, "tok", novo, "operacao", 2000i64, 0i64, "sess-nova", "issuer-teste", 2000i64, { _p: u32 => () }, falhar)?
+            let g = store.get_token(mut st, "tok", 2500i64)?
+            let ok_novo = match g { .Found { value, .. } => value == novo, _ => false }
+            let tend = r.trocado && r.limpeza_pendente && ok_novo
+            if modo == "falha_api" {
+                let pend = store.manutencao_pendente(mut st)?
+                let g2 = store.get_token(mut st, "tok", 2500i64)?
+                let ok2 = match g2 { .Found { value, .. } => value == novo, _ => false }
+                out("TOKEN_MANUT modo=falha_api pendente_ok=$pend ok=$tend novo_ok=$ok2\n")?;
+                return if tend && pend && ok2 { 0u8 } else { 1u8 }
+            }
+            out("TOKEN_MANUT modo=$modo pendente_ok=${r.limpeza_pendente} ok=$tend\n")?;
+            return if tend { 0u8 } else { 1u8 }
+        }
+    } else if modo == "falha_apaga" || modo == "kill_apaga" {
+        if modo == "kill_apaga" {
+            let r = store.teste_delete_token(mut st, "tok", { p: u32 =>
+                if p == 2u32 {
+                    morrer()
+                }
+            }, false)?
+            let _ = r
+        } else {
+            let r = store.teste_delete_token(mut st, "tok", { _p: u32 => () }, true)?
+            let g = store.get_token(mut st, "tok", 2500i64)?
+            let ok = r.apagado && r.limpeza_pendente && (g is .Missing)
+            out("TOKEN_MANUT modo=falha_apaga pendente_ok=${r.limpeza_pendente} ok=$ok\n")?;
+            return if ok { 0u8 } else { 1u8 }
+        }
+    }
+    out("TOKEN_MANUT_FIM modo=$modo\n")?;
+    0u8
+}
+
+fn cmd_token_ver(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError, store.StoreError } {
+    let dbp: str = args[1].clone()
+    let nome: str = args[2].clone()
+    let esperado: str = args[3].clone()
+    let agora: i64 = std.num.parse_i64(args[4].clone()) ?? 0i64
+    let st = match abrir_teste(dbp) { .Ok(s) => s, .Err(e) => { out("${tag_erro(e)}\n")?; return 1u8 } }
+    defer store.close_store(move st)
+    let r = store.get_token(mut st, nome, agora)?
+    match r {
+        .Found { value, .. } => {
+            if value == esperado { out("TOKEN_VER FOUND_OK\n")?; 0u8 } else { out("TOKEN_VER FOUND_DIF\n")?; 1u8 }
+        },
+        .Expired { .. } => { out("TOKEN_VER EXPIRED\n")?; 1u8 },
+        .Missing => {
+            if esperado == "__AUSENTE__" { out("TOKEN_VER MISSING_OK\n")?; 0u8 } else { out("TOKEN_VER MISSING\n")?; 1u8 }
+        },
+    }
+}
+
+fn cmd_reabertura(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError, store.StoreError } {
+    let dbp: str = args[1].clone()
+    let st = match abrir_teste(dbp.clone()) { .Ok(s) => s, .Err(e) => { out("${tag_erro(e)}\n")?; return 1u8 } }
+    defer store.close_store(move st)
+    let a = store.record_event(mut st, "reab-antes", "ev", um("alpha", "a"), Option<str>.None, Option<str>.None, 1000i64)?
+    let ok0 = a is .New
+    store.teste_soltar_conexao(mut st)
+    let b = store.record_event(mut st, "reab-1", "ev", um("alpha", "b"), Option<str>.None, Option<str>.None, 1001i64)?
+    let ok1 = b is .New
+    store.teste_soltar_conexao(mut st)
+    let off: str = "${dbp}.off"
+    mover_se_existe(dbp, off)
+    let mkd: bool = try { std.sys.Fs.make_dir_all(dbp)?; true } catch { e => false }
+    let rf: Result<store.RecordResult, store.StoreError> = try {
+        Result<store.RecordResult, store.StoreError>.Ok(store.record_event(mut st, "reab-falha", "ev", um("alpha", "x"), Option<str>.None, Option<str>.None, 1002i64)?)
+    } catch { e => Result<store.RecordResult, store.StoreError>.Err(e) }
+    let ok2 = match rf { .Err(_) => true, .Ok(_) => false }
+    let rmok: bool = try { std.sys.Fs.remove_tree(dbp)?; true } catch { e => false }
+    let rnok: bool = try { std.sys.Fs.rename(off, dbp)?; true } catch { e => false }
+    let c = store.record_event(mut st, "reab-depois", "ev", um("alpha", "c"), Option<str>.None, Option<str>.None, 1003i64)?
+    let ok3 = c is .New
+    let ok = ok0 && ok1 && ok2 && ok3 && mkd && rmok && rnok
+    out("REABERTURA antes=$ok0 apos_soltar=$ok1 falha_esperada=$ok2 retomou=$ok3 mkd=$mkd rm=$rmok rn=$rnok ok=$ok\n")?;
+    if ok { 0u8 } else { 1u8 }
+}
+
+fn cmd_inativo(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError, store.StoreError } {
+    let dbp: str = args[1].clone()
+    let st = match abrir_teste(dbp) { .Ok(s) => s, .Err(e) => { out("${tag_erro(e)}\n")?; return 1u8 } }
+    defer store.close_store(move st)
+    let r1 = store.record_event(mut st, "ig1", "ev", dois("alpha", "pa", "gamma", "pg"), Option<str>.None, Option<str>.None, 1000i64)?
+    let o1 = store.open_request(mut st, "req-g", "tg", 0i64, 1000i64)?
+    let o2 = store.open_request(mut st, "req-g2", "tg2", 0i64, 1000i64)?
+    let pr = store.put_ref(mut st, "gamma", "req-g2", "cg", 100000i64)?
+    let sd = store.sync_channels(mut st, dos_canais("alpha", "beta"))?
+    let r2 = store.record_event(mut st, "ig2", "ev", um("gamma", "novo"), Option<str>.None, Option<str>.None, 1001i64)?
+    let dg = store.next_delivery(mut st, "gamma", 2000i64)?
+    let cg = store.claim_request(mut st, "req-g", "gamma", "aprovar", "ag", 2000i64)?
+    let cbr = store.claim_by_ref(mut st, "gamma", "cg", "negar", "ag2", 2000i64)?
+    let pr2 = store.put_ref(mut st, "gamma", "req-g", "cg2", 100000i64)?
+    let cl = store.cleanup(mut st, store.DIAS_30_MS + 1000000i64)?
+    let okr1 = r1 is .New && r2 is .New
+    let oko = o1 is .Opened && o2 is .Opened
+    let okpr = pr is .Stored && pr2 is .ChannelInactive
+    let oksd = sd.desativados == 1i64
+    let okdg = dg is .Inactive
+    let okcg = cg is .ChannelInactive
+    let okcbr = cbr is .ChannelInactive
+    let okcl = cl.notices == 0i64 && cl.requests == 0i64
+    let ok = okr1 && oko && okpr && oksd && okdg && okcg && okcbr && okcl
+    out("INATIVO r=$okr1 o=$oko pr=$okpr sd=$oksd entrega=$okdg claim=$okcg ref=$okcbr cleanup=$okcl ok=$ok\n")?;
+    if ok { 0u8 } else { 1u8 }
+}
+
+fn cmd_inativo2(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError, store.StoreError } {
+    let dbp: str = args[1].clone()
+    let st = match abrir_teste(dbp) { .Ok(s) => s, .Err(e) => { out("${tag_erro(e)}\n")?; return 1u8 } }
+    defer store.close_store(move st)
+    let sd = store.sync_channels(mut st, tres())?
+    let d = store.next_delivery(mut st, "gamma", 2000i64)?
+    let c = store.claim_request(mut st, "req-g", "gamma", "aprovar", "ag", 2000i64)?
+    let cb = store.claim_by_ref(mut st, "gamma", "cg", "negar", "ag2", 2000i64)?
+    let okd = match d { .Item { fact_id, payload, .. } => fact_id == "ig1" && payload == "pg", _ => false }
+    let okc = match c { .Won { request_id, .. } => request_id == "req-g", _ => false }
+    let okb = match cb { .Won { request_id, .. } => request_id == "req-g2", _ => false }
+    let ok = sd.ativados == 1i64 && okd && okc && okb
+    out("INATIVO2 ativados=${sd.ativados} entrega=$okd claim=$okc ref=$okb ok=$ok\n")?;
+    if ok { 0u8 } else { 1u8 }
+}
+
+fn cmd_full(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError, store.StoreError } {
+    let dbp: str = args[1].clone()
+    let ctl: str = args[2].clone()
+    let st = match abrir_teste(dbp) { .Ok(s) => s, .Err(e) => { out("${tag_erro(e)}\n")?; return 1u8 } }
+    defer store.close_store(move st)
+    let seed = store.record_event(mut st, "df-seed", "ev", um("alpha", "s"), Option<str>.None, Option<str>.None, 1000i64)?
+    let _ = seed
+    escrever_arquivo("$ctl/ready", "READY\n")?
+    if !esperar_arquivo("$ctl/ack1") { out("ERRO_ACK1\n")?; return 1u8 }
+    let g64: str = std.text.with_capacity(70000u64)
+    while g64.len() < 65536u64 { g64.push("D") }
+    let big: Result<store.RecordResult, store.StoreError> = try {
+        Result<store.RecordResult, store.StoreError>.Ok(store.record_event(mut st, "df-grande", "ev", um("alpha", g64), Option<str>.None, Option<str>.None, 2000i64)?)
+    } catch { e => Result<store.RecordResult, store.StoreError>.Err(e) }
+    let t2: str = match big {
+        .Ok(_) => "OK".clone(),
+        .Err(e) => tag_erro(e).clone(),
+    }
+    let conectado: bool = store.teste_conectado(st)
+    escrever_arquivo("$ctl/fase2", "TAG=$t2 CONECTADO=$conectado\n")?
+    if !esperar_arquivo("$ctl/ack2") { out("ERRO_ACK2\n")?; return 1u8 }
+    let rec: Result<store.RecordResult, store.StoreError> = try {
+        Result<store.RecordResult, store.StoreError>.Ok(store.record_event(mut st, "df-retomada", "ev", um("alpha", "ok"), Option<str>.None, Option<str>.None, 3000i64)?)
+    } catch { e => Result<store.RecordResult, store.StoreError>.Err(e) }
+    let t3: str = match rec { .Ok(_) => "OK".clone(), .Err(e) => tag_erro(e).clone() }
+    escrever_arquivo("$ctl/fase3", "TAG=$t3\n")?
+    if !esperar_arquivo("$ctl/ack3") { out("ERRO_ACK3\n")?; return 1u8 }
+    out("FULL_FIM fase2=$t2 conectado=$conectado fase3=$t3\n")?;
+    0u8
+}
+
+fn p95_de(mut lat: Vec<u64>) -> u64 {
+    lat.sort()
+    if lat.len() == 0u64 { return 0u64 }
+    let idx: u64 = (lat.len() * 95u64) / 100u64
+    if idx >= lat.len() { lat[lat.len() - 1u64] } else { lat[idx] }
+}
+
+fn p50_de(mut lat: Vec<u64>) -> u64 {
+    lat.sort()
+    if lat.len() == 0u64 { return 0u64 }
+    lat[lat.len() / 2u64]
+}
+
+fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError, store.StoreError } {
+    let dbp: str = args[1].clone()
+    let t0: u64 = std.sys.Clock.now()
+    let ab: Result<store.Store, store.StoreError> = abrir_teste(dbp)
+    let t1: u64 = std.sys.Clock.now()
+    let st = match ab { .Ok(s) => s, .Err(e) => { out("BENCH_ERRO ${tag_erro(e)}\n")?; return 1u8 } }
+    defer store.close_store(move st)
+    let open_ns: u64 = t1 - t0
+    let lat_i: Vec<u64> = Vec.with_capacity(1000u64)
+    let i = 0u64
+    while i < 1000u64 {
+        let a = std.sys.Clock.now()
+        let d = store.next_delivery(mut st, "alpha", 1000i64)?
+        let b = std.sys.Clock.now()
+        lat_i.push(b - a)
+        match d { .Item { .. } => (), _ => () }
+        i += 1u64
+    }
+    let lat_e: Vec<u64> = Vec.with_capacity(1000u64)
+    let j = 0u64
+    while j < 1000u64 {
+        let a = std.sys.Clock.now()
+        let d = store.next_delivery(mut st, "beta", 1000i64)?
+        let b = std.sys.Clock.now()
+        lat_e.push(b - a)
+        match d { .Empty => (), _ => () }
+        j += 1u64
+    }
+    let lat_c: Vec<u64> = Vec.with_capacity(200u64)
+    let wins = 0u64
+    let k = 0u64
+    while k < 200u64 {
+        let rid: str = "c$k"
+        let ans: str = "ba$k"
+        let a = std.sys.Clock.now()
+        let r = store.claim_request(mut st, rid, "alpha", "aprovar", ans, 1000i64)?
+        let b = std.sys.Clock.now()
+        lat_c.push(b - a)
+        match r { .Won { .. } => { wins += 1u64 }, _ => () }
+        k += 1u64
+    }
+    out("BENCH open_ns=$open_ns next_item_p95_ns=${p95_de(mut lat_i)} next_item_p50_ns=${p50_de(mut lat_i)} next_empty_p95_ns=${p95_de(mut lat_e)} next_empty_p50_ns=${p50_de(mut lat_e)} claim_p95_ns=${p95_de(mut lat_c)} claim_p50_ns=${p50_de(mut lat_c)} claim_wins=$wins\n")?;
+    0u8
+}
+
+fn cmd_seed_wal(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError, store.StoreError } {
+    let dbp: str = args[1].clone()
+    let n: u64 = std.num.parse_u64(args[2].clone()) ?? 0u64
+    let ready: str = args[3].clone()
+    let st = match abrir_teste(dbp) { .Ok(s) => s, .Err(e) => { out("${tag_erro(e)}\n")?; return 1u8 } }
+    defer store.close_store(move st)
+    let i = 0u64
+    while i < n {
+        let fid: str = "wf-$i"
+        let cur: str = "wc-$i"
+        let r = store.record_event(mut st, fid, "ev", um("alpha", "p$i"), Option<str>.Some("wal-s".clone()), Option<str>.Some(cur), 1000i64 + i.to_i64())?
+        let _ = r
+        i += 1u64
+    }
+    escrever_arquivo(ready, "READY\n")?
+    out("WAL_PRONTO n=$n\n")?;
+    std.time.sleep(std.time.millis(15000i64))
+    0u8
+}
+
+fn cmd_hostil(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError, store.StoreError } {
+    let dbp: str = args[1].clone()
+    let st = match abrir_teste(dbp) { .Ok(s) => s, .Err(e) => { out("${tag_erro(e)}\n")?; return 1u8 } }
+    defer store.close_store(move st)
+    let aspas: str = "a"
+    aspas.push("'")
+    aspas.push(std.text.from_scalar(0x22u32))
+    aspas.push("c; DROP TABLE facts; --")
+    let uni: str = "ação 🚀 café 漢字 — aspas ' \" fim"
+    let nul: str = "ini"
+    std.text.push_scalar(mut nul, 0u32)
+    nul.push("meio")
+    std.text.push_scalar(mut nul, 0u32)
+    nul.push("fim")
+    let g64: str = std.text.with_capacity(65600u64)
+    while g64.len() < 65536u64 { g64.push("H") }
+    let vals: Vec<str> = Vec.with_capacity(4u64)
+    vals.push(aspas)
+    vals.push(uni)
+    vals.push(nul)
+    vals.push(g64)
+    let i = 0u64
+    while i < vals.len() {
+        let s: str = vals[i].clone()
+        let stream: str = "host-$i"
+        let rec = store.record_event(mut st, s, "ev", um("alpha", s), Option<str>.Some(stream), Option<str>.Some(s.clone()), 100i64)?
+        let rec_ok = rec is .New
+        let op = store.open_request(mut st, s, s, 0i64, 100i64)?
+        let op_ok = op is .Opened
+        let cl = store.claim_request(mut st, s, "alpha", s, s, 100i64)?
+        let cl_ok = cl is .Won { .. }
+        let fnr = store.finish_request(mut st, s, store.FinishOutcome.Confirmed, 100i64, Option<str>.None, Option<str>.None, Option<store.NoticeSpec>.None)?
+        let fn_ok = fnr is .Finished
+        let pr = store.put_ref(mut st, "alpha", s, s, 1000i64)?
+        let pr_ok = pr is .Stored
+        let lr = store.lookup_ref(mut st, "alpha", s, 200i64)?
+        let lr_ok = match lr { .Found { request_id } => request_id == s, _ => false }
+        let pt = store.put_token(mut st, s, s, "leitura", 99i64, 0i64, "sess", "issuer", 100i64)?
+        let pt_ok = !pt.trocado
+        let gt = store.get_token(mut st, s, 200i64)?
+        let gt_ok = match gt { .Found { value, .. } => value == s, _ => false }
+        out("HOSTIL i=$i len=${s.len} rec=$rec_ok open=$op_ok claim=$cl_ok finish=$fn_ok ref=$pr_ok lookup=$lr_ok tok=$pt_ok gettok=$gt_ok\n")?;
+        i += 1u64
+    }
+    let d = store.next_delivery(mut st, "alpha", 200i64)?
+    let d_ok = match d { .Item { payload, .. } => payload == vals[0], _ => false }
+    out("HOSTIL_ENTREGA ok=$d_ok\n")?;
+    0u8
+}
+
+fn cmd_resposta_canais(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError, store.StoreError } {
+    let dbp: str = args[1].clone()
+    let st = match criar_teste(dbp) { .Ok(s) => s, .Err(e) => { out("${tag_erro(e)}\n")?; return 1u8 } }
+    defer store.close_store(move st)
+    let _ = store.sync_channels(mut st, tres())?
+    let _ = store.open_request(mut st, "p1", "t", 0i64, 1i64)?
+    let _ = store.open_request(mut st, "p2", "t", 0i64, 1i64)?
+    let _ = store.open_request(mut st, "p3", "t3", 77i64, 1i64)?
+    let a = store.claim_request(mut st, "p1", "alpha", "aprovar", "1", 2i64)?
+    let b = store.claim_request(mut st, "p2", "beta", "negar", "1", 2i64)?
+    let c = store.claim_request(mut st, "p2", "beta", "negar", "1", 3i64)?
+    let oa: bool = a is .Won { .. }
+    let ob: bool = b is .Won { .. }
+    let oc: bool = c is .DuplicateAnswer { .. }
+    let ab: Vec<store.OpenRequest> = store.open_requests(mut st)?
+    let od: bool = ab.len() == 1u64 && ab[0].id == "p3" && ab[0].thread == "t3" && ab[0].expira_em == 77i64
+    let ok: bool = oa && ob && oc && od
+    out("RESPOSTA_MESMO_ID alpha_venceu=$oa beta_venceu=$ob repetida=$oc abertos=$od ok=$ok\n")?;
+    if ok { 0u8 } else { 1u8 }
+}
+
+fn executar(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.UmaskSys, store.UmaskSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError, store.StoreError } {
+    let cmd: str = if args.len() > 0u64 { args[0].clone() } else { "criar".clone() }
+    let dbp: str = if args.len() > 1u64 { args[1].clone() } else { "store-teste.db".clone() }
+    if cmd == "prep-dir" {
+        return cmd_prep_dir(dbp)?
+    } else if cmd == "init" {
+        return cmd_init(dbp)?
+    } else if cmd == "criar" {
+        return cmd_criar(dbp)?
+    } else if cmd == "abrir" {
+        return cmd_abrir(dbp)?
+    } else if cmd == "casos" {
+        return cmd_casos(dbp)?
+    } else if cmd == "inbott" {
+        return cmd_inbott(dbp)?
+    } else if cmd == "limpeza" {
+        return cmd_limpeza(dbp)?
+    } else if cmd == "retomar" {
+        return cmd_retomar(dbp)?
+    } else if cmd == "crash" {
+        return cmd_crash(args)?
+    } else if cmd == "crash_create" {
+        return cmd_crash_create(args)?
+    } else if cmd == "semear" {
+        return cmd_semear(args)?
+    } else if cmd == "semear_ref" {
+        return cmd_semear_ref(args)?
+    } else if cmd == "disputar" {
+        return cmd_disputar(args)?
+    } else if cmd == "manter" {
+        return cmd_manter(args)?
+    } else if cmd == "token_bruto" {
+        return cmd_token_bruto(args)?
+    } else if cmd == "token_manut" {
+        return cmd_token_manut(args)?
+    } else if cmd == "full" {
+        return cmd_full(args)?
+    } else if cmd == "bench" {
+        return cmd_bench(args)?
+    } else if cmd == "seed_wal" {
+        return cmd_seed_wal(args)?
+    } else if cmd == "hostil" {
+        return cmd_hostil(args)?
+    } else if cmd == "token_ver" {
+        return cmd_token_ver(args)?
+    } else if cmd == "reabertura" {
+        return cmd_reabertura(args)?
+    } else if cmd == "inativo" {
+        return cmd_inativo(args)?
+    } else if cmd == "resposta_canais" {
+        return cmd_resposta_canais(args)?
+    } else if cmd == "inativo2" {
+        return cmd_inativo2(args)?
+    }
+    out("CMD_DESCONHECIDO\n")?;
+    2u8
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError, store.StoreError } {
+    let args: Vec<str> = std.os.args()
+    provide { std.Unsafe } { provide { std.os.Libc, cfg.secure_fs.UmaskSys, store.UmaskSys, cfg.secure_fs.WinSecSys, cfg.secure_fs.AclSys } { executar(args)? } }
+}

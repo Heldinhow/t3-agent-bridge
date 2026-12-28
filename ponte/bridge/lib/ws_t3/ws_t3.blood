@@ -1,0 +1,1521 @@
+// Cliente do protocolo de orquestracao do T3 Code (WebSocket RFC 6455 / RPC v2).
+// Conexao sob demanda: uma conexao nova por operacao, sem socket persistente.
+// Unico comando de escrita: orchestration.dispatchCommand com
+// runtime-request.respond. Nenhum outro dispatchCommand, nenhum acceptForSession
+// ou acceptAlways. O token vem de mcp.TokenSource e e lido a cada conexao.
+namespace ws_t3
+
+pub const CODE_USAGE: str = "USAGE"
+pub const CODE_INVALID_REQUEST_ID: str = "INVALID_REQUEST_ID"
+pub const CODE_INVALID_ANSWER: str = "INVALID_ANSWER"
+pub const CODE_USER_APPROVAL_REQUIRED: str = "USER_APPROVAL_REQUIRED"
+pub const CODE_INVALID_APPROVAL_RESPONSE: str = "INVALID_APPROVAL_RESPONSE"
+pub const CODE_REQUEST_NOT_FOUND: str = "REQUEST_NOT_FOUND"
+pub const CODE_REQUEST_NOT_PENDING: str = "REQUEST_NOT_PENDING"
+pub const CODE_NOT_ANSWERABLE: str = "NOT_ANSWERABLE"
+pub const CODE_DETAILS_UNAVAILABLE: str = "DETAILS_UNAVAILABLE"
+pub const CODE_MULTI_QUESTION: str = "MULTI_QUESTION"
+pub const CODE_ANSWER_NOT_A_CHOICE: str = "ANSWER_NOT_A_CHOICE"
+pub const CODE_DECISION_NOT_OFFERED: str = "DECISION_NOT_OFFERED"
+pub const CODE_TOKEN_REJECTED: str = "TOKEN_REJECTED"
+pub const CODE_TOKEN_SCOPE: str = "TOKEN_SCOPE"
+pub const CODE_SERVER_REJECTED: str = "SERVER_REJECTED"
+pub const CODE_T3_PROTOCOL: str = "T3_PROTOCOL"
+pub const CODE_TRANSPORT: str = "TRANSPORT"
+pub const CODE_NO_TOKEN: str = "NO_TOKEN"
+pub const CODE_INVALID_BASE: str = "INVALID_BASE"
+
+pub const MAX_SUMMARY_CHARS: u64 = 2_000u64
+pub const MAX_ANSWER_CHARS: u64 = 4_000u64
+pub const MAX_DETAIL_BYTES: u64 = 500u64
+
+@derive(std.Eq, std.Show)
+pub struct WsError {
+    pub code: str,
+    pub detail: str,
+}
+
+fn err(code: str, detail: str) -> WsError {
+    WsError { code: code.clone(), detail: detail.clone() }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct WsOptions {
+    pub connect_timeout_ms: u64 = 3_000u64,
+    pub read_timeout_ms: u64 = 5_000u64,
+    pub op_timeout_ms: u64 = 30_000u64,
+    pub slice_ms: u64 = 100u64,
+    pub max_message_bytes: u64 = 8_388_608u64,
+    pub max_header_bytes: u64 = 16_384u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Choice {
+    pub answer: str,
+    pub decision: str,
+    pub label: str,
+    pub description: str,
+    pub warning: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct QuestionOption {
+    pub label: str,
+    pub description: str,
+    pub value: Option<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Question {
+    pub id: str,
+    pub header: str,
+    pub question: str,
+    pub options: Vec<QuestionOption>,
+    pub multi_select: bool,
+    pub allow_custom_answer: bool,
+    pub initial_answer: str,
+    pub required: Option<bool>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PendingRequest {
+    pub request_id: str,
+    pub thread_id: str,
+    pub thread_title: str,
+    pub kind: str,
+    pub provider_kind: str,
+    pub summary: str,
+    pub choices: Vec<Choice>,
+    pub questions: Vec<Question>,
+    pub answerable: bool,
+    pub unanswerable_reason: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct TurnOption {
+    pub decision: str,
+    pub label: str,
+    pub warning: str,
+    pub scope: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct TurnItem {
+    pub item_type: str,
+    pub request_id: str,
+    pub status: str,
+    pub prompt: str,
+    pub title: str,
+    pub options: Vec<TurnOption>,
+    pub has_options: bool,
+    pub questions: Vec<Question>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct AnswerEntry {
+    pub question_id: str,
+    pub values: Vec<str>,
+    pub is_list: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct RuntimeRequest {
+    pub id: str,
+    pub kind: str,
+    pub status: str,
+    pub decision: Option<str>,
+    pub capability_type: str,
+    pub capability_reason: str,
+    pub resolved_at: Option<str>,
+    pub answers: Vec<AnswerEntry>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ThreadProjection {
+    pub thread_id: str,
+    pub title: str,
+    pub status: str,
+    pub runtime_requests: Vec<RuntimeRequest>,
+    pub turn_items: Vec<TurnItem>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ParsedAnswer {
+    pub request_id: str,
+    pub response: str,
+    pub is_decision: bool,
+    pub decision: str,
+    pub user_approved: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct QuestionAnswer {
+    pub question_id: str,
+    pub values: Vec<str>,
+    pub is_list: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub enum RespondResult {
+    Success { sequence: u64 },
+    FailureResolved,
+    FailureNotFound,
+    FailureCancelled,
+    FailureExpired,
+    FailurePreviouslyRejected { detail: str },
+    FailureNotResumable { reason: str },
+    FailureOther { detail: str },
+    Transport { reason: str },
+}
+
+// ---------------------------------------------------------------------------
+// utilidades de texto e JSON
+// ---------------------------------------------------------------------------
+
+fn clean_detail(s: str) -> str {
+    let out: str = std.text.with_capacity(if s.len > MAX_DETAIL_BYTES { MAX_DETAIL_BYTES } else { s.len })
+    let n: u64 = 0u64
+    for c: u32 in s.chars() {
+        if n >= 300u64 { break }
+        if c < 0x20u32 || c == 0x7fu32 {
+            n += 1u64
+            continue
+        }
+        std.text.push_scalar(mut out, c)
+        n += 1u64
+    }
+    out
+}
+
+fn json_quote(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len + 2u64)
+    out.push_byte(34u8)
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c == 34u8 {
+            out.push_byte(92u8); out.push_byte(34u8)
+        } else if c == 92u8 {
+            out.push_byte(92u8); out.push_byte(92u8)
+        } else if c == 10u8 {
+            out.push_byte(92u8); out.push_byte(110u8)
+        } else if c == 13u8 {
+            out.push_byte(92u8); out.push_byte(114u8)
+        } else if c == 9u8 {
+            out.push_byte(92u8); out.push_byte(116u8)
+        } else if c < 0x20u8 {
+            out.push_byte(92u8); out.push_byte(117u8); out.push_byte(48u8); out.push_byte(48u8)
+            out.push_byte(std.enc.hex_digit_lower(c.to_u64() >> 4u64))
+            out.push_byte(std.enc.hex_digit_lower(c.to_u64() & 15u64))
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.push_byte(34u8)
+    let res: str = try { out.into_str()? } catch { std.Malformed { .. } => "".clone() }
+    res
+}
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? std.json.Value.Null
+}
+
+fn jat(v: std.json.Value, i: u64) -> std.json.Value {
+    v.at(i) ?? std.json.Value.Null
+}
+
+fn jstr(v: std.json.Value) -> str {
+    v.as_str() ?? ""
+}
+
+fn jbool(v: std.json.Value) -> bool {
+    v.as_bool() ?? false
+}
+
+fn get_str(v: std.json.Value, key: str) -> str {
+    jstr(jget(v, key))
+}
+
+fn get_bool(v: std.json.Value, key: str) -> bool {
+    jbool(jget(v, key))
+}
+
+fn get_opt_str(v: std.json.Value, key: str) -> Option<str> {
+    let x: std.json.Value = jget(v, key)
+    if x.is_null() { return Option.None }
+    match x.as_str() {
+        .Some(s) => Option.Some(s),
+        .None => Option.None,
+    }
+}
+
+fn has_key(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+fn char_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _c: u32 in s.chars() { n += 1u64 }
+    n
+}
+
+fn is_ws_cp(c: u32) -> bool {
+    if c == 0x20u32 || (c >= 0x09u32 && c <= 0x0Du32) || c == 0x85u32 || c == 0xA0u32 { return true }
+    if c == 0x1680u32 || (c >= 0x2000u32 && c <= 0x200Au32) { return true }
+    if c == 0x2028u32 || c == 0x2029u32 || c == 0x202Fu32 || c == 0x205Fu32 || c == 0x3000u32 { return true }
+    false
+}
+
+fn trim_ws(s: str) -> str {
+    let cps: Vec<u32> = Vec.new()
+    for c: u32 in s.chars() { cps.push(c) }
+    let lo: u64 = 0u64
+    let hi: u64 = cps.len()
+    while lo < hi {
+        let c: u32 = cps.get(lo) ?? 0u32
+        if is_ws_cp(c) { lo += 1u64 } else { break }
+    }
+    while hi > lo {
+        let c: u32 = cps.get(hi - 1u64) ?? 0u32
+        if is_ws_cp(c) { hi -= 1u64 } else { break }
+    }
+    let out: str = std.text.with_capacity(s.len)
+    let i: u64 = lo
+    while i < hi {
+        std.text.push_scalar(mut out, cps.get(i) ?? 0x20u32)
+        i += 1u64
+    }
+    out
+}
+
+fn has_nul(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] == 0u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn starts_with_dash_after_lstrip(s: str) -> bool {
+    let t: str = trim_ws(s)
+    if t.len == 0u64 { return false }
+    t.byte(0u64) == 45u8
+}
+
+fn truncate_summary(s: str) -> str {
+    if char_count(s) <= MAX_SUMMARY_CHARS { return s.clone() }
+    let out: str = std.text.with_capacity(s.len)
+    let n: u64 = 0u64
+    for c: u32 in s.chars() {
+        if n >= MAX_SUMMARY_CHARS { break }
+        std.text.push_scalar(mut out, c)
+        n += 1u64
+    }
+    std.text.push_scalar(mut out, 0x2026u32)
+    out
+}
+
+fn kind_of(provider_kind: str) -> str {
+    if provider_kind == "user_input" || provider_kind == "question" { return "question".clone() }
+    if provider_kind == "command" || provider_kind == "file-read" || provider_kind == "file-change"
+        || provider_kind == "mcp-elicitation" || provider_kind == "permission" || provider_kind == "approval" {
+        return "approval".clone()
+    }
+    "".clone()
+}
+
+fn valid_request_id(id: str) -> bool {
+    if id.len == 0u64 || id.len > 800u64 { return false }
+    let b: [u8] = id
+    let c0: u8 = b[0]
+    let ok0: bool = (c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8) || (c0 >= 48u8 && c0 <= 57u8)
+    if !ok0 { return false }
+    let i: u64 = 1u64
+    while i < b.len {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+            || c == 58u8 || c == 37u8 || c == 95u8 || c == 46u8 || c == 126u8 || c == 45u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn valid_answer_text(s: str) -> bool {
+    if has_nul(s) { return false }
+    if char_count(s) > MAX_ANSWER_CHARS { return false }
+    let t: str = trim_ws(s)
+    if t.len == 0u64 { return false }
+    if starts_with_dash_after_lstrip(s) { return false }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// validacao e construcao de respostas (puras)
+// ---------------------------------------------------------------------------
+
+pub fn parse_answer(request_id: str, response: str, user_approved: bool) -> Result<ParsedAnswer, WsError> {
+    if !valid_request_id(request_id) {
+        return Result.Err(err(CODE_INVALID_REQUEST_ID, "request id invalido"))
+    }
+    if response == "approve" || response == "deny" {
+        if !user_approved {
+            return Result.Err(err(CODE_USER_APPROVAL_REQUIRED, "aprovacao exige --user-approved"))
+        }
+        let dec: str = if response == "approve" { "accept".clone() } else { "decline".clone() }
+        return Result.Ok(ParsedAnswer {
+            request_id: request_id.clone(),
+            response: response.clone(),
+            is_decision: true,
+            decision: dec,
+            user_approved: true,
+        })
+    }
+    if user_approved {
+        return Result.Err(err(CODE_USAGE, "--user-approved so vale com approve ou deny"))
+    }
+    if !valid_answer_text(response) {
+        return Result.Err(err(CODE_INVALID_ANSWER, "resposta invalida"))
+    }
+    Result.Ok(ParsedAnswer {
+        request_id: request_id.clone(),
+        response: response.clone(),
+        is_decision: false,
+        decision: "".clone(),
+        user_approved: false,
+    })
+}
+
+pub fn valid_request_id_pub(id: str) -> bool {
+    valid_request_id(id)
+}
+
+pub fn valid_answer_text_pub(s: str) -> bool {
+    valid_answer_text(s)
+}
+
+pub fn projection_kind_is_question(provider_kind: str) -> bool {
+    kind_of(provider_kind) == "question"
+}
+
+pub fn approval_decision(response: str) -> Result<str, WsError> {
+    if response == "approve" { return Result.Ok("accept".clone()) }
+    if response == "deny" { return Result.Ok("decline".clone()) }
+    Result.Err(err(CODE_INVALID_APPROVAL_RESPONSE, "resposta de aprovacao deve ser approve ou deny"))
+}
+
+pub fn approval_choices(options: Vec<TurnOption>) -> Vec<Choice> {
+    let out: Vec<Choice> = Vec.new()
+    if options.len() == 0u64 {
+        out.push(Choice { answer: "approve".clone(), decision: "accept".clone(), label: "Approve".clone(), description: "".clone(), warning: "".clone() })
+        out.push(Choice { answer: "deny".clone(), decision: "decline".clone(), label: "Deny".clone(), description: "".clone(), warning: "".clone() })
+        return out
+    }
+    let i: u64 = 0u64
+    while i < options.len() {
+        let o: TurnOption = options.get(i) ?? TurnOption { decision: "".clone(), label: "".clone(), warning: "".clone(), scope: "".clone() }
+        if o.decision == "accept" {
+            out.push(Choice { answer: "approve".clone(), decision: "accept".clone(), label: o.label.clone(), description: "".clone(), warning: o.warning.clone() })
+        } else if o.decision == "decline" {
+            out.push(Choice { answer: "deny".clone(), decision: "decline".clone(), label: o.label.clone(), description: "".clone(), warning: o.warning.clone() })
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn question_choices(q: Question) -> Vec<Choice> {
+    let out: Vec<Choice> = Vec.new()
+    let i: u64 = 0u64
+    while i < q.options.len() {
+        let o: QuestionOption = q.options.get(i) ?? QuestionOption { label: "".clone(), description: "".clone(), value: Option.None }
+        let ans: str = match o.value { .Some(v) => v.clone(), .None => o.label.clone() }
+        out.push(Choice { answer: ans, decision: "".clone(), label: o.label.clone(), description: o.description.clone(), warning: "".clone() })
+        i += 1u64
+    }
+    out
+}
+
+pub fn decision_offered(item: TurnItem, decision: str) -> bool {
+    if !item.has_options { return false }
+    let i: u64 = 0u64
+    while i < item.options.len() {
+        let o: TurnOption = item.options.get(i) ?? TurnOption { decision: "".clone(), label: "".clone(), warning: "".clone(), scope: "".clone() }
+        if o.decision == decision { return true }
+        i += 1u64
+    }
+    false
+}
+
+// Uma pergunta so; casa option por value ou label; multiSelect casa => lista;
+// allowCustomAnswer=false recusa texto que nao e opcao. Texto "approve"/"deny"
+// aqui e texto comum (a decisao literal e tratada por parse_answer).
+pub fn build_question_answer(item: TurnItem, text: str) -> Result<QuestionAnswer, WsError> {
+    if !valid_answer_text(text) {
+        return Result.Err(err(CODE_INVALID_ANSWER, "resposta invalida"))
+    }
+    if item.questions.len() != 1u64 {
+        return Result.Err(err(CODE_MULTI_QUESTION, "a pergunta tem mais de uma questao"))
+    }
+    let q: Question = item.questions.get(0u64) ?? empty_question()
+    let txt: str = trim_ws(text)
+    let found: bool = false
+    let chosen: str = "".clone()
+    let i: u64 = 0u64
+    while i < q.options.len() && !found {
+        let o: QuestionOption = q.options.get(i) ?? QuestionOption { label: "".clone(), description: "".clone(), value: Option.None }
+        let match_value: bool = match o.value.clone() {
+            .Some(v) => v == txt,
+            .None => false,
+        }
+        if match_value || o.label == txt {
+            let v: str = match o.value { .Some(v) => v.clone(), .None => o.label.clone() }
+            chosen = v
+            found = true
+        }
+        i += 1u64
+    }
+    if found {
+        let vals: Vec<str> = Vec.new()
+        vals.push(chosen)
+        return Result.Ok(QuestionAnswer { question_id: q.id.clone(), values: vals, is_list: q.multi_select })
+    }
+    if !q.allow_custom_answer {
+        return Result.Err(err(CODE_ANSWER_NOT_A_CHOICE, "texto livre nao permitido nesta pergunta"))
+    }
+    let vals: Vec<str> = Vec.new()
+    vals.push(txt)
+    Result.Ok(QuestionAnswer { question_id: q.id.clone(), values: vals, is_list: false })
+}
+
+fn empty_question() -> Question {
+    Question { id: "".clone(), header: "".clone(), question: "".clone(), options: Vec.new(), multi_select: false, allow_custom_answer: false, initial_answer: "".clone(), required: Option.None }
+}
+
+pub fn question_answer_json(a: QuestionAnswer) -> str {
+    let out: str = "{"
+    out.push(json_quote(a.question_id.clone()))
+    out.push(":")
+    if a.is_list {
+        out.push("[")
+        let i: u64 = 0u64
+        while i < a.values.len() {
+            if i > 0u64 { out.push(",") }
+            let v: str = a.values.get(i) ?? "".clone()
+            out.push(json_quote(v))
+            i += 1u64
+        }
+        out.push("]")
+    } else {
+        let v: str = a.values.get(0u64) ?? "".clone()
+        out.push(json_quote(v))
+    }
+    out.push("}")
+    out
+}
+
+pub fn question_answer_matches(entries: Vec<AnswerEntry>, a: QuestionAnswer) -> bool {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e: AnswerEntry = entries.get(i) ?? AnswerEntry { question_id: "".clone(), values: Vec.new(), is_list: false }
+        if e.question_id == a.question_id {
+            if e.values.len() != a.values.len() { return false }
+            let j: u64 = 0u64
+            while j < e.values.len() {
+                let av: str = a.values.get(j) ?? "".clone()
+                let ev: str = e.values.get(j) ?? "".clone()
+                if av != ev { return false }
+                j += 1u64
+            }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// JSON do protocolo: parsing de respostas e projecao
+// ---------------------------------------------------------------------------
+
+fn parse_value(text: str) -> Result<std.json.Value, WsError> {
+    let v_opt: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    match v_opt {
+        .Some(v) => Result.Ok(move v),
+        .None => Result.Err(err(CODE_T3_PROTOCOL, "json invalido")),
+    }
+}
+
+fn parse_failure(v: std.json.Value) -> (str, str, str, bool, bool) {
+    // devolve (message, tag, code, defect, auth)
+    let cause: std.json.Value = jget(v, "cause")
+    let msg: str = "".clone()
+    let tag: str = "".clone()
+    let code: str = "".clone()
+    let defect: bool = false
+    let auth: bool = false
+    if cause.is_array() {
+        let n: u64 = cause.len()
+        let i: u64 = 0u64
+        while i < n {
+            let c: std.json.Value = jat(cause, i)
+            let er: std.json.Value = jget(c, "error")
+            let et: str = get_str(er, "_tag")
+            if et == "EnvironmentAuthorizationError" || get_str(c, "_tag") == "EnvironmentAuthorizationError" {
+                return (clean_detail(get_str(er, "message")), et, get_str(er, "code"), defect, true)
+            }
+            let m: str = get_str(er, "message")
+            if m == "" { m = get_str(c, "message") }
+            if m == "" { m = get_str(c, "detail") }
+            let tg: str = if et != "" { et } else { get_str(c, "_tag") }
+            let cd: str = get_str(er, "code")
+            let has_def: bool = has_key(c, "defect") || et == "Defect" || get_str(c, "_tag") == "Defect"
+            if m != "" || tg != "" || has_def {
+                return (clean_detail(m), tg.clone(), cd, has_def, false)
+            }
+            i += 1u64
+        }
+    }
+    if has_key(v, "defect") { defect = true }
+    (msg, tag, code, defect, auth)
+}
+
+fn parse_exit_item(v: std.json.Value) -> Result<std.json.Value, WsError> {
+    // v e o objeto com _tag Exit; devolve value em Success ou falha WsError/Failure
+    let exit_v: std.json.Value = jget(v, "exit")
+    let et: str = get_str(exit_v, "_tag")
+    if et == "Success" {
+        return Result.Ok(jget(exit_v, "value"))
+    }
+    if et == "Failure" {
+        let (m, tg, cd, defect, auth) = parse_failure(exit_v)
+        let _ = tg
+        let _ = cd
+        let _ = defect
+        let _ = auth
+        return Result.Err(WsError { code: "FAILURE".clone(), detail: m })
+    }
+    Result.Err(err(CODE_T3_PROTOCOL, "exit desconhecido"))
+}
+
+// ---------------------------------------------------------------------------
+// conexao e leitura com prazo
+// ---------------------------------------------------------------------------
+
+fn validate_base_ws(base: str) -> Result<str, WsError> {
+    match mcp.validate_base(base) {
+        .Some(norm) => {
+            let b: [u8] = norm
+            let tail: str = std.text.from_utf8_slice(b[7..b.len]) ?? ""
+            let url: str = "ws://${tail}/ws?orchestrationProtocol=2"
+            Result.Ok(url)
+        },
+        .None => Result.Err(err(CODE_INVALID_BASE, "base fora de loopback http")),
+    }
+}
+
+fn read_token() -> Result<str, WsError> needs { mcp.TokenSource } {
+    match mcp.TokenSource.token() {
+        .None => Result.Err(err(CODE_NO_TOKEN, "sem token")),
+        .Some(t) => {
+            let s: str = mcp.Token.reveal(t)
+            if s.len == 0u64 || s.len > 16_384u64 {
+                return Result.Err(err(CODE_TOKEN_REJECTED, "token invalido"))
+            }
+            let b: [u8] = s
+            let i: u64 = 0u64
+            while i < b.len {
+                let c: u8 = b[i]
+                if c < 0x21u8 || c > 0x7eu8 {
+                    return Result.Err(err(CODE_TOKEN_REJECTED, "token invalido"))
+                }
+                i += 1u64
+            }
+            Result.Ok(s)
+        },
+    }
+}
+
+fn map_connect_error(e: http.WsConnError) -> WsError {
+    match e {
+        http.WsConnError.Protocol(we) => match we {
+            http.WsError.BadUpgrade { status, why } => {
+                let _ = why
+                if status == 401u16 || status == 403u16 {
+                    err(CODE_TOKEN_REJECTED, "token recusado pelo T3")
+                } else if status == 426u16 {
+                    err(CODE_T3_PROTOCOL, "T3 nao fala mais o protocolo 2")
+                } else {
+                    err(CODE_T3_PROTOCOL, "handshake recusado status ${status}")
+                }
+            },
+            http.WsError.BadAcceptKey => err(CODE_T3_PROTOCOL, "Sec-WebSocket-Accept invalido"),
+            _ => err(CODE_T3_PROTOCOL, "falha de handshake websocket"),
+        },
+        http.WsConnError.Transport(fe) => match fe {
+            http.FetchError.Timeout { .. } => err(CODE_TRANSPORT, "timeout"),
+            http.FetchError.Cancelled { .. } => err(CODE_TRANSPORT, "cancelled"),
+            _ => err(CODE_TRANSPORT, "unreachable"),
+        },
+    }
+}
+
+fn connect_ws(ws_url: str, token: str, opts: WsOptions) -> Result<http.WsConn, WsError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let ct: u64 = if opts.connect_timeout_ms == 0u64 { 1u64 } else { opts.connect_timeout_ms }
+    let mf: u64 = if opts.max_message_bytes == 0u64 { 4_194_304u64 } else { opts.max_message_bytes }
+    let mh: u64 = if opts.max_header_bytes == 0u64 { 16_384u64 } else { opts.max_header_bytes }
+    let cfg: http.WsDialConfig = http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: ct,
+        client: http.WsClientConfig { max_frame_bytes: mf, max_message_bytes: mf, max_header_bytes: mh, auto_pong: true },
+    }
+    let hdr: str = "Bearer ${token}"
+    let res: Result<http.WsConn, http.WsConnError> = try {
+        Result.Ok(http.WsConn.connect(ws_url, [("Authorization", hdr)], Option.None, cfg)?)
+    } catch { e => Result.Err(e) }
+    match move res {
+        .Ok(c) => Result.Ok(move c),
+        .Err(e) => Result.Err(map_connect_error(e)),
+    }
+}
+
+fn open_ws(base: str, opts: WsOptions) -> Result<http.WsConn, WsError>
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let url: str = match validate_base_ws(base) {
+        .Ok(u) => u,
+        .Err(e) => return Result.Err(e),
+    }
+    let token: str = match read_token() {
+        .Ok(t) => t,
+        .Err(e) => return Result.Err(e),
+    }
+    connect_ws(url, token, opts)
+}
+
+fn dl(ms: u64) -> u64 needs { std.sys.Clock } {
+    http.read_deadline(std.sys.Clock.now(), ms)
+}
+
+fn op_deadline(opts: WsOptions) -> u64 needs { std.sys.Clock } {
+    let ms: u64 = if opts.op_timeout_ms == 0u64 { 1u64 } else { opts.op_timeout_ms }
+    dl(ms)
+}
+
+fn send_text_json(mut c: http.WsConn, text: str, deadline: u64) -> Result<(), WsError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let r: Result<(), http.WsConnError> = try {
+        Result.Ok(c.send_text(text, deadline)?)
+    } catch { e => Result.Err(e) }
+    match move r {
+        .Ok(_) => Result.Ok(()),
+        .Err(e) => match e {
+            http.WsConnError.Protocol(_) => Result.Err(err(CODE_T3_PROTOCOL, "estado da conexao invalido")),
+            http.WsConnError.Transport(fe) => match fe {
+                http.FetchError.Timeout { .. } => Result.Err(err(CODE_TRANSPORT, "timeout no envio")),
+                http.FetchError.Cancelled { .. } => Result.Err(err(CODE_TRANSPORT, "cancelled")),
+                _ => Result.Err(err(CODE_TRANSPORT, "conexao fechada no envio")),
+            },
+        },
+    }
+}
+
+fn send_request(mut c: http.WsConn, id: str, tag: str, payload: str, deadline: u64) -> Result<(), WsError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let msg: str = "{\"_tag\":\"Request\",\"id\":${json_quote(id)},\"tag\":${json_quote(tag)},\"headers\":[],\"payload\":${payload}}"
+    send_text_json(mut c, msg, deadline)
+}
+
+// Le a proxima mensagem de texto; timeout de fatia nao encerra, so o prazo total.
+// Devolve Err TRANSPORT em timeout total/fechamento e T3_PROTOCOL em binario.
+fn read_text(mut c: http.WsConn, deadline: u64, slice_ms: u64, stop: std.tasks.CancelToken) -> Result<str, WsError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let sl: u64 = if slice_ms == 0u64 { 50u64 } else { slice_ms }
+    while true {
+        if stop.is_cancelled() {
+            return Result.Err(err(CODE_TRANSPORT, "cancelled"))
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            return Result.Err(err(CODE_TRANSPORT, "timeout"))
+        }
+        let slice_dl: u64 = http.read_deadline(now, sl)
+        let dl_use: u64 = if slice_dl < deadline { slice_dl } else { deadline }
+        let ev_res: Result<Option<http.WsEvent>, http.WsConnError> = try {
+            Result.Ok(c.next_event(dl_use)?)
+        } catch { e => Result.Err(e) }
+        match move ev_res {
+            .Err(e) => match e {
+                http.WsConnError.Protocol(_) => return Result.Err(err(CODE_T3_PROTOCOL, "quadro invalido")),
+                http.WsConnError.Transport(fe) => match fe {
+                    http.FetchError.Timeout { .. } => {
+                        continue
+                    },
+                    http.FetchError.Cancelled { .. } => return Result.Err(err(CODE_TRANSPORT, "cancelled")),
+                    _ => return Result.Err(err(CODE_TRANSPORT, "conexao fechada")),
+                },
+            },
+            .Ok(opt) => match move opt {
+                .None => return Result.Err(err(CODE_TRANSPORT, "conexao fechada")),
+                .Some(ev) => match move ev {
+                    http.WsEvent.Message(http.WsMessage.Text(txt)) => return Result.Ok(txt),
+                    http.WsEvent.Message(http.WsMessage.Binary(_)) => return Result.Err(err(CODE_T3_PROTOCOL, "mensagem binaria inesperada")),
+                    http.WsEvent.Closed(_) => return Result.Err(err(CODE_TRANSPORT, "conexao fechada")),
+                    http.WsEvent.Ping(_) => (),
+                    http.WsEvent.Pong(_) => (),
+                    http.WsEvent.Opened { .. } => (),
+                },
+            },
+        }
+    }
+    Result.Err(err(CODE_TRANSPORT, "timeout"))
+}
+
+// Varre uma mensagem (objeto, lista ou Chunk) procurando Exit do requestId.
+enum ScanExit {
+    Found(ExitData),
+    Continue,
+}
+
+struct ExitData {
+    success: bool,
+    value: std.json.Value,
+    message: str,
+    tag: str,
+    code: str,
+    defect: bool,
+    auth: bool,
+}
+
+fn exit_data_of(v: std.json.Value) -> ExitData {
+    let exit_v: std.json.Value = jget(v, "exit")
+    let et: str = get_str(exit_v, "_tag")
+    if et == "Success" {
+        return ExitData { success: true, value: jget(exit_v, "value"), message: "".clone(), tag: "".clone(), code: "".clone(), defect: false, auth: false }
+    }
+    let (m, tg, cd, defect, auth) = parse_failure(exit_v)
+    ExitData { success: false, value: std.json.Value.Null, message: m, tag: tg, code: cd, defect: defect, auth: auth }
+}
+
+fn scan_exit_value(v: std.json.Value, req_id: str) -> Result<ScanExit, WsError> {
+    if v.is_array() {
+        let n: u64 = v.len()
+        let i: u64 = 0u64
+        while i < n {
+            let item: std.json.Value = jat(v, i)
+            let r: ScanExit = scan_exit_value(item, req_id.clone())?
+            match r {
+                ScanExit.Found(x) => return Result.Ok(ScanExit.Found(x)),
+                ScanExit.Continue => (),
+            }
+            i += 1u64
+        }
+        return Result.Ok(ScanExit.Continue)
+    }
+    if !v.is_object() { return Result.Ok(ScanExit.Continue) }
+    let tag: str = get_str(v, "_tag")
+    if tag == "Defect" {
+        return Result.Err(err(CODE_T3_PROTOCOL, "defect do T3"))
+    }
+    if tag == "Exit" {
+        let rid: str = get_str(v, "requestId")
+        if rid == req_id {
+            return Result.Ok(ScanExit.Found(exit_data_of(v)))
+        }
+        return Result.Ok(ScanExit.Continue)
+    }
+    if tag == "Chunk" {
+        let vals: std.json.Value = jget(v, "values")
+        let r: ScanExit = scan_exit_value(vals, req_id)?
+        return Result.Ok(r)
+    }
+    Result.Ok(ScanExit.Continue)
+}
+
+fn wait_exit(mut c: http.WsConn, req_id: str, deadline: u64, opts: WsOptions, stop: std.tasks.CancelToken) -> Result<ExitData, WsError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    while true {
+        let txt: str = read_text(mut c, deadline, opts.slice_ms, stop)?
+        let v: std.json.Value = match parse_value(txt) {
+            .Ok(x) => x,
+            .Err(e) => return Result.Err(e),
+        }
+        let r: ScanExit = scan_exit_value(v, req_id.clone())?
+        match r {
+            ScanExit.Found(x) => return Result.Ok(x),
+            ScanExit.Continue => (),
+        }
+    }
+    Result.Err(err(CODE_TRANSPORT, "timeout"))
+}
+
+// ---------------------------------------------------------------------------
+// leitura: shell snapshot e projecao
+// ---------------------------------------------------------------------------
+
+struct SnapshotThread {
+    id: str,
+    title: str,
+    has_pending: bool,
+}
+
+enum ScanSnap {
+    Found(std.json.Value),
+    Exit(ExitData),
+    Continue,
+}
+
+fn scan_snapshot_value(v: std.json.Value, req_id: str) -> Result<ScanSnap, WsError> {
+    if v.is_array() {
+        let n: u64 = v.len()
+        let i: u64 = 0u64
+        while i < n {
+            let item: std.json.Value = jat(v, i)
+            let r: ScanSnap = scan_snapshot_value(item, req_id.clone())?
+            match r {
+                ScanSnap.Continue => (),
+                _ => return Result.Ok(r),
+            }
+            i += 1u64
+        }
+        return Result.Ok(ScanSnap.Continue)
+    }
+    if !v.is_object() { return Result.Ok(ScanSnap.Continue) }
+    let tag: str = get_str(v, "_tag")
+    if tag == "Defect" {
+        return Result.Err(err(CODE_T3_PROTOCOL, "defect do T3"))
+    }
+    if tag == "Exit" {
+        let rid: str = get_str(v, "requestId")
+        if rid == req_id {
+            return Result.Ok(ScanSnap.Exit(exit_data_of(v)))
+        }
+        return Result.Ok(ScanSnap.Continue)
+    }
+    if tag == "Chunk" {
+        let vals: std.json.Value = jget(v, "values")
+        let r: ScanSnap = scan_snapshot_value(vals, req_id)?
+        return Result.Ok(r)
+    }
+    if get_str(v, "kind") == "snapshot" {
+        let snap: std.json.Value = jget(v, "snapshot")
+        if snap.is_object() {
+            return Result.Ok(ScanSnap.Found(snap))
+        }
+    }
+    Result.Ok(ScanSnap.Continue)
+}
+
+fn shell_snapshot(ws_url: str, token: str, opts: WsOptions, stop: std.tasks.CancelToken) -> Result<std.json.Value, WsError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let conn_res: Result<http.WsConn, WsError> = connect_ws(ws_url, token, opts)
+    let c: http.WsConn = match move conn_res {
+        .Ok(x) => x,
+        .Err(e) => return Result.Err(e),
+    }
+    defer c.close(http.WsClose.normal(), 500u64)
+    let deadline: u64 = op_deadline(opts)
+    let send_dl: u64 = if deadline < dl(5_000u64) { deadline } else { dl(5_000u64) }
+    match send_request(mut c, "1", "orchestration.subscribeShell", "{}", send_dl) {
+        .Ok(_) => (),
+        .Err(e) => return Result.Err(e),
+    }
+    let snap: std.json.Value = std.json.Value.Null
+    let found: bool = false
+    while !found {
+        let txt: str = read_text(mut c, deadline, opts.slice_ms, stop)?
+        let v: std.json.Value = match parse_value(txt) {
+            .Ok(x) => x,
+            .Err(e) => return Result.Err(e),
+        }
+        let r: ScanSnap = scan_snapshot_value(v, "1".clone())?
+        match r {
+            ScanSnap.Found(x) => {
+                snap = x
+                found = true
+            },
+            ScanSnap.Exit(x) => {
+                if x.success {
+                    return Result.Err(err(CODE_T3_PROTOCOL, "subscribeShell sem snapshot"))
+                }
+                if x.auth { return Result.Err(err(CODE_TOKEN_SCOPE, x.message.clone())) }
+                if x.defect { return Result.Err(err(CODE_T3_PROTOCOL, "defect do T3")) }
+                return Result.Err(err(CODE_SERVER_REJECTED, x.message.clone()))
+            },
+            ScanSnap.Continue => (),
+        }
+    }
+    // Ack e Interrupt encerram o stream do shell.
+    let ack_dl: u64 = dl(2_000u64)
+    let ack: str = "{\"_tag\":\"Ack\",\"requestId\":\"1\"}"
+    let _ = send_text_json(mut c, ack, ack_dl)
+    let intr: str = "{\"_tag\":\"Interrupt\",\"requestId\":\"1\"}"
+    let _ = send_text_json(mut c, intr, ack_dl)
+    Result.Ok(snap)
+}
+
+fn snapshot_threads(snap: std.json.Value) -> Vec<SnapshotThread> {
+    let out: Vec<SnapshotThread> = Vec.new()
+    let threads: std.json.Value = jget(snap, "threads")
+    if !threads.is_array() { return out }
+    let n: u64 = threads.len()
+    let i: u64 = 0u64
+    while i < n {
+        let t: std.json.Value = jat(threads, i)
+        let id: str = get_str(t, "id")
+        if id != "" {
+            let title: str = get_str(t, "title")
+            let pr: std.json.Value = jget(t, "pendingRuntimeRequest")
+            let has: bool = !pr.is_null() && pr.is_object() && get_str(pr, "id") != ""
+            out.push(SnapshotThread { id: id, title: title, has_pending: has })
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn parse_question(v: std.json.Value) -> Question {
+    let opts: Vec<QuestionOption> = Vec.new()
+    let ov: std.json.Value = jget(v, "options")
+    if ov.is_array() {
+        let n: u64 = ov.len()
+        let i: u64 = 0u64
+        while i < n {
+            let o: std.json.Value = jat(ov, i)
+            opts.push(QuestionOption {
+                label: get_str(o, "label"),
+                description: get_str(o, "description"),
+                value: get_opt_str(o, "value"),
+            })
+            i += 1u64
+        }
+    }
+    Question {
+        id: get_str(v, "id"),
+        header: get_str(v, "header"),
+        question: get_str(v, "question"),
+        options: opts,
+        multi_select: get_bool(v, "multiSelect"),
+        allow_custom_answer: if has_key(v, "allowCustomAnswer") && !jget(v, "allowCustomAnswer").is_null() { get_bool(v, "allowCustomAnswer") } else { true },
+        initial_answer: get_str(v, "initialAnswer"),
+        required: if has_key(v, "required") && !jget(v, "required").is_null() { match jget(v, "required").as_bool() { .Some(b) => Option.Some(b), .None => Option.None } } else { Option.None },
+    }
+}
+
+fn parse_questions(v: std.json.Value) -> Vec<Question> {
+    let out: Vec<Question> = Vec.new()
+    if !v.is_array() { return out }
+    let n: u64 = v.len()
+    let i: u64 = 0u64
+    while i < n {
+        out.push(parse_question(jat(v, i)))
+        i += 1u64
+    }
+    out
+}
+
+fn parse_turn_option(v: std.json.Value) -> TurnOption {
+    TurnOption {
+        decision: get_str(v, "decision"),
+        label: get_str(v, "label"),
+        warning: get_str(v, "warning"),
+        scope: get_str(v, "scope"),
+    }
+}
+
+fn parse_turn_item(v: std.json.Value) -> TurnItem {
+    let opts: Vec<TurnOption> = Vec.new()
+    let has_opts: bool = false
+    let ov: std.json.Value = jget(v, "options")
+    if ov.is_array() {
+        let n: u64 = ov.len()
+        if n > 0u64 { has_opts = true }
+        let i: u64 = 0u64
+        while i < n {
+            opts.push(parse_turn_option(jat(ov, i)))
+            i += 1u64
+        }
+    }
+    TurnItem {
+        item_type: get_str(v, "type"),
+        request_id: get_str(v, "requestId"),
+        status: get_str(v, "status"),
+        prompt: get_str(v, "prompt"),
+        title: get_str(v, "title"),
+        options: opts,
+        has_options: has_opts,
+        questions: parse_questions(jget(v, "questions")),
+    }
+}
+
+fn parse_answer_entry(qid: str, v: std.json.Value) -> AnswerEntry {
+    let vals: Vec<str> = Vec.new()
+    let is_list: bool = false
+    if v.is_array() {
+        is_list = true
+        let n: u64 = v.len()
+        let i: u64 = 0u64
+        while i < n {
+            let s: str = jstr(jat(v, i))
+            vals.push(s)
+            i += 1u64
+        }
+    } else if v.is_object() {
+        let inner: std.json.Value = jget(v, "answers")
+        if inner.is_array() {
+            is_list = true
+            let n: u64 = inner.len()
+            let i: u64 = 0u64
+            while i < n {
+                vals.push(jstr(jat(inner, i)))
+                i += 1u64
+            }
+        }
+    } else if v.is_str() {
+        vals.push(jstr(v))
+    }
+    AnswerEntry { question_id: qid.clone(), values: vals, is_list: is_list }
+}
+
+fn parse_answers(v: std.json.Value) -> Vec<AnswerEntry> {
+    let out: Vec<AnswerEntry> = Vec.new()
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = keys.len()
+            let m: u64 = values.len()
+            let lim: u64 = if n < m { n } else { m }
+            let i: u64 = 0u64
+            while i < lim {
+                let k: str = keys.get(i)
+                let val: std.json.Value = values.get(i).clone()
+                out.push(parse_answer_entry(k, val))
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+fn parse_runtime_request(v: std.json.Value) -> RuntimeRequest {
+    let cap: std.json.Value = jget(v, "responseCapability")
+    let cap_type: str = get_str(cap, "type")
+    let cap_reason: str = get_str(cap, "reason")
+    RuntimeRequest {
+        id: get_str(v, "id"),
+        kind: get_str(v, "kind"),
+        status: get_str(v, "status"),
+        decision: get_opt_str(v, "decision"),
+        capability_type: cap_type,
+        capability_reason: cap_reason,
+        resolved_at: get_opt_str(v, "resolvedAt"),
+        answers: parse_answers(jget(v, "answers")),
+    }
+}
+
+fn parse_projection(v: std.json.Value, thread_id: str) -> Result<ThreadProjection, WsError> {
+    if !v.is_object() {
+        return Result.Err(err(CODE_T3_PROTOCOL, "projecao nao e objeto"))
+    }
+    let thread: std.json.Value = jget(v, "thread")
+    let title: str = if thread.is_object() { get_str(thread, "title") } else { "".clone() }
+    let status: str = if thread.is_object() { get_str(thread, "status") } else { "".clone() }
+    let reqs: Vec<RuntimeRequest> = Vec.new()
+    let rv: std.json.Value = jget(v, "runtimeRequests")
+    if !rv.is_null() {
+        if !rv.is_array() { return Result.Err(err(CODE_T3_PROTOCOL, "runtimeRequests nao e lista")) }
+        let n: u64 = rv.len()
+        let i: u64 = 0u64
+        while i < n {
+            let item: std.json.Value = jat(rv, i)
+            if !item.is_object() { return Result.Err(err(CODE_T3_PROTOCOL, "runtimeRequest nao e objeto")) }
+            reqs.push(parse_runtime_request(item))
+            i += 1u64
+        }
+    }
+    let items: Vec<TurnItem> = Vec.new()
+    let iv: std.json.Value = jget(v, "turnItems")
+    if !iv.is_null() {
+        if !iv.is_array() { return Result.Err(err(CODE_T3_PROTOCOL, "turnItems nao e lista")) }
+        let n: u64 = iv.len()
+        let i: u64 = 0u64
+        while i < n {
+            let item: std.json.Value = jat(iv, i)
+            if !item.is_object() { return Result.Err(err(CODE_T3_PROTOCOL, "turnItem nao e objeto")) }
+            items.push(parse_turn_item(item))
+            i += 1u64
+        }
+    }
+    Result.Ok(ThreadProjection { thread_id: thread_id.clone(), title: title, status: status, runtime_requests: reqs, turn_items: items })
+}
+
+fn rpc_projection_value(base: str, thread_id: str, opts: WsOptions, stop: std.tasks.CancelToken) -> Result<std.json.Value, WsError>
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let conn_res: Result<http.WsConn, WsError> = open_ws(base.clone(), opts.clone())
+    let c: http.WsConn = match move conn_res {
+        .Ok(x) => x,
+        .Err(e) => return Result.Err(e),
+    }
+    defer c.close(http.WsClose.normal(), 500u64)
+    let deadline: u64 = op_deadline(opts.clone())
+    let payload: str = "{\"threadId\":${json_quote(thread_id)},\"fields\":[\"runtimeRequests\",\"turnItems\"]}"
+    let send_dl: u64 = if deadline < dl(5_000u64) { deadline } else { dl(5_000u64) }
+    match send_request(mut c, "1", "orchestration.getThreadProjection", payload, send_dl) {
+        .Ok(_) => (),
+        .Err(e) => return Result.Err(e),
+    }
+    let ex: ExitData = wait_exit(mut c, "1", deadline, opts.clone(), stop)?
+    if ex.success {
+        return Result.Ok(ex.value)
+    }
+    if ex.auth { return Result.Err(err(CODE_TOKEN_SCOPE, ex.message.clone())) }
+    if ex.defect { return Result.Err(err(CODE_T3_PROTOCOL, "defect do T3")) }
+    Result.Err(err(CODE_SERVER_REJECTED, ex.message.clone()))
+}
+
+pub fn projection(base: str, thread_id: str, opts: WsOptions, stop: std.tasks.CancelToken) -> Result<ThreadProjection, WsError>
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    if thread_id.len == 0u64 || thread_id.len > 512u64 {
+        return Result.Err(err(CODE_USAGE, "thread id invalido"))
+    }
+    let v: std.json.Value = match rpc_projection_value(base, thread_id.clone(), opts, stop) {
+        .Ok(x) => x,
+        .Err(e) => return Result.Err(e),
+    }
+    parse_projection(v, thread_id)
+}
+
+fn find_turn_item(p: ThreadProjection, req_id: str, item_type: str) -> Option<TurnItem> {
+    let i: u64 = 0u64
+    while i < p.turn_items.len() {
+        let it: TurnItem = p.turn_items.get(i) ?? empty_turn_item()
+        if it.item_type == item_type && it.request_id == req_id {
+            return Option.Some(it)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn empty_turn_item() -> TurnItem {
+    TurnItem { item_type: "".clone(), request_id: "".clone(), status: "".clone(), prompt: "".clone(), title: "".clone(), options: Vec.new(), has_options: false, questions: Vec.new() }
+}
+
+pub fn pending(base: str, opts: WsOptions, stop: std.tasks.CancelToken) -> Result<Vec<PendingRequest>, WsError>
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let url: str = match validate_base_ws(base.clone()) {
+        .Ok(u) => u,
+        .Err(e) => return Result.Err(e),
+    }
+    let token: str = match read_token() {
+        .Ok(t) => t,
+        .Err(e) => return Result.Err(e),
+    }
+    let snap: std.json.Value = match shell_snapshot(url, token, opts.clone(), stop) {
+        .Ok(x) => x,
+        .Err(e) => return Result.Err(e),
+    }
+    let threads: Vec<SnapshotThread> = snapshot_threads(snap)
+    let out: Vec<PendingRequest> = Vec.new()
+    let i: u64 = 0u64
+    while i < threads.len() {
+        let th: SnapshotThread = threads.get(i) ?? SnapshotThread { id: "".clone(), title: "".clone(), has_pending: false }
+        if th.has_pending {
+            let pr: Result<ThreadProjection, WsError> = projection(base.clone(), th.id.clone(), opts.clone(), stop)
+            match pr {
+                .Ok(p) => {
+                    let title: str = if p.title.len > 0u64 { p.title.clone() } else { th.title.clone() }
+                    append_pending(mut out, p, th.id.clone(), title)
+                },
+                .Err(e) => {
+                    if e.code == CODE_SERVER_REJECTED { } else { return Result.Err(e) }
+                },
+            }
+        }
+        i += 1u64
+    }
+    Result.Ok(move out)
+}
+
+fn append_pending(mut out: Vec<PendingRequest>, p: ThreadProjection, thread_id: str, thread_title: str) {
+    let i: u64 = 0u64
+    while i < p.runtime_requests.len() {
+        let r: RuntimeRequest = p.runtime_requests.get(i) ?? RuntimeRequest {
+            id: "".clone(), kind: "".clone(), status: "".clone(), decision: Option.None,
+            capability_type: "".clone(), capability_reason: "".clone(), resolved_at: Option.None, answers: Vec.new(),
+        }
+        if r.status == "pending" {
+            let cls: str = kind_of(r.kind.clone())
+            if cls != "" {
+                out.push(describe_pending(p.clone(), r, thread_id.clone(), thread_title.clone(), cls))
+            }
+        }
+        i += 1u64
+    }
+}
+
+fn describe_pending(p: ThreadProjection, r: RuntimeRequest, thread_id: str, thread_title: str, cls: str) -> PendingRequest {
+    let summary: str = "".clone()
+    let choices: Vec<Choice> = Vec.new()
+    let questions: Vec<Question> = Vec.new()
+    let answerable: bool = true
+    let reason: str = "".clone()
+    let want_type: str = if cls == "question" { "user_input_request".clone() } else { "approval_request".clone() }
+    match find_turn_item(p, r.id.clone(), want_type) {
+        .None => {
+            answerable = false
+            reason = "T3 Code returned no details for it".clone()
+        },
+        .Some(item) => {
+            if cls == "approval" {
+                let raw: str = if item.prompt.len > 0u64 { item.prompt.clone() } else { item.title.clone() }
+                summary = truncate_summary(raw)
+                let ch: Vec<Choice> = approval_choices(item.options.clone())
+                let k: u64 = 0u64
+                while k < ch.len() {
+                    let c: Choice = ch.get(k) ?? empty_choice()
+                    choices.push(c)
+                    k += 1u64
+                }
+            } else {
+                let qs: Vec<Question> = item.questions.clone()
+                let k: u64 = 0u64
+                while k < qs.len() {
+                    let q: Question = qs.get(k) ?? empty_question()
+                    questions.push(q)
+                    k += 1u64
+                }
+                if qs.len() == 1u64 {
+                    let q: Question = qs.get(0u64) ?? empty_question()
+                    summary = truncate_summary(q.question.clone())
+                    let ch: Vec<Choice> = question_choices(q)
+                    let m: u64 = 0u64
+                    while m < ch.len() {
+                        choices.push(ch.get(m) ?? empty_choice())
+                        m += 1u64
+                    }
+                } else if qs.len() > 1u64 {
+                    let joined: str = ""
+                    let m: u64 = 0u64
+                    while m < qs.len() {
+                        let q: Question = qs.get(m) ?? empty_question()
+                        if m > 0u64 { joined.push(" / ") }
+                        joined.push(q.question)
+                        m += 1u64
+                    }
+                    summary = truncate_summary(joined)
+                    answerable = false
+                    reason = "the request has more than one question".clone()
+                } else {
+                    answerable = false
+                    reason = "T3 Code returned no details for it".clone()
+                }
+            }
+        },
+    }
+    if r.capability_type == "not_resumable" {
+        answerable = false
+        reason = if r.capability_reason.len > 0u64 { r.capability_reason.clone() } else { "not resumable".clone() }
+    }
+    PendingRequest {
+        request_id: r.id.clone(),
+        thread_id: thread_id.clone(),
+        thread_title: thread_title.clone(),
+        kind: cls.clone(),
+        provider_kind: r.kind.clone(),
+        summary: summary,
+        choices: choices,
+        questions: questions,
+        answerable: answerable,
+        unanswerable_reason: reason,
+    }
+}
+
+fn empty_choice() -> Choice {
+    Choice { answer: "".clone(), decision: "".clone(), label: "".clone(), description: "".clone(), warning: "".clone() }
+}
+
+// ---------------------------------------------------------------------------
+// escrita: unico dispatchCommand (runtime-request.respond)
+// ---------------------------------------------------------------------------
+
+fn classify_failure(message: str, tag: str, code: str) -> RespondResult {
+    let m: str = message.clone()
+    if m.contains("was previously rejected") || tag == "OrchestratorCommandPreviouslyRejectedError" {
+        return RespondResult.FailurePreviouslyRejected { detail: m }
+    }
+    if m.contains("is resolved.") {
+        return RespondResult.FailureResolved
+    }
+    if m.contains("is cancelled.") {
+        return RespondResult.FailureCancelled
+    }
+    if m.contains("is expired.") {
+        return RespondResult.FailureExpired
+    }
+    if m.contains("was not found.") {
+        return RespondResult.FailureNotFound
+    }
+    if m.contains("before this runtime request was resolved") || m.contains("Provider session was closed")
+        || m.contains("session was closed") || m.contains("server restarted") || m.contains("was archived")
+        || m.contains("not_resumable") || m.contains("not resumable") {
+        return RespondResult.FailureNotResumable { reason: m }
+    }
+    let _ = code
+    RespondResult.FailureOther { detail: m }
+}
+
+fn respond_command(base: str, payload: str, opts: WsOptions, stop: std.tasks.CancelToken) -> Result<RespondResult, WsError>
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let conn_res: Result<http.WsConn, WsError> = open_ws(base, opts.clone())
+    let c: http.WsConn = match move conn_res {
+        .Ok(x) => x,
+        .Err(e) => {
+            if e.code == CODE_TRANSPORT {
+                return Result.Ok(RespondResult.Transport { reason: e.detail.clone() })
+            }
+            return Result.Err(e)
+        },
+    }
+    defer c.close(http.WsClose.normal(), 500u64)
+    let deadline: u64 = op_deadline(opts.clone())
+    let send_dl: u64 = if deadline < dl(5_000u64) { deadline } else { dl(5_000u64) }
+    match send_request(mut c, "1", "orchestration.dispatchCommand", payload, send_dl) {
+        .Ok(_) => (),
+        .Err(e) => {
+            if e.code == CODE_TRANSPORT {
+                return Result.Ok(RespondResult.Transport { reason: e.detail.clone() })
+            }
+            return Result.Err(e)
+        },
+    }
+    let ex_res: Result<ExitData, WsError> = wait_exit(mut c, "1", deadline, opts.clone(), stop)
+    let ex: ExitData = match ex_res {
+        .Ok(x) => x,
+        .Err(e) => {
+            if e.code == CODE_TRANSPORT {
+                return Result.Ok(RespondResult.Transport { reason: e.detail.clone() })
+            }
+            return Result.Err(e)
+        },
+    }
+    if ex.success {
+        let seq: u64 = ex.value.as_u64() ?? 0u64
+        let seq2: u64 = match jget(ex.value, "sequence").as_u64() {
+            .Some(n) => n,
+            .None => seq,
+        }
+        return Result.Ok(RespondResult.Success { sequence: seq2 })
+    }
+    if ex.auth {
+        return Result.Err(err(CODE_TOKEN_SCOPE, ex.message.clone()))
+    }
+    if ex.defect {
+        return Result.Err(err(CODE_T3_PROTOCOL, "defect do T3"))
+    }
+    Result.Ok(classify_failure(ex.message, ex.tag, ex.code))
+}
+
+fn valid_ident(s: str) -> bool {
+    if s.len == 0u64 || s.len > 1024u64 { return false }
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c <= 0x20u8 || c == 0x7fu8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn approval_payload(command_id: str, thread_id: str, request_id: str, decision: str) -> str {
+    let out: str = "{\"type\":\"runtime-request.respond\",\"commandId\":"
+    out.push(json_quote(command_id))
+    out.push(",\"threadId\":")
+    out.push(json_quote(thread_id))
+    out.push(",\"requestId\":")
+    out.push(json_quote(request_id))
+    out.push(",\"decision\":")
+    out.push(json_quote(decision))
+    out.push("}")
+    out
+}
+
+fn question_payload(command_id: str, thread_id: str, request_id: str, answers_json: str) -> str {
+    let out: str = "{\"type\":\"runtime-request.respond\",\"commandId\":"
+    out.push(json_quote(command_id))
+    out.push(",\"threadId\":")
+    out.push(json_quote(thread_id))
+    out.push(",\"requestId\":")
+    out.push(json_quote(request_id))
+    out.push(",\"answers\":")
+    out.push(answers_json)
+    out.push("}")
+    out
+}
+
+pub fn respond_approval(
+    base: str,
+    thread_id: str,
+    request_id: str,
+    decision: str,
+    command_id: str,
+    opts: WsOptions,
+    stop: std.tasks.CancelToken,
+) -> Result<RespondResult, WsError>
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    if decision != "accept" && decision != "decline" {
+        return Result.Err(err(CODE_INVALID_APPROVAL_RESPONSE, "decisao deve ser accept ou decline"))
+    }
+    if !valid_request_id(request_id) {
+        return Result.Err(err(CODE_INVALID_REQUEST_ID, "request id invalido"))
+    }
+    if !valid_ident(thread_id) || !valid_ident(command_id) {
+        return Result.Err(err(CODE_USAGE, "threadId ou commandId invalido"))
+    }
+    let payload: str = approval_payload(command_id, thread_id, request_id, decision)
+    respond_command(base, payload, opts, stop)
+}
+
+pub fn respond_question(
+    base: str,
+    thread_id: str,
+    request_id: str,
+    answers: QuestionAnswer,
+    command_id: str,
+    opts: WsOptions,
+    stop: std.tasks.CancelToken,
+) -> Result<RespondResult, WsError>
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    if !valid_request_id(request_id) {
+        return Result.Err(err(CODE_INVALID_REQUEST_ID, "request id invalido"))
+    }
+    if !valid_ident(thread_id) || !valid_ident(command_id) {
+        return Result.Err(err(CODE_USAGE, "threadId ou commandId invalido"))
+    }
+    if answers.question_id.len() == 0u64 || answers.values.len() == 0u64 {
+        return Result.Err(err(CODE_INVALID_ANSWER, "resposta vazia"))
+    }
+    let i: u64 = 0u64
+    while i < answers.values.len() {
+        let v: str = answers.values.get(i) ?? "".clone()
+        if v.len() == 0u64 || v.len() > 16_384u64 || has_nul(v) {
+            return Result.Err(err(CODE_INVALID_ANSWER, "resposta invalida"))
+        }
+        i += 1u64
+    }
+    let payload: str = question_payload(command_id, thread_id, request_id, question_answer_json(answers))
+    respond_command(base, payload, opts, stop)
+}

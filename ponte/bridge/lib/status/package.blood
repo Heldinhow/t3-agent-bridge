@@ -1,0 +1,10 @@
+Package {
+    name: "status"
+    version: "0.1.0"
+    src: "."
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "mcp", source: .Path { path: "../mcp" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mailbox", source: .Path { path: "../mailbox" }, caps: [.Fs, .Clock, .Process, .Stdio, .Scheduler], allow_ffi: true }
+    ]
+}

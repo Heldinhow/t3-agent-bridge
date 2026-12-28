@@ -1,0 +1,1456 @@
+// Arbitro de uso unico sobre o banco (store) e o cliente ws_t3.
+// O canal e parametro; o modulo nao conhece bot nem TOTP (fase 6). A trava
+// local (claim_request/claim_by_ref) vem antes de qualquer envio: erro do
+// banco nunca vira aprovacao. Depois do envio, a unica fonte de verdade sobre
+// a decisao aplicada e a projecao do T3.
+namespace arbiter
+
+@derive(std.Eq, std.Show)
+pub struct ArbiterOptions {
+    pub base: str,
+    pub rules: Vec<events.ChannelRule>,
+    pub locale: events.Locale = events.Locale.PtBr,
+    pub ws: ws_t3.WsOptions = ws_t3.WsOptions {},
+    // Pontos de parada para a prova de queda do binario de teste; zero em producao.
+    pub test_gate_after_claim_ms: u64 = 0u64,
+    pub test_gate_after_send_ms: u64 = 0u64,
+    pub test_gate_marker: str = "",
+}
+
+fn test_gate(opts: ArbiterOptions, after_claim: bool) -> () needs { std.sys.Fs, std.sys.Clock } {
+    let ms: u64 = if after_claim { opts.test_gate_after_claim_ms } else { opts.test_gate_after_send_ms }
+    if ms == 0u64 { return () }
+    if opts.test_gate_marker.len > 0u64 {
+        let txt: str = if after_claim { "claim:${ms}\n".clone() } else { "send:${ms}\n".clone() }
+        let b: [u8] = txt
+        let _ = std.sys.Fs.write_durable(opts.test_gate_marker.clone(), b, std.os.SyncMode.Stable) ?? ()
+    }
+    std.time.sleep(std.time.millis(ms.to_i64()))
+}
+
+@derive(std.Eq, std.Show)
+pub struct ApprovalCall {
+    pub channel: str,
+    pub request_id: str,
+    pub response: str,
+    pub user_approved: bool,
+    pub answer_id: str,
+    pub code: Option<str> = Option.None,
+    // Validacao de ref do inbox (opcional; ausente nos chamadores antigos).
+    pub ref_id: Option<str> = Option.None,
+    // TOTP: codigo informado, se o canal exige autenticador e o segredo cadastrado.
+    pub totp: Option<str> = Option.None,
+    pub totp_required: bool = false,
+    pub totp_secret: Option<str> = Option.None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct QuestionCall {
+    pub channel: str,
+    pub request_id: str,
+    pub text: str,
+    pub answer_id: str,
+    pub user_approved: bool = false,
+    pub code: Option<str> = Option.None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct AnswerResult {
+    pub answered: bool,
+    pub request_id: str,
+    pub thread_id: str,
+    pub kind: str,
+    pub decision: str,
+    pub outcome: str,
+    pub winner_channel: Option<str>,
+    pub winner_decision: Option<str>,
+    pub code: Option<str>,
+    pub error: Option<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct RecoverySummary {
+    pub total: u64,
+    pub confirmed: u64,
+    pub already_decided: u64,
+    pub cancelled: u64,
+    pub expired: u64,
+    pub failed: u64,
+    pub transport: u64,
+    pub resent: u64,
+    pub error: str,
+}
+
+// ---------------------------------------------------------------------------
+// utilidades
+// ---------------------------------------------------------------------------
+
+fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+fn store_error_name(e: store.StoreError) -> str {
+    match e {
+        store.StoreError.Corrupt => "CORRUPT".clone(),
+        store.StoreError.SchemaTooNew => "SCHEMA_TOO_NEW".clone(),
+        store.StoreError.Missing => "MISSING".clone(),
+        store.StoreError.AlreadyExists => "ALREADY_EXISTS".clone(),
+        store.StoreError.InvalidInput => "INVALID_INPUT".clone(),
+        store.StoreError.Busy => "BUSY".clone(),
+        store.StoreError.Full => "FULL".clone(),
+        store.StoreError.Io => "IO".clone(),
+    }
+}
+
+fn strip_answer(d: str) -> str {
+    if d.starts_with("answer:") {
+        return "answer".clone()
+    }
+    if d == "answer" { return "answer".clone() }
+    d.clone()
+}
+
+fn kind_from_decision(d: str) -> str {
+    if d.starts_with("answer:") || d == "answer" { return "question".clone() }
+    "approval".clone()
+}
+
+fn result_basic(
+    request_id: str,
+    thread_id: str,
+    kind: str,
+    decision: str,
+    outcome: str,
+    code: Option<str>,
+    error: Option<str>,
+) -> AnswerResult {
+    let answered: bool = outcome == "confirmed"
+    AnswerResult {
+        answered: answered,
+        request_id: request_id.clone(),
+        thread_id: thread_id.clone(),
+        kind: kind.clone(),
+        decision: decision.clone(),
+        outcome: outcome.clone(),
+        winner_channel: Option.None,
+        winner_decision: Option.None,
+        code: code.clone(),
+        error: error.clone(),
+    }
+}
+
+fn failed_result(request_id: str, thread_id: str, kind: str, decision: str, code: str, error: str) -> AnswerResult {
+    result_basic(request_id, thread_id, kind, decision, "failed".clone(), Option.Some(code.clone()), Option.Some(error.clone()))
+}
+
+fn transport_result(request_id: str, thread_id: str, kind: str, decision: str, code: str, error: str) -> AnswerResult {
+    result_basic(request_id, thread_id, kind, decision, "transport".clone(), Option.Some(code.clone()), Option.Some(error.clone()))
+}
+
+// ---------------------------------------------------------------------------
+// operacoes no banco (o Store fica sob o mutex compartilhado do daemon)
+// ---------------------------------------------------------------------------
+
+fn db_claim(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    request_id: str,
+    channel: str,
+    decision: str,
+    answer_id: str,
+    code: Option<str>,
+    ref_id: Option<str>,
+    totp_step: Option<i64>,
+    now: i64,
+) -> Result<store.ClaimResult, store.StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<store.ClaimResult, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<store.ClaimResult, store.StoreError>>(db, |mut st: store.Store| -> Result<store.ClaimResult, store.StoreError> {
+        let r: Result<store.ClaimResult, store.StoreError> = try {
+            match code.clone() {
+                .Some(c) => {
+                    if c.len() > 0u64 {
+                        Result.Ok(store.claim_by_ref_gated(mut st, channel.clone(), ref_id.clone(), c, decision.clone(), answer_id.clone(), now, totp_step, totp.MAX_FAILURES, totp.FAIL_WINDOW_MS, totp.LOCK_MS)?)
+                    } else {
+                        Result.Ok(store.claim_request(mut st, request_id.clone(), channel.clone(), decision.clone(), answer_id.clone(), now)?)
+                    }
+                },
+                .None => Result.Ok(store.claim_request(mut st, request_id.clone(), channel.clone(), decision.clone(), answer_id.clone(), now)?),
+            }
+        } catch { e => Result.Err(e) }
+        r
+    })
+    res
+}
+
+fn db_lookup_duplicate(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>, channel: str, answer_id: str,
+) -> Result<Option<store.ClaimResult>, store.StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex<store.Store, Result<Option<store.ClaimResult>, store.StoreError>>(db, |mut st: store.Store| -> Result<Option<store.ClaimResult>, store.StoreError> {
+        let r: Result<Option<store.ClaimResult>, store.StoreError> = try {
+            Result.Ok(store.lookup_duplicate_answer(mut st, channel.clone(), answer_id.clone())?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+}
+
+fn db_totp_get(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>, channel: str,
+) -> Result<store.TotpStoreState, store.StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex<store.Store, Result<store.TotpStoreState, store.StoreError>>(db, |mut st: store.Store| -> Result<store.TotpStoreState, store.StoreError> {
+        let r: Result<store.TotpStoreState, store.StoreError> = try {
+            Result.Ok(store.totp_get(mut st, channel.clone())?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+}
+
+fn db_totp_fail(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>, channel: str, now: i64,
+) -> Result<store.TotpFailOutcome, store.StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex<store.Store, Result<store.TotpFailOutcome, store.StoreError>>(db, |mut st: store.Store| -> Result<store.TotpFailOutcome, store.StoreError> {
+        let r: Result<store.TotpFailOutcome, store.StoreError> = try {
+            Result.Ok(store.totp_fail(mut st, channel.clone(), now, totp.MAX_FAILURES, totp.FAIL_WINDOW_MS, totp.LOCK_MS)?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+}
+
+fn db_request_info(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    request_id: str,
+) -> Result<Option<store.RequestInfo>, store.StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<Option<store.RequestInfo>, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<Option<store.RequestInfo>, store.StoreError>>(db, |mut st: store.Store| -> Result<Option<store.RequestInfo>, store.StoreError> {
+        let r: Result<Option<store.RequestInfo>, store.StoreError> = try {
+            Result.Ok(store.request_info(mut st, request_id.clone())?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+    res
+}
+
+fn db_finish(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    request_id: str,
+    outcome: store.FinishOutcome,
+    now: i64,
+    df: Option<str>,
+    of: Option<str>,
+    notice: Option<store.NoticeSpec>,
+) -> Result<store.FinishResult, store.StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<store.FinishResult, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<store.FinishResult, store.StoreError>>(db, |mut st: store.Store| -> Result<store.FinishResult, store.StoreError> {
+        let r: Result<store.FinishResult, store.StoreError> = try {
+            Result.Ok(store.finish_request(mut st, request_id.clone(), outcome, now, df.clone(), of.clone(), notice.clone())?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+    res
+}
+
+fn db_record_event(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    fact_id: str,
+    fact_type: str,
+    payloads: Vec<store.ChannelPayload>,
+    now: i64,
+) -> Result<store.RecordResult, store.StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<store.RecordResult, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<store.RecordResult, store.StoreError>>(db, |mut st: store.Store| -> Result<store.RecordResult, store.StoreError> {
+        let r: Result<store.RecordResult, store.StoreError> = try {
+            Result.Ok(store.record_event(mut st, fact_id.clone(), fact_type.clone(), payloads.clone(), Option.None, Option.None, now)?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+    res
+}
+
+fn notify_expired(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: ArbiterOptions,
+    request_id: str,
+    kind: str,
+    decision: str,
+) -> AnswerResult needs { std.sys.Fs, std.sys.Clock } {
+    let now: i64 = now_ms()
+    let fact_id: str = events.input_resolved_fact_id(request_id.clone())
+    let nk: str = events.normalize_kind(kind.clone())
+    let payloads: Vec<store.ChannelPayload> = events.resolved_payloads(opts.rules.clone(), fact_id.clone(), events.iso_from_ms(now), Option.None, nk, opts.locale)
+    let _ = db_record_event(db, fact_id, events.TAG_REQUEST_RESOLVED.clone(), payloads, now)
+    result_basic(request_id, "".clone(), kind, decision, "expired".clone(), Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request expired".clone()))
+}
+
+fn db_unfinished(db: view std.sync.Shared<std.sync.Mutex<store.Store>>) -> Result<Vec<store.UnfinishedRequest>, store.StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<Vec<store.UnfinishedRequest>, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.UnfinishedRequest>, store.StoreError>>(db, |mut st: store.Store| -> Result<Vec<store.UnfinishedRequest>, store.StoreError> {
+        let r: Result<Vec<store.UnfinishedRequest>, store.StoreError> = try {
+            Result.Ok(store.unfinished_requests(mut st)?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+    res
+}
+
+// ---------------------------------------------------------------------------
+// fechamento local + aviso request.resolved (identidade do events)
+// ---------------------------------------------------------------------------
+
+fn result_from_info(info: store.RequestInfo, kind: str, decision: str) -> AnswerResult {
+    let u_norm: str = if info.estado == "confirmado" { "confirmed".clone() }
+        else if info.estado == "ja_decidido" { "already_decided".clone() }
+        else if info.estado == "expirado" { "expired".clone() }
+        else if info.estado == "cancelado" { "cancelled".clone() }
+        else if info.estado == "falhou" { "failed".clone() }
+        else if info.estado == "reivindicado" { "duplicate".clone() }
+        else { "failed".clone() }
+    let wc: Option<str> = match info.canal_vencedor {
+        .Some(c) => if c.len > 0u64 { Option.Some(c.clone()) } else { info.origem_final.clone() },
+        .None => info.origem_final.clone(),
+    }
+    let wd: Option<str> = match info.decisao_final {
+        .Some(d) => Option.Some(strip_answer(d)),
+        .None => match info.decisao {
+            .Some(d) => Option.Some(strip_answer(d)),
+            .None => Option.None,
+        },
+    }
+    let code: Option<str> = if u_norm == "expired" || u_norm == "cancelled" { Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND) } else { Option.None }
+    let err: Option<str> = if u_norm == "expired" { Option.Some("request expired".clone()) }
+        else if u_norm == "cancelled" { Option.Some("request cancelled".clone()) }
+        else if u_norm == "failed" { Option.Some("request failed".clone()) }
+        else { Option.None }
+    AnswerResult {
+        answered: u_norm == "confirmed",
+        request_id: info.id.clone(),
+        thread_id: info.thread.clone(),
+        kind: kind.clone(),
+        decision: strip_answer(decision),
+        outcome: u_norm,
+        winner_channel: wc,
+        winner_decision: wd,
+        code: code,
+        error: err,
+    }
+}
+
+fn finish_with_notice(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: ArbiterOptions,
+    request_id: str,
+    thread_id: str,
+    kind: str,
+    decision: str,
+    provider_kind: str,
+    title: str,
+    fin: store.FinishOutcome,
+    result_outcome: str,
+    df: Option<str>,
+    of: Option<str>,
+    code: Option<str>,
+    error: Option<str>,
+    winner_channel: Option<str>,
+    winner_decision: Option<str>,
+) -> AnswerResult needs { std.sys.Fs, std.sys.Clock } {
+    let now: i64 = now_ms()
+    let fact_id: str = events.input_resolved_fact_id(request_id.clone())
+    let occurred: str = events.iso_from_ms(now)
+    let nk: str = events.normalize_kind(if provider_kind.len > 0u64 { provider_kind.clone() } else { kind.clone() })
+    let title_opt: Option<str> = if title.len > 0u64 { events.clean_title(title) } else { Option.None }
+    let payloads: Vec<store.ChannelPayload> = events.resolved_payloads(opts.rules.clone(), fact_id.clone(), occurred, title_opt, nk, opts.locale)
+    let spec: store.NoticeSpec = store.NoticeSpec {
+        fact_id: fact_id.clone(),
+        fact_type: events.TAG_REQUEST_RESOLVED.clone(),
+        payloads: payloads,
+        stream: Option.None,
+        cursor: Option.None,
+    }
+    let fr: Result<store.FinishResult, store.StoreError> = db_finish(db, request_id.clone(), fin, now, df.clone(), of.clone(), Option.Some(spec))
+    match fr {
+        .Ok(store.FinishResult.Finished) => AnswerResult {
+            answered: result_outcome == "confirmed",
+            request_id: request_id.clone(),
+            thread_id: thread_id.clone(),
+            kind: kind.clone(),
+            decision: strip_answer(decision),
+            outcome: result_outcome.clone(),
+            winner_channel: winner_channel.clone(),
+            winner_decision: winner_decision.clone(),
+            code: code.clone(),
+            error: error.clone(),
+        },
+        .Ok(store.FinishResult.AlreadyFinished) => {
+            match db_request_info(db, request_id.clone()) {
+                .Ok(Option.Some(info)) => result_from_info(info, kind, decision),
+                _ => failed_result(request_id, thread_id, kind, decision, "STORE_ERROR".clone(), "request ja encerrado".clone()),
+            }
+        },
+        .Ok(store.FinishResult.NotFound) => failed_result(request_id, thread_id, kind, decision, ws_t3.CODE_REQUEST_NOT_FOUND.clone(), "request not found".clone()),
+        .Ok(store.FinishResult.Invalid) => failed_result(request_id, thread_id, kind, decision, "STORE_ERROR".clone(), "finish invalido".clone()),
+        .Err(e) => failed_result(request_id, thread_id, kind, decision, "STORE_ERROR".clone(), store_error_name(e)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// preflight e envio (aprovacao)
+// ---------------------------------------------------------------------------
+
+fn find_runtime(p: ws_t3.ThreadProjection, id: str) -> Option<ws_t3.RuntimeRequest> {
+    let i: u64 = 0u64
+    while i < p.runtime_requests.len() {
+        let r: ws_t3.RuntimeRequest = p.runtime_requests.get(i) ?? empty_runtime()
+        if r.id == id { return Option.Some(r) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn empty_runtime() -> ws_t3.RuntimeRequest {
+    ws_t3.RuntimeRequest { id: "".clone(), kind: "".clone(), status: "".clone(), decision: Option.None, capability_type: "".clone(), capability_reason: "".clone(), resolved_at: Option.None, answers: Vec.new() }
+}
+
+fn find_item(p: ws_t3.ThreadProjection, id: str, item_type: str) -> Option<ws_t3.TurnItem> {
+    let i: u64 = 0u64
+    while i < p.turn_items.len() {
+        let it: ws_t3.TurnItem = p.turn_items.get(i) ?? empty_item()
+        if it.item_type == item_type && it.request_id == id { return Option.Some(it) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn empty_item() -> ws_t3.TurnItem {
+    ws_t3.TurnItem { item_type: "".clone(), request_id: "".clone(), status: "".clone(), prompt: "".clone(), title: "".clone(), options: Vec.new(), has_options: false, questions: Vec.new() }
+}
+
+enum Preflight {
+    Send,
+    Finish {
+        fin: store.FinishOutcome,
+        result_outcome: str,
+        df: Option<str>,
+        of: Option<str>,
+        code: Option<str>,
+        error: Option<str>,
+        winner_channel: Option<str>,
+        winner_decision: Option<str>,
+        provider_kind: str,
+        title: str,
+    },
+}
+
+fn pf_finish(fin: store.FinishOutcome, result_outcome: str, df: Option<str>, of: Option<str>, code: str, error: str, winner_channel: Option<str>, winner_decision: Option<str>, provider_kind: str, title: str) -> Preflight {
+    Preflight.Finish { fin: fin, result_outcome: result_outcome.clone(), df: df.clone(), of: of.clone(), code: Option.Some(code.clone()), error: Option.Some(error.clone()), winner_channel: winner_channel.clone(), winner_decision: winner_decision.clone(), provider_kind: provider_kind.clone(), title: title.clone() }
+}
+
+fn pf_finish_nocode(fin: store.FinishOutcome, result_outcome: str, df: Option<str>, of: Option<str>, winner_channel: Option<str>, winner_decision: Option<str>, provider_kind: str, title: str) -> Preflight {
+    Preflight.Finish { fin: fin, result_outcome: result_outcome.clone(), df: df.clone(), of: of.clone(), code: Option.None, error: Option.None, winner_channel: winner_channel.clone(), winner_decision: winner_decision.clone(), provider_kind: provider_kind.clone(), title: title.clone() }
+}
+
+fn preflight_approval(p: ws_t3.ThreadProjection, request_id: str, channel: str, intended: str) -> Preflight {
+    let title: str = p.title.clone()
+    match find_runtime(p.clone(), request_id.clone()) {
+        .None => pf_finish(store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, ws_t3.CODE_REQUEST_NOT_FOUND.clone(), "request not found in T3".clone(), Option.None, Option.None, "approval".clone(), title),
+        .Some(r) => {
+            let pk: str = if r.kind.len > 0u64 { r.kind.clone() } else { "approval".clone() }
+            if r.status == "resolved" {
+                match r.decision.clone() {
+                    .Some(d) => {
+                        if d == intended {
+                            pf_finish_nocode(store.FinishOutcome.Confirmed, "confirmed".clone(), Option.Some(intended.clone()), Option.Some(channel.clone()), Option.Some(channel.clone()), Option.Some(intended.clone()), pk, title)
+                        } else if d.len > 0u64 {
+                            pf_finish_nocode(store.FinishOutcome.AlreadyDecided, "already_decided".clone(), Option.Some(d.clone()), Option.Some("external".clone()), Option.Some("external".clone()), Option.Some(d.clone()), pk, title)
+                        } else {
+                            pf_finish_nocode(store.FinishOutcome.AlreadyDecided, "already_decided".clone(), Option.Some("resolved".clone()), Option.Some("external".clone()), Option.Some("external".clone()), Option.Some("resolved".clone()), pk, title)
+                        }
+                    },
+                    .None => pf_finish_nocode(store.FinishOutcome.AlreadyDecided, "already_decided".clone(), Option.Some("resolved".clone()), Option.Some("external".clone()), Option.Some("external".clone()), Option.Some("resolved".clone()), pk, title),
+                }
+            } else if r.status == "cancelled" {
+                pf_finish(store.FinishOutcome.Cancelled, "cancelled".clone(), Option.None, Option.None, ws_t3.CODE_REQUEST_NOT_FOUND.clone(), "request cancelled in T3".clone(), Option.None, Option.None, pk, title)
+            } else if r.status == "expired" {
+                pf_finish(store.FinishOutcome.Expired, "expired".clone(), Option.None, Option.None, ws_t3.CODE_REQUEST_NOT_FOUND.clone(), "request expired in T3".clone(), Option.None, Option.None, pk, title)
+            } else if r.status == "pending" {
+                if r.capability_type == "not_resumable" {
+                    let reason: str = if r.capability_reason.len > 0u64 { r.capability_reason.clone() } else { "not resumable".clone() }
+                    pf_finish(store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, ws_t3.CODE_NOT_ANSWERABLE.clone(), reason, Option.None, Option.None, pk, title)
+                } else {
+                    match find_item(p.clone(), request_id.clone(), "approval_request".clone()) {
+                        .None => pf_finish(store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, ws_t3.CODE_DETAILS_UNAVAILABLE.clone(), "T3 returned no details for it".clone(), Option.None, Option.None, pk, title),
+                        .Some(item) => {
+                            if item.has_options && !ws_t3.decision_offered(item, intended.clone()) {
+                                pf_finish(store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, ws_t3.CODE_DECISION_NOT_OFFERED.clone(), "decision not offered".clone(), Option.None, Option.None, pk, title)
+                            } else {
+                                Preflight.Send
+                            }
+                        },
+                    }
+                }
+            } else {
+                pf_finish(store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, ws_t3.CODE_REQUEST_NOT_FOUND.clone(), "request not pending in T3".clone(), Option.None, Option.None, pk, title)
+            }
+        },
+    }
+}
+
+fn run_approval_preflight_result(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: ArbiterOptions,
+    thread_id: str,
+    request_id: str,
+    kind: str,
+    decision: str,
+    pf: Preflight,
+    stop: std.tasks.CancelToken,
+) -> AnswerResult
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    match pf {
+        Preflight.Send => transport_result(request_id, thread_id, kind, decision, ws_t3.CODE_TRANSPORT.clone(), "send esperado".clone()),
+        Preflight.Finish { fin, result_outcome, df, of, code, error, winner_channel, winner_decision, provider_kind, title } => {
+            let _ = stop
+            finish_with_notice(db, opts, request_id, thread_id, kind, decision, provider_kind, title, fin, result_outcome, df, of, code, error, winner_channel, winner_decision)
+        },
+    }
+}
+
+// Processa o resultado do dispatch de aprovacao (inclusive confirmacao).
+fn handle_approval_respond(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: ArbiterOptions,
+    thread_id: str,
+    request_id: str,
+    channel: str,
+    intended: str,
+    command_id: str,
+    kind: str,
+    provider_kind: str,
+    title: str,
+    rr: ws_t3.RespondResult,
+    attempt: u64,
+    stop: std.tasks.CancelToken,
+) -> AnswerResult
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    match rr {
+        ws_t3.RespondResult.Transport { reason } => transport_result(request_id, thread_id, kind, intended, ws_t3.CODE_TRANSPORT.clone(), reason.clone()),
+        ws_t3.RespondResult.FailureOther { detail } => finish_with_notice(db, opts, request_id, thread_id, kind, intended, provider_kind, title, store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_SERVER_REJECTED.clone()), Option.Some(detail.clone()), Option.None, Option.None),
+        ws_t3.RespondResult.FailureNotResumable { reason } => finish_with_notice(db, opts, request_id, thread_id, kind, intended, provider_kind, title, store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_NOT_ANSWERABLE.clone()), Option.Some(reason.clone()), Option.None, Option.None),
+        ws_t3.RespondResult.FailureNotFound => finish_with_notice(db, opts, request_id, thread_id, kind, intended, provider_kind, title, store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request not found in T3".clone()), Option.None, Option.None),
+        ws_t3.RespondResult.FailureCancelled => finish_with_notice(db, opts, request_id, thread_id, kind, intended, provider_kind, title, store.FinishOutcome.Cancelled, "cancelled".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request cancelled in T3".clone()), Option.None, Option.None),
+        ws_t3.RespondResult.FailureExpired => finish_with_notice(db, opts, request_id, thread_id, kind, intended, provider_kind, title, store.FinishOutcome.Expired, "expired".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request expired in T3".clone()), Option.None, Option.None),
+        ws_t3.RespondResult.FailureResolved => {
+            settle_after_rejection(db, opts, thread_id, request_id, channel, intended, kind, provider_kind, title, true, false, "".clone(), stop)
+        },
+        ws_t3.RespondResult.FailurePreviouslyRejected { detail } => {
+            settle_after_rejection(db, opts, thread_id, request_id, channel, intended, kind, provider_kind, title, true, true, detail, stop)
+        },
+        ws_t3.RespondResult.Success { sequence } => {
+            let _ = sequence
+            test_gate(opts.clone(), false)
+            confirm_approval_after_success(db, opts, thread_id, request_id, channel, intended, command_id, kind, provider_kind, title, attempt, stop)
+        },
+    }
+}
+
+// Depois de FailureResolved/PreviouslyRejected: le a projecao para decidir o fechamento.
+fn settle_after_rejection(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: ArbiterOptions,
+    thread_id: str,
+    request_id: str,
+    channel: str,
+    intended: str,
+    kind: str,
+    provider_kind: str,
+    title: str,
+    resolved_is_already: bool,
+    reject_pending: bool,
+    reject_detail: str,
+    stop: std.tasks.CancelToken,
+) -> AnswerResult
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let pr: Result<ws_t3.ThreadProjection, ws_t3.WsError> = ws_t3.projection(opts.base.clone(), thread_id.clone(), opts.ws.clone(), stop)
+    let p: ws_t3.ThreadProjection = match pr {
+        .Ok(x) => x,
+        .Err(e) => return transport_result(request_id, thread_id, kind, intended, e.code.clone(), e.detail.clone()),
+    }
+    let ttl: str = if p.title.len > 0u64 { p.title.clone() } else { title.clone() }
+    match find_runtime(p, request_id.clone()) {
+        .None => finish_with_notice(db, opts, request_id, thread_id, kind, intended, provider_kind, ttl, store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request not found in T3".clone()), Option.None, Option.None),
+        .Some(r) => {
+            let pk: str = if r.kind.len > 0u64 { r.kind.clone() } else { provider_kind.clone() }
+            if r.status == "resolved" {
+                let d: str = match r.decision.clone() { .Some(x) => if x.len > 0u64 { x } else { "resolved".clone() }, .None => "resolved".clone() }
+                if resolved_is_already {
+                    // Nosso comando foi recusado porque o pedido ja estava resolvido: perdeu a corrida.
+                    finish_with_notice(db, opts, request_id, thread_id, kind, intended, pk, ttl, store.FinishOutcome.AlreadyDecided, "already_decided".clone(), Option.Some(d.clone()), Option.Some("external".clone()), Option.None, Option.None, Option.Some("external".clone()), Option.Some(d))
+                } else if kind == "question" {
+                    // decide na confirmacao com a resposta esperada; aqui so fecha por decisao textual
+                    finish_with_notice(db, opts, request_id, thread_id, kind, intended, pk, ttl, store.FinishOutcome.AlreadyDecided, "already_decided".clone(), Option.Some(d.clone()), Option.Some("external".clone()), Option.None, Option.None, Option.Some("external".clone()), Option.Some(d))
+                } else if (match r.decision { Option.Some { value } => value == intended, Option.None => false }) {
+                    finish_with_notice(db, opts, request_id, thread_id, kind, intended, pk, ttl, store.FinishOutcome.Confirmed, "confirmed".clone(), Option.Some(intended.clone()), Option.Some(channel.clone()), Option.None, Option.None, Option.Some(channel.clone()), Option.Some(intended.clone()))
+                } else {
+                    finish_with_notice(db, opts, request_id, thread_id, kind, intended, pk, ttl, store.FinishOutcome.AlreadyDecided, "already_decided".clone(), Option.Some(d.clone()), Option.Some("external".clone()), Option.None, Option.None, Option.Some("external".clone()), Option.Some(d))
+                }
+            } else if r.status == "cancelled" {
+                finish_with_notice(db, opts, request_id, thread_id, kind, intended, pk, ttl, store.FinishOutcome.Cancelled, "cancelled".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request cancelled in T3".clone()), Option.None, Option.None)
+            } else if r.status == "expired" {
+                finish_with_notice(db, opts, request_id, thread_id, kind, intended, pk, ttl, store.FinishOutcome.Expired, "expired".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request expired in T3".clone()), Option.None, Option.None)
+            } else if reject_pending {
+                let det: str = if reject_detail.len > 0u64 { reject_detail.clone() } else { "command previously rejected".clone() }
+                finish_with_notice(db, opts, request_id, thread_id, kind, intended, pk, ttl, store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_SERVER_REJECTED.clone()), Option.Some(det), Option.None, Option.None)
+            } else {
+                transport_result(request_id, thread_id, kind, intended, ws_t3.CODE_TRANSPORT.clone(), "projecao ainda pendente apos recusa".clone())
+            }
+        },
+    }
+}
+
+fn confirm_approval_after_success(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: ArbiterOptions,
+    thread_id: str,
+    request_id: str,
+    channel: str,
+    intended: str,
+    command_id: str,
+    kind: str,
+    provider_kind: str,
+    title: str,
+    attempt_in: u64,
+    stop: std.tasks.CancelToken,
+) -> AnswerResult
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let attempt: u64 = attempt_in
+    while attempt < 3u64 {
+        let pr: Result<ws_t3.ThreadProjection, ws_t3.WsError> = ws_t3.projection(opts.base.clone(), thread_id.clone(), opts.ws.clone(), stop)
+        let p: ws_t3.ThreadProjection = match pr {
+            .Ok(x) => x,
+            .Err(e) => return transport_result(request_id, thread_id, kind, intended, e.code.clone(), e.detail.clone()),
+        }
+        let ttl: str = if p.title.len > 0u64 { p.title.clone() } else { title.clone() }
+        match find_runtime(p, request_id.clone()) {
+            .None => return finish_with_notice(db, opts, request_id, thread_id, kind, intended, provider_kind, ttl, store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request not found in T3".clone()), Option.None, Option.None),
+            .Some(r) => {
+                let pk: str = if r.kind.len > 0u64 { r.kind.clone() } else { provider_kind.clone() }
+                if r.status == "resolved" {
+                    let matches: bool = match r.decision { .Some(value) => value == intended, .None => false }
+                    if matches {
+                        return finish_with_notice(db, opts, request_id, thread_id, kind, intended, pk, ttl, store.FinishOutcome.Confirmed, "confirmed".clone(), Option.Some(intended.clone()), Option.Some(channel.clone()), Option.None, Option.None, Option.Some(channel.clone()), Option.Some(intended.clone()))
+                    }
+                    let d: str = match r.decision.clone() { .Some(x) => if x.len > 0u64 { x } else { "resolved".clone() }, .None => "resolved".clone() }
+                    return finish_with_notice(db, opts, request_id, thread_id, kind, intended, pk, ttl, store.FinishOutcome.AlreadyDecided, "already_decided".clone(), Option.Some(d.clone()), Option.Some("external".clone()), Option.None, Option.None, Option.Some("external".clone()), Option.Some(d))
+                } else if r.status == "cancelled" {
+                    return finish_with_notice(db, opts, request_id, thread_id, kind, intended, pk, ttl, store.FinishOutcome.Cancelled, "cancelled".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request cancelled in T3".clone()), Option.None, Option.None)
+                } else if r.status == "expired" {
+                    return finish_with_notice(db, opts, request_id, thread_id, kind, intended, pk, ttl, store.FinishOutcome.Expired, "expired".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request expired in T3".clone()), Option.None, Option.None)
+                } else if r.status == "pending" {
+                    if attempt >= 2u64 {
+                        return transport_result(request_id, thread_id, kind, intended, ws_t3.CODE_TRANSPORT.clone(), "projecao ainda pendente".clone())
+                    }
+                    // Reenvia EXATAMENTE o mesmo commandId e a mesma decisao; nunca troca decisao.
+                    let rr: Result<ws_t3.RespondResult, ws_t3.WsError> = ws_t3.respond_approval(opts.base.clone(), thread_id.clone(), request_id.clone(), intended.clone(), command_id.clone(), opts.ws.clone(), stop)
+                    match rr {
+                        .Err(e) => return transport_result(request_id, thread_id, kind, intended, e.code.clone(), e.detail.clone()),
+                        .Ok(ws_t3.RespondResult.Success { sequence }) => {
+                            let _ = sequence
+                            std.time.sleep(std.time.millis(50i64))
+                        },
+                        .Ok(other) => return handle_approval_respond(db, opts, thread_id, request_id, channel, intended, command_id, kind, pk, ttl, other, 3u64, stop),
+                    }
+                } else {
+                    return finish_with_notice(db, opts, request_id, thread_id, kind, intended, provider_kind, ttl, store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request not pending in T3".clone()), Option.None, Option.None)
+                }
+            },
+        }
+        attempt += 1u64
+    }
+    transport_result(request_id, thread_id, kind, intended, ws_t3.CODE_TRANSPORT.clone(), "confirmacao incerta".clone())
+}
+
+fn send_approval_and_handle(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: ArbiterOptions,
+    thread_id: str,
+    request_id: str,
+    channel: str,
+    intended: str,
+    command_id: str,
+    kind: str,
+    provider_kind: str,
+    title: str,
+    stop: std.tasks.CancelToken,
+) -> AnswerResult
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let rr: Result<ws_t3.RespondResult, ws_t3.WsError> = ws_t3.respond_approval(opts.base.clone(), thread_id.clone(), request_id.clone(), intended.clone(), command_id.clone(), opts.ws.clone(), stop)
+    match rr {
+        .Err(e) => transport_result(request_id, thread_id, kind, intended, e.code.clone(), e.detail.clone()),
+        .Ok(x) => handle_approval_respond(db, opts, thread_id, request_id, channel, intended, command_id, kind, provider_kind, title, x, 0u64, stop),
+    }
+}
+
+
+fn finish_projection_error(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: ArbiterOptions,
+    thread_id: str,
+    request_id: str,
+    kind: str,
+    decision: str,
+    e: ws_t3.WsError,
+) -> AnswerResult needs { std.sys.Fs, std.sys.Clock } {
+    if e.code == ws_t3.CODE_SERVER_REJECTED.clone() {
+        return finish_with_notice(db, opts, request_id, thread_id, kind, decision, "", "", store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some(e.detail.clone()), Option.None, Option.None)
+    }
+    transport_result(request_id, thread_id, kind, decision, e.code.clone(), e.detail.clone())
+}
+
+fn apply_approval_preflight(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: ArbiterOptions,
+    thread_id: str,
+    request_id: str,
+    channel: str,
+    intended: str,
+    command_id: str,
+    pf: Preflight,
+    stop: std.tasks.CancelToken,
+) -> AnswerResult
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    match pf {
+        Preflight.Send => send_approval_and_handle(db, opts, thread_id, request_id, channel, intended, command_id, "approval".clone(), "approval".clone(), "".clone(), stop),
+        Preflight.Finish { fin, result_outcome, df, of, code, error, winner_channel, winner_decision, provider_kind, title } => {
+            finish_with_notice(db, opts, request_id, thread_id, "approval".clone(), intended, provider_kind, title, fin, result_outcome, df, of, code, error, winner_channel, winner_decision)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// preflight e envio (pergunta)
+// ---------------------------------------------------------------------------
+
+fn preflight_question(p: ws_t3.ThreadProjection, request_id: str, text: str, channel: str) -> (Preflight, Option<ws_t3.QuestionAnswer>) {
+    let title: str = p.title.clone()
+    match find_runtime(p.clone(), request_id.clone()) {
+        .None => (pf_finish(store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, ws_t3.CODE_REQUEST_NOT_FOUND.clone(), "request not found in T3".clone(), Option.None, Option.None, "question".clone(), title), Option.None),
+        .Some(r) => {
+            let pk: str = if r.kind.len > 0u64 { r.kind.clone() } else { "user_input".clone() }
+            let item_opt: Option<ws_t3.TurnItem> = find_item(p.clone(), request_id.clone(), "user_input_request".clone())
+            if r.status == "resolved" {
+                let expected: Option<ws_t3.QuestionAnswer> = match item_opt {
+                    .Some(item) => match ws_t3.build_question_answer(item, text.clone()) {
+                        .Ok(a) => Option.Some(a),
+                        .Err(_) => Option.None,
+                    },
+                    .None => Option.None,
+                }
+                let matches: bool = match expected {
+                    .Some(a) => ws_t3.question_answer_matches(r.answers.clone(), a),
+                    .None => false,
+                }
+                if matches {
+                    (pf_finish_nocode(store.FinishOutcome.Confirmed, "confirmed".clone(), Option.Some("answer".clone()), Option.Some(channel.clone()), Option.Some(channel.clone()), Option.Some("answer".clone()), pk, title), Option.None)
+                } else {
+                    let d: str = match r.decision.clone() { .Some(x) => if x.len > 0u64 { x } else { "resolved".clone() }, .None => "resolved".clone() }
+                    (pf_finish_nocode(store.FinishOutcome.AlreadyDecided, "already_decided".clone(), Option.Some(d.clone()), Option.Some("external".clone()), Option.Some("external".clone()), Option.Some(d), pk, title), Option.None)
+                }
+            } else if r.status == "cancelled" {
+                (pf_finish(store.FinishOutcome.Cancelled, "cancelled".clone(), Option.None, Option.None, ws_t3.CODE_REQUEST_NOT_FOUND.clone(), "request cancelled in T3".clone(), Option.None, Option.None, pk, title), Option.None)
+            } else if r.status == "expired" {
+                (pf_finish(store.FinishOutcome.Expired, "expired".clone(), Option.None, Option.None, ws_t3.CODE_REQUEST_NOT_FOUND.clone(), "request expired in T3".clone(), Option.None, Option.None, pk, title), Option.None)
+            } else if r.status == "pending" {
+                if r.capability_type == "not_resumable" {
+                    let reason: str = if r.capability_reason.len > 0u64 { r.capability_reason.clone() } else { "not resumable".clone() }
+                    (pf_finish(store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, ws_t3.CODE_NOT_ANSWERABLE.clone(), reason, Option.None, Option.None, pk, title), Option.None)
+                } else {
+                    match item_opt {
+                        .None => (pf_finish(store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, ws_t3.CODE_DETAILS_UNAVAILABLE.clone(), "T3 returned no details for it".clone(), Option.None, Option.None, pk, title), Option.None),
+                        .Some(item) => {
+                            match ws_t3.build_question_answer(item, text.clone()) {
+                                .Err(e) => (pf_finish(store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, e.code.clone(), e.detail.clone(), Option.None, Option.None, pk, title), Option.None),
+                                .Ok(a) => (Preflight.Send, Option.Some(a)),
+                            }
+                        },
+                    }
+                }
+            } else {
+                (pf_finish(store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, ws_t3.CODE_REQUEST_NOT_FOUND.clone(), "request not pending in T3".clone(), Option.None, Option.None, pk, title), Option.None)
+            }
+        },
+    }
+}
+
+fn handle_question_respond(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: ArbiterOptions,
+    thread_id: str,
+    request_id: str,
+    channel: str,
+    answer: ws_t3.QuestionAnswer,
+    command_id: str,
+    provider_kind: str,
+    title: str,
+    rr: ws_t3.RespondResult,
+    attempt: u64,
+    stop: std.tasks.CancelToken,
+) -> AnswerResult
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let kind: str = "question".clone()
+    let intended: str = "answer".clone()
+    match rr {
+        ws_t3.RespondResult.Transport { reason } => transport_result(request_id, thread_id, kind, intended, ws_t3.CODE_TRANSPORT.clone(), reason.clone()),
+        ws_t3.RespondResult.FailureOther { detail } => finish_with_notice(db, opts, request_id, thread_id, kind, intended, provider_kind, title, store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_SERVER_REJECTED.clone()), Option.Some(detail.clone()), Option.None, Option.None),
+        ws_t3.RespondResult.FailureNotResumable { reason } => finish_with_notice(db, opts, request_id, thread_id, kind, intended, provider_kind, title, store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_NOT_ANSWERABLE.clone()), Option.Some(reason.clone()), Option.None, Option.None),
+        ws_t3.RespondResult.FailureNotFound => finish_with_notice(db, opts, request_id, thread_id, kind, intended, provider_kind, title, store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request not found in T3".clone()), Option.None, Option.None),
+        ws_t3.RespondResult.FailureCancelled => finish_with_notice(db, opts, request_id, thread_id, kind, intended, provider_kind, title, store.FinishOutcome.Cancelled, "cancelled".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request cancelled in T3".clone()), Option.None, Option.None),
+        ws_t3.RespondResult.FailureExpired => finish_with_notice(db, opts, request_id, thread_id, kind, intended, provider_kind, title, store.FinishOutcome.Expired, "expired".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request expired in T3".clone()), Option.None, Option.None),
+        ws_t3.RespondResult.FailureResolved => confirm_question_after_success(db, opts, thread_id, request_id, channel, answer, command_id, provider_kind, title, attempt, stop, true),
+        ws_t3.RespondResult.FailurePreviouslyRejected { detail } => {
+            let pr: Result<ws_t3.ThreadProjection, ws_t3.WsError> = ws_t3.projection(opts.base.clone(), thread_id.clone(), opts.ws.clone(), stop)
+            match pr {
+                .Err(e) => transport_result(request_id, thread_id, kind, intended, e.code.clone(), e.detail.clone()),
+                .Ok(p) => {
+                    let ttl: str = if p.title.len > 0u64 { p.title.clone() } else { title.clone() }
+                    match find_runtime(p, request_id.clone()) {
+                        .Some(r) => {
+                            let pk: str = if r.kind.len > 0u64 { r.kind.clone() } else { provider_kind.clone() }
+                            if r.status == "resolved" {
+                                let d: str = match r.decision.clone() { .Some(x) => if x.len > 0u64 { x } else { "resolved".clone() }, .None => "resolved".clone() }
+                                finish_with_notice(db, opts, request_id, thread_id, kind, intended, pk, ttl, store.FinishOutcome.AlreadyDecided, "already_decided".clone(), Option.Some(d.clone()), Option.Some("external".clone()), Option.None, Option.None, Option.Some("external".clone()), Option.Some(d))
+                            } else if r.status == "pending" {
+                                finish_with_notice(db, opts, request_id, thread_id, kind, intended, pk, ttl, store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_SERVER_REJECTED.clone()), Option.Some(detail.clone()), Option.None, Option.None)
+                            } else {
+                                let out: str = if r.status == "cancelled" { "cancelled".clone() } else { "expired".clone() }
+                                let fin: store.FinishOutcome = if r.status == "cancelled" { store.FinishOutcome.Cancelled } else { store.FinishOutcome.Expired }
+                                finish_with_notice(db, opts, request_id, thread_id, kind, intended, pk, ttl, fin, out, Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request not pending in T3".clone()), Option.None, Option.None)
+                            }
+                        },
+                        .None => finish_with_notice(db, opts, request_id, thread_id, kind, intended, provider_kind, ttl, store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request not found in T3".clone()), Option.None, Option.None),
+                    }
+                },
+            }
+        },
+        ws_t3.RespondResult.Success { sequence } => {
+            let _ = sequence
+            confirm_question_after_success(db, opts, thread_id, request_id, channel, answer, command_id, provider_kind, title, attempt, stop, false)
+        },
+    }
+}
+
+fn confirm_question_after_success(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: ArbiterOptions,
+    thread_id: str,
+    request_id: str,
+    channel: str,
+    answer: ws_t3.QuestionAnswer,
+    command_id: str,
+    provider_kind: str,
+    title: str,
+    attempt_in: u64,
+    stop: std.tasks.CancelToken,
+    force_already: bool,
+) -> AnswerResult
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let kind: str = "question".clone()
+    let intended: str = "answer".clone()
+    let attempt: u64 = attempt_in
+    while attempt < 3u64 {
+        let pr: Result<ws_t3.ThreadProjection, ws_t3.WsError> = ws_t3.projection(opts.base.clone(), thread_id.clone(), opts.ws.clone(), stop)
+        let p: ws_t3.ThreadProjection = match pr {
+            .Ok(x) => x,
+            .Err(e) => return transport_result(request_id, thread_id, kind, intended, e.code.clone(), e.detail.clone()),
+        }
+        let ttl: str = if p.title.len > 0u64 { p.title.clone() } else { title.clone() }
+        match find_runtime(p, request_id.clone()) {
+            .None => return finish_with_notice(db, opts, request_id, thread_id, kind, intended, provider_kind, ttl, store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request not found in T3".clone()), Option.None, Option.None),
+            .Some(r) => {
+                let pk: str = if r.kind.len > 0u64 { r.kind.clone() } else { provider_kind.clone() }
+                if r.status == "resolved" {
+                    let matches: bool = !force_already && ws_t3.question_answer_matches(r.answers.clone(), answer.clone())
+                    if matches {
+                        return finish_with_notice(db, opts, request_id, thread_id, kind, intended, pk, ttl, store.FinishOutcome.Confirmed, "confirmed".clone(), Option.Some("answer".clone()), Option.Some(channel.clone()), Option.None, Option.None, Option.Some(channel.clone()), Option.Some("answer".clone()))
+                    }
+                    let d: str = match r.decision.clone() { .Some(x) => if x.len > 0u64 { x } else { "resolved".clone() }, .None => "resolved".clone() }
+                    return finish_with_notice(db, opts, request_id, thread_id, kind, intended, pk, ttl, store.FinishOutcome.AlreadyDecided, "already_decided".clone(), Option.Some(d.clone()), Option.Some("external".clone()), Option.None, Option.None, Option.Some("external".clone()), Option.Some(d))
+                } else if r.status == "cancelled" {
+                    return finish_with_notice(db, opts, request_id, thread_id, kind, intended, pk, ttl, store.FinishOutcome.Cancelled, "cancelled".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request cancelled in T3".clone()), Option.None, Option.None)
+                } else if r.status == "expired" {
+                    return finish_with_notice(db, opts, request_id, thread_id, kind, intended, pk, ttl, store.FinishOutcome.Expired, "expired".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request expired in T3".clone()), Option.None, Option.None)
+                } else if r.status == "pending" {
+                    if attempt >= 2u64 {
+                        return transport_result(request_id, thread_id, kind, intended, ws_t3.CODE_TRANSPORT.clone(), "projecao ainda pendente".clone())
+                    }
+                    let rr: Result<ws_t3.RespondResult, ws_t3.WsError> = ws_t3.respond_question(opts.base.clone(), thread_id.clone(), request_id.clone(), answer.clone(), command_id.clone(), opts.ws.clone(), stop)
+                    match rr {
+                        .Err(e) => return transport_result(request_id, thread_id, kind, intended, e.code.clone(), e.detail.clone()),
+                        .Ok(ws_t3.RespondResult.Success { sequence }) => {
+                            let _ = sequence
+                            std.time.sleep(std.time.millis(50i64))
+                        },
+                        .Ok(other) => return handle_question_respond(db, opts, thread_id, request_id, channel, answer, command_id, pk, ttl, other, 3u64, stop),
+                    }
+                } else {
+                    return finish_with_notice(db, opts, request_id, thread_id, kind, intended, provider_kind, ttl, store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request not pending in T3".clone()), Option.None, Option.None)
+                }
+            },
+        }
+        attempt += 1u64
+    }
+    transport_result(request_id, thread_id, kind, intended, ws_t3.CODE_TRANSPORT.clone(), "confirmacao incerta".clone())
+}
+
+fn send_question_and_handle(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: ArbiterOptions,
+    thread_id: str,
+    request_id: str,
+    channel: str,
+    answer: ws_t3.QuestionAnswer,
+    command_id: str,
+    provider_kind: str,
+    title: str,
+    stop: std.tasks.CancelToken,
+) -> AnswerResult
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let rr: Result<ws_t3.RespondResult, ws_t3.WsError> = ws_t3.respond_question(opts.base.clone(), thread_id.clone(), request_id.clone(), answer.clone(), command_id.clone(), opts.ws.clone(), stop)
+    match rr {
+        .Err(e) => transport_result(request_id, thread_id, "question".clone(), "answer".clone(), e.code.clone(), e.detail.clone()),
+        .Ok(x) => handle_question_respond(db, opts, thread_id, request_id, channel, answer, command_id, provider_kind, title, x, 0u64, stop),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// API publica: respostas
+// ---------------------------------------------------------------------------
+
+fn result_from_claim_nonwon(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    claim: store.ClaimResult,
+    request_id: str,
+    channel: str,
+    decision: str,
+    kind: str,
+) -> AnswerResult needs { std.sys.Fs, std.sys.Clock } {
+    match claim {
+        store.ClaimResult.Won { command_id, .. } => failed_result(request_id, "".clone(), kind, decision, "STORE_ERROR".clone(), command_id),
+        store.ClaimResult.AlreadyDecided { request_id: rid, canal, decisao, decisao_final, origem_final } => {
+            let t_opt: Option<str> = match db_request_info(db, rid.clone()) {
+                .Ok(Option.Some(info)) => Option.Some(info.thread),
+                _ => Option.None,
+            }
+            let th: str = match t_opt { .Some(t) => t, .None => "".clone() }
+            let wc: str = if canal.len > 0u64 { canal.clone() } else { origem_final.clone() }
+            let wd: str = if decisao_final.len > 0u64 { decisao_final.clone() } else { strip_answer(decisao) }
+            AnswerResult {
+                answered: false,
+                request_id: rid.clone(),
+                thread_id: th,
+                kind: kind.clone(),
+                decision: decision.clone(),
+                outcome: "already_decided".clone(),
+                winner_channel: if wc.len() > 0u64 { Option.Some(wc) } else { Option.None },
+                winner_decision: if wd.len() > 0u64 { Option.Some(strip_answer(wd)) } else { Option.None },
+                code: Option.None,
+                error: Option.None,
+            }
+        },
+        store.ClaimResult.NotFound => failed_result(request_id, "".clone(), kind, decision, ws_t3.CODE_REQUEST_NOT_FOUND.clone(), "request not found".clone()),
+        store.ClaimResult.Expired => result_basic(request_id, "".clone(), kind, decision, "expired".clone(), Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request expired".clone())),
+        store.ClaimResult.DuplicateAnswer { pedido, canal, desfecho, command_id } => {
+            let _ = canal
+            let _ = command_id
+            // O desfecho gravado em answers e o do primeiro uso deste answer_id:
+            // 'ja_decidido' continua ja_decidido mesmo que o pedido depois confirme;
+            // 'vencedor' segue o estado atual do pedido (confirmado/ja_decidido/...).
+            match db_request_info(db, pedido.clone()) {
+                .Ok(Option.Some(info)) => {
+                    if desfecho == "ja_decidido" {
+                        let wc: str = match info.canal_vencedor.clone() {
+                            .Some(c) => if c.len > 0u64 { c } else { match info.origem_final.clone() { .Some(o) => o, .None => "".clone() } },
+                            .None => match info.origem_final.clone() { .Some(o) => o, .None => "".clone() },
+                        }
+                        let wd: str = match info.decisao_final.clone() {
+                            .Some(d) => strip_answer(d),
+                            .None => match info.decisao.clone() { .Some(d) => strip_answer(d), .None => "".clone() },
+                        }
+                        AnswerResult {
+                            answered: false,
+                            request_id: info.id.clone(),
+                            thread_id: info.thread.clone(),
+                            kind: kind.clone(),
+                            decision: decision.clone(),
+                            outcome: "already_decided".clone(),
+                            winner_channel: if wc.len > 0u64 { Option.Some(wc) } else { Option.None },
+                            winner_decision: if wd.len > 0u64 { Option.Some(wd) } else { Option.None },
+                            code: Option.None,
+                            error: Option.None,
+                        }
+                    } else if desfecho == "expirado" {
+                        result_basic(info.id.clone(), info.thread.clone(), kind, decision.clone(), "expired".clone(), Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request expired".clone()))
+                    } else {
+                        result_from_info(info, kind, decision)
+                    }
+                },
+                .Ok(Option.None) => {
+                    if desfecho == "expirado" {
+                        result_basic(pedido, "".clone(), kind, decision, "expired".clone(), Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request expired".clone()))
+                    } else {
+                        failed_result(pedido, "".clone(), kind, decision, "STORE_ERROR".clone(), "pedido do answer_id nao existe".clone())
+                    }
+                },
+                .Err(e) => failed_result(pedido, "".clone(), kind, decision, "STORE_ERROR".clone(), store_error_name(e)),
+            }
+        },
+        store.ClaimResult.RefNotFound => failed_result(request_id, "".clone(), kind, decision, "REF_NOT_FOUND".clone(), "ref not found".clone()),
+        store.ClaimResult.RefUsed => failed_result(request_id, "".clone(), kind, decision, "REF_USED".clone(), "ref used".clone()),
+        store.ClaimResult.RefExpired => result_basic(request_id, "".clone(), kind, decision, "expired".clone(), Option.Some("REF_EXPIRED".clone()), Option.Some("ref expired".clone())),
+        store.ClaimResult.ChannelInactive => failed_result(request_id, "".clone(), kind, decision, "CHANNEL_INACTIVE".clone(), "channel inactive".clone()),
+        store.ClaimResult.UnknownChannel => failed_result(request_id, "".clone(), kind, decision, "UNKNOWN_CHANNEL".clone(), "unknown channel".clone()),
+        store.ClaimResult.RefMismatch => failed_result(request_id, "".clone(), kind, decision, "REF_NOT_FOUND".clone(), "ref mismatch".clone()),
+        store.ClaimResult.TotpLocked => failed_result(request_id, "".clone(), kind, decision, "TOTP_LOCKED".clone(), "totp blocked".clone()),
+        store.ClaimResult.TotpReused => failed_result(request_id, "".clone(), kind, decision, "TOTP_REUSED".clone(), "totp reused".clone()),
+    }
+}
+
+pub fn answer_approval(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: ArbiterOptions,
+    call: ApprovalCall,
+    stop: std.tasks.CancelToken,
+) -> AnswerResult
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let parsed: ws_t3.ParsedAnswer = match ws_t3.parse_answer(call.request_id.clone(), call.response.clone(), call.user_approved) {
+        .Ok(p) => p,
+        .Err(e) => return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), "".clone(), e.code.clone(), e.detail.clone()),
+    };
+    let intended: str = match ws_t3.approval_decision(parsed.response.clone()) {
+        .Ok(d) => d,
+        .Err(e) => return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), "".clone(), e.code.clone(), e.detail.clone()),
+    };
+    if call.channel.len() == 0u64 || call.answer_id.len() == 0u64 {
+        return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), intended, ws_t3.CODE_USAGE.clone(), "channel ou answer_id vazio".clone())
+    }
+    let now: i64 = now_ms()
+    // Duplicata do mesmo answer_id devolve o mesmo desfecho antes de TOTP/ref.
+    match db_lookup_duplicate(db, call.channel.clone(), call.answer_id.clone()) {
+        .Ok(Option.Some(prev)) => return result_from_claim_nonwon(db, prev, call.request_id.clone(), call.channel.clone(), intended.clone(), "approval"),
+        .Ok(Option.None) => (),
+        .Err(e) => return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), intended, "STORE_ERROR".clone(), store_error_name(e)),
+    }
+    let mut_totp_step: Option<i64> = Option.None
+    if intended == "accept" && call.totp_required {
+        // Aprovar com autenticador exige ref/code do pedido (uso unico no store).
+        match call.code.clone() {
+            .Some(c) => if c.len() == 0u64 { return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), intended, ws_t3.CODE_USAGE.clone(), "aprovar exige ref/code do pedido".clone()) },
+            .None => return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), intended, ws_t3.CODE_USAGE.clone(), "aprovar exige ref/code do pedido".clone()),
+        }
+        let secret: str = match call.totp_secret.clone() {
+            .Some(s) => s,
+            .None => return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), intended, totp.CODE_NOT_ENROLLED.clone(), "canal sem autenticador cadastrado".clone()),
+        }
+        if secret.len() == 0u64 {
+            return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), intended, totp.CODE_NOT_ENROLLED.clone(), "canal sem autenticador cadastrado".clone())
+        }
+        let code_totp: str = match call.totp.clone() {
+            .Some(c) => c,
+            .None => return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), intended, totp.CODE_REQUIRED.clone(), "aprovar exige codigo TOTP".clone()),
+        }
+        if code_totp.len() == 0u64 {
+            return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), intended, totp.CODE_REQUIRED.clone(), "aprovar exige codigo TOTP".clone())
+        }
+        let ts: store.TotpStoreState = match db_totp_get(db, call.channel.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), intended, "STORE_ERROR".clone(), store_error_name(e)),
+        }
+        if ts.bloqueado_ate > now {
+            return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), intended, totp.CODE_LOCKED.clone(), "aprovacoes bloqueadas por tentativas".clone())
+        }
+        let matched: Option<i64> = match totp.verify(secret, code_totp, now / 1000i64, totp.WINDOW_STEPS) {
+            Result.Ok(v) => v,
+            Result.Err(_) => return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), intended, totp.CODE_NOT_ENROLLED.clone(), "segredo TOTP invalido".clone()),
+        }
+        match matched {
+            Option.None => {
+                match db_totp_fail(db, call.channel.clone(), now) {
+                    .Ok(store.TotpFailOutcome.Counted { bloqueado, .. }) => {
+                        if bloqueado {
+                            return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), intended, totp.CODE_LOCKED.clone(), "tentativas demais".clone())
+                        }
+                        return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), intended, totp.CODE_INVALID.clone(), "codigo TOTP invalido".clone())
+                    },
+                    .Ok(store.TotpFailOutcome.Locked { .. }) => return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), intended, totp.CODE_LOCKED.clone(), "aprovacoes bloqueadas".clone()),
+                    .Err(e) => return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), intended, "STORE_ERROR".clone(), store_error_name(e)),
+                }
+            },
+            Option.Some(step) => { mut_totp_step = Option.Some(step) },
+        }
+    }
+    let claim_res: Result<store.ClaimResult, store.StoreError> = db_claim(db, call.request_id.clone(), call.channel.clone(), intended.clone(), call.answer_id.clone(), call.code.clone(), call.ref_id.clone(), mut_totp_step, now)
+    let claim: store.ClaimResult = match claim_res {
+        .Ok(c) => c,
+        .Err(e) => return failed_result(call.request_id.clone(), "".clone(), "approval".clone(), intended, "STORE_ERROR".clone(), store_error_name(e)),
+    }
+    match claim {
+        store.ClaimResult.Won { request_id: rid, command_id } => {
+            test_gate(opts.clone(), true)
+            let info_opt: Result<Option<store.RequestInfo>, store.StoreError> = db_request_info(db, rid.clone())
+            let thread_id: str = match info_opt {
+                .Ok(Option.Some(info)) => info.thread,
+                .Ok(Option.None) => return failed_result(rid, "".clone(), "approval".clone(), intended, "STORE_ERROR".clone(), "pedido sumiu".clone()),
+                .Err(e) => return failed_result(rid, "".clone(), "approval".clone(), intended, "STORE_ERROR".clone(), store_error_name(e)),
+            }
+            let pr: Result<ws_t3.ThreadProjection, ws_t3.WsError> = ws_t3.projection(opts.base.clone(), thread_id.clone(), opts.ws.clone(), stop)
+            let p: ws_t3.ThreadProjection = match pr {
+                .Ok(x) => x,
+                .Err(e) => return finish_projection_error(db, opts, thread_id, rid, "approval".clone(), intended, e),
+            }
+            let pf: Preflight = preflight_approval(p, rid.clone(), call.channel.clone(), intended.clone())
+            apply_approval_preflight(db, opts, thread_id, rid, call.channel.clone(), intended, command_id, pf, stop)
+        },
+        store.ClaimResult.Expired => notify_expired(db, opts, call.request_id.clone(), "approval".clone(), intended),
+        other => result_from_claim_nonwon(db, other, call.request_id.clone(), call.channel.clone(), intended, "approval".clone()),
+    }
+}
+
+pub fn answer_question(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: ArbiterOptions,
+    call: QuestionCall,
+    stop: std.tasks.CancelToken,
+) -> AnswerResult
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    if !ws_t3.valid_request_id_pub(call.request_id.clone()) {
+        return failed_result(call.request_id.clone(), "".clone(), "question".clone(), "answer".clone(), ws_t3.CODE_INVALID_REQUEST_ID.clone(), "request id invalido".clone())
+    }
+    if call.user_approved && call.text != "approve" && call.text != "deny" {
+        return failed_result(call.request_id.clone(), "".clone(), "question".clone(), "answer".clone(), ws_t3.CODE_USAGE.clone(), "--user-approved so vale com approve ou deny".clone())
+    }
+    if !ws_t3.valid_answer_text_pub(call.text.clone()) {
+        return failed_result(call.request_id.clone(), "".clone(), "question".clone(), "answer".clone(), ws_t3.CODE_INVALID_ANSWER.clone(), "resposta invalida".clone())
+    }
+    if call.channel.len() == 0u64 || call.answer_id.len() == 0u64 {
+        return failed_result(call.request_id.clone(), "".clone(), "question".clone(), "answer".clone(), ws_t3.CODE_USAGE.clone(), "channel ou answer_id vazio".clone())
+    }
+    // A decisao gravada no claim guarda o texto original da resposta (prefixo
+    // "answer:text:") para a recuperacao reenviar exatamente a mesma resposta com o
+    // mesmo commandId, reconstruindo o mapa a partir do item da projecao. O desfecho
+    // final normaliza a decisao como "answer".
+    let claim_dec: str = "answer:text:"
+    claim_dec.push(call.text.clone())
+    let now: i64 = now_ms()
+    let claim_res: Result<store.ClaimResult, store.StoreError> = db_claim(db, call.request_id.clone(), call.channel.clone(), claim_dec, call.answer_id.clone(), call.code.clone(), Option.None, Option.None, now)
+    let claim: store.ClaimResult = match claim_res {
+        .Ok(c) => c,
+        .Err(e) => return failed_result(call.request_id.clone(), "".clone(), "question".clone(), "answer".clone(), "STORE_ERROR".clone(), store_error_name(e)),
+    }
+    match claim {
+        store.ClaimResult.Won { request_id: rid, command_id } => {
+            test_gate(opts.clone(), true)
+            let info_opt: Result<Option<store.RequestInfo>, store.StoreError> = db_request_info(db, rid.clone())
+            let thread_id: str = match info_opt {
+                .Ok(Option.Some(info)) => info.thread,
+                .Ok(Option.None) => return failed_result(rid, "".clone(), "question".clone(), "answer".clone(), "STORE_ERROR".clone(), "pedido sumiu".clone()),
+                .Err(e) => return failed_result(rid, "".clone(), "question".clone(), "answer".clone(), "STORE_ERROR".clone(), store_error_name(e)),
+            }
+            let pr: Result<ws_t3.ThreadProjection, ws_t3.WsError> = ws_t3.projection(opts.base.clone(), thread_id.clone(), opts.ws.clone(), stop)
+            let p: ws_t3.ThreadProjection = match pr {
+                .Ok(x) => x,
+                .Err(e) => return finish_projection_error(db, opts, thread_id, rid, "question".clone(), "answer".clone(), e),
+            }
+            let (pf, ans_opt): (Preflight, Option<ws_t3.QuestionAnswer>) = preflight_question(p, rid.clone(), call.text.clone(), call.channel.clone())
+            match pf {
+                Preflight.Send => {
+                    match ans_opt {
+                        .Some(ans) => send_question_and_handle(db, opts, thread_id, rid, call.channel.clone(), ans, command_id, "user_input".clone(), "".clone(), stop),
+                        .None => transport_result(rid, thread_id, "question".clone(), "answer".clone(), ws_t3.CODE_T3_PROTOCOL.clone(), "sem resposta montada".clone()),
+                    }
+                },
+                Preflight.Finish { fin, result_outcome, df, of, code, error, winner_channel, winner_decision, provider_kind, title } => {
+                    finish_with_notice(db, opts, rid, thread_id, "question".clone(), "answer".clone(), provider_kind, title, fin, result_outcome, df, of, code, error, winner_channel, winner_decision)
+                },
+            }
+        },
+        store.ClaimResult.Expired => notify_expired(db, opts, call.request_id.clone(), "question".clone(), "answer".clone()),
+        other => result_from_claim_nonwon(db, other, call.request_id.clone(), call.channel.clone(), "answer".clone(), "question".clone()),
+    }
+}
+
+// Entrada unica para o handler da mailbox: valida como parse_answer e roteia.
+pub fn answer_request(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: ArbiterOptions,
+    channel: str,
+    request_id: str,
+    response: str,
+    user_approved: bool,
+    answer_id: str,
+    code: Option<str>,
+    stop: std.tasks.CancelToken,
+) -> AnswerResult
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    answer_request_with_totp(db, opts, channel, request_id, response, user_approved, answer_id, code, Option.None, Option.None, false, Option.None, stop)
+}
+
+// Igual a answer_request, mas com ref do inbox e TOTP por canal (Parte 2 da fase 6).
+pub fn answer_request_with_totp(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: ArbiterOptions,
+    channel: str,
+    request_id: str,
+    response: str,
+    user_approved: bool,
+    answer_id: str,
+    code: Option<str>,
+    ref_id: Option<str>,
+    totp_code: Option<str>,
+    totp_required: bool,
+    totp_secret: Option<str>,
+    stop: std.tasks.CancelToken,
+) -> AnswerResult
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let parsed: ws_t3.ParsedAnswer = match ws_t3.parse_answer(request_id.clone(), response.clone(), user_approved) {
+        .Ok(p) => p,
+        .Err(e) => return failed_result(request_id.clone(), "".clone(), "".clone(), "".clone(), e.code.clone(), e.detail.clone()),
+    };
+    // Le a projecao (so leitura) para rotear pelo tipo do pedido, sem enviar nem
+    // reivindicar antes. Serve para literal approve/deny em pergunta e para texto
+    // livre em aprovacao (INVALID_APPROVAL_RESPONSE), como no hellt3a antigo.
+    let mut_is_q: bool = false
+    let mut_kind_known: bool = false
+    match db_request_info(db, request_id.clone()) {
+        .Ok(Option.Some(info)) => {
+            match ws_t3.projection(opts.base.clone(), info.thread.clone(), opts.ws.clone(), stop) {
+                .Ok(p) => {
+                    match find_runtime(p, request_id.clone()) {
+                        .Some(r) => {
+                            mut_kind_known = true
+                            mut_is_q = ws_t3.projection_kind_is_question(r.kind.clone())
+                        },
+                        .None => (),
+                    }
+                },
+                .Err(e) => {
+                    if e.code == ws_t3.CODE_TRANSPORT.clone() || e.code == ws_t3.CODE_T3_PROTOCOL.clone() || e.code == ws_t3.CODE_TOKEN_REJECTED.clone() || e.code == ws_t3.CODE_TOKEN_SCOPE.clone() {
+                        return transport_result(request_id, "".clone(), "".clone(), "".clone(), e.code.clone(), e.detail.clone())
+                    }
+                },
+            }
+        },
+        _ => (),
+    }
+    if parsed.is_decision {
+        if mut_is_q {
+            let qcall: QuestionCall = QuestionCall {
+                channel: channel.clone(),
+                request_id: request_id.clone(),
+                text: parsed.response.clone(),
+                answer_id: answer_id.clone(),
+                user_approved: user_approved,
+                code: code.clone(),
+            }
+            return answer_question(db, opts, qcall, stop)
+        }
+        let call: ApprovalCall = ApprovalCall {
+            channel: channel.clone(),
+            request_id: request_id.clone(),
+            response: parsed.response.clone(),
+            user_approved: user_approved,
+            answer_id: answer_id.clone(),
+            code: code.clone(),
+            ref_id: ref_id.clone(),
+            totp: totp_code.clone(),
+            totp_required: totp_required,
+            totp_secret: totp_secret.clone(),
+        }
+        return answer_approval(db, opts, call, stop)
+    }
+    if mut_kind_known && !mut_is_q {
+        return failed_result(request_id.clone(), "".clone(), "approval".clone(), "".clone(), ws_t3.CODE_INVALID_APPROVAL_RESPONSE.clone(), "resposta de aprovacao deve ser approve ou deny".clone())
+    }
+    let call: QuestionCall = QuestionCall {
+        channel: channel.clone(),
+        request_id: request_id.clone(),
+        text: parsed.response.clone(),
+        answer_id: answer_id.clone(),
+        user_approved: false,
+        code: code.clone(),
+    }
+    answer_question(db, opts, call, stop)
+}
+
+// ---------------------------------------------------------------------------
+// recuperacao de pedidos reivindicados (mesmo commandId, mesma decisao)
+// ---------------------------------------------------------------------------
+
+fn parse_saved_question_json(dec: str) -> Option<ws_t3.QuestionAnswer> {
+    if !dec.starts_with("answer:json:") { return Option.None }
+    let b: [u8] = dec
+    let json: str = std.text.from_utf8_slice(b[12..b.len]) ?? ""
+    if json.len() == 0u64 { return Option.None }
+    if json.len == 0u64 { return Option.None }
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(json)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    let v: std.json.Value = match parsed {
+        .Some(x) => x,
+        .None => return Option.None,
+    }
+    match v {
+        std.json.Value.Object { keys, values } => {
+            if keys.len() == 0u64 || values.len() == 0u64 {
+                return Option.None
+            }
+            let qid: str = keys.get(0u64).clone()
+            let val: std.json.Value = values.get(0u64).clone()
+            let vals: Vec<str> = Vec.new()
+            let is_list: bool = val.is_array()
+            if val.is_array() {
+                let n: u64 = val.len()
+                let i: u64 = 0u64
+                while i < n {
+                    let item: std.json.Value = val.at(i) ?? std.json.Value.Null
+                    vals.push(item.as_str() ?? "")
+                    i += 1u64
+                }
+            } else {
+                vals.push(val.as_str() ?? "")
+            }
+            Option.Some(ws_t3.QuestionAnswer { question_id: qid, values: vals, is_list: is_list })
+        },
+        _ => Option.None,
+    }
+}
+
+fn saved_question_answer(dec: str, item_opt: Option<ws_t3.TurnItem>) -> Option<ws_t3.QuestionAnswer> {
+    if dec.starts_with("answer:json:") {
+        return parse_saved_question_json(dec)
+    }
+    if dec.starts_with("answer:text:") {
+        let b: [u8] = dec
+        let txt: str = std.text.from_utf8_slice(b[12..b.len]) ?? ""
+        match item_opt {
+            .Some(item) => match ws_t3.build_question_answer(item, txt) {
+                .Ok(a) => Option.Some(a),
+                .Err(_) => Option.None,
+            },
+            .None => Option.None,
+        }
+    } else {
+        Option.None
+    }
+}
+
+fn recover_one(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: ArbiterOptions,
+    u: store.UnfinishedRequest,
+    stop: std.tasks.CancelToken,
+) -> (AnswerResult, bool)
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let kind: str = kind_from_decision(u.decisao.clone())
+    let pr: Result<ws_t3.ThreadProjection, ws_t3.WsError> = ws_t3.projection(opts.base.clone(), u.thread.clone(), opts.ws.clone(), stop)
+    let p: ws_t3.ThreadProjection = match pr {
+        .Ok(x) => x,
+        .Err(e) => return (finish_projection_error(db, opts, u.thread.clone(), u.id.clone(), kind.clone(), strip_answer(u.decisao.clone()), e), false),
+    }
+    let title: str = p.title.clone()
+    match find_runtime(p.clone(), u.id.clone()) {
+        .None => (finish_with_notice(db, opts, u.id.clone(), u.thread.clone(), kind.clone(), strip_answer(u.decisao.clone()), "".clone(), title, store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request not found in T3".clone()), Option.None, Option.None), false),
+        .Some(r) => {
+            let pk: str = if r.kind.len > 0u64 { r.kind.clone() } else if kind == "question" { "user_input".clone() } else { "approval".clone() }
+            if r.status == "resolved" {
+                if kind == "question" {
+                    if r.answers.len() > 0u64 {
+                        (finish_with_notice(db, opts, u.id.clone(), u.thread.clone(), kind.clone(), "answer".clone(), pk, title, store.FinishOutcome.Confirmed, "confirmed".clone(), Option.Some("answer".clone()), Option.Some(u.canal.clone()), Option.None, Option.None, Option.Some(u.canal.clone()), Option.Some("answer".clone())), false)
+                    } else {
+                        let d: str = match r.decision.clone() { .Some(x) => if x.len > 0u64 { x } else { "resolved".clone() }, .None => "resolved".clone() }
+                        (finish_with_notice(db, opts, u.id.clone(), u.thread.clone(), kind.clone(), "answer".clone(), pk, title, store.FinishOutcome.AlreadyDecided, "already_decided".clone(), Option.Some(d.clone()), Option.Some("external".clone()), Option.None, Option.None, Option.Some("external".clone()), Option.Some(d)), false)
+                    }
+                } else {
+                    let matches: bool = match r.decision { .Some(value) => value == u.decisao, .None => false }
+                    if matches {
+                        (finish_with_notice(db, opts, u.id.clone(), u.thread.clone(), kind.clone(), u.decisao.clone(), pk, title, store.FinishOutcome.Confirmed, "confirmed".clone(), Option.Some(u.decisao.clone()), Option.Some(u.canal.clone()), Option.None, Option.None, Option.Some(u.canal.clone()), Option.Some(u.decisao.clone())), false)
+                    } else {
+                        let d: str = match r.decision.clone() { .Some(x) => if x.len > 0u64 { x } else { "resolved".clone() }, .None => "resolved".clone() }
+                        (finish_with_notice(db, opts, u.id.clone(), u.thread.clone(), kind.clone(), strip_answer(u.decisao.clone()), pk, title, store.FinishOutcome.AlreadyDecided, "already_decided".clone(), Option.Some(d.clone()), Option.Some("external".clone()), Option.None, Option.None, Option.Some("external".clone()), Option.Some(d)), false)
+                    }
+                }
+            } else if r.status == "cancelled" {
+                (finish_with_notice(db, opts, u.id.clone(), u.thread.clone(), kind.clone(), strip_answer(u.decisao.clone()), pk, title, store.FinishOutcome.Cancelled, "cancelled".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request cancelled in T3".clone()), Option.None, Option.None), false)
+            } else if r.status == "expired" {
+                (finish_with_notice(db, opts, u.id.clone(), u.thread.clone(), kind.clone(), strip_answer(u.decisao.clone()), pk, title, store.FinishOutcome.Expired, "expired".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request expired in T3".clone()), Option.None, Option.None), false)
+            } else if r.status == "pending" {
+                if r.capability_type == "not_resumable" {
+                    let reason: str = if r.capability_reason.len > 0u64 { r.capability_reason.clone() } else { "not resumable".clone() }
+                    (finish_with_notice(db, opts, u.id.clone(), u.thread.clone(), kind.clone(), strip_answer(u.decisao.clone()), pk, title, store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_NOT_ANSWERABLE.clone()), Option.Some(reason), Option.None, Option.None), false)
+                } else if kind == "approval" {
+                    match find_item(p.clone(), u.id.clone(), "approval_request".clone()) {
+                        .None => (finish_with_notice(db, opts, u.id.clone(), u.thread.clone(), kind.clone(), u.decisao.clone(), pk, title, store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_DETAILS_UNAVAILABLE.clone()), Option.Some("T3 returned no details for it".clone()), Option.None, Option.None), false),
+                        .Some(item) => {
+                            if item.has_options && !ws_t3.decision_offered(item, u.decisao.clone()) {
+                                (finish_with_notice(db, opts, u.id.clone(), u.thread.clone(), kind.clone(), u.decisao.clone(), pk, title, store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_DECISION_NOT_OFFERED.clone()), Option.Some("decision not offered".clone()), Option.None, Option.None), false)
+                            } else {
+                                let res: AnswerResult = send_approval_and_handle(db, opts, u.thread.clone(), u.id.clone(), u.canal.clone(), u.decisao.clone(), u.command_id.clone(), kind.clone(), pk, title, stop)
+                                (res, true)
+                            }
+                        },
+                    }
+                } else {
+                    let item_opt: Option<ws_t3.TurnItem> = find_item(p.clone(), u.id.clone(), "user_input_request".clone())
+                    match saved_question_answer(u.decisao.clone(), item_opt) {
+                        .Some(ans) => {
+                            if ans.values.len() == 0u64 {
+                                (finish_with_notice(db, opts, u.id.clone(), u.thread.clone(), kind.clone(), "answer".clone(), pk, title, store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_INVALID_ANSWER.clone()), Option.Some("resposta da pergunta nao recuperavel".clone()), Option.None, Option.None), false)
+                            } else {
+                                let res: AnswerResult = send_question_and_handle(db, opts, u.thread.clone(), u.id.clone(), u.canal.clone(), ans, u.command_id.clone(), pk, title, stop)
+                                (res, true)
+                            }
+                        },
+                        .None => (finish_with_notice(db, opts, u.id.clone(), u.thread.clone(), kind.clone(), "answer".clone(), pk, title, store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_INVALID_ANSWER.clone()), Option.Some("resposta da pergunta nao recuperavel".clone()), Option.None, Option.None), false),
+                    }
+                }
+            } else {
+                (finish_with_notice(db, opts, u.id.clone(), u.thread.clone(), kind.clone(), strip_answer(u.decisao.clone()), pk, title, store.FinishOutcome.Failed, "failed".clone(), Option.None, Option.None, Option.Some(ws_t3.CODE_REQUEST_NOT_FOUND.clone()), Option.Some("request not pending in T3".clone()), Option.None, Option.None), false)
+            }
+        },
+    }
+}
+
+fn empty_question() -> ws_t3.Question {
+    ws_t3.Question { id: "".clone(), header: "".clone(), question: "".clone(), options: Vec.new(), multi_select: false, allow_custom_answer: false, initial_answer: "".clone(), required: Option.None }
+}
+
+pub fn recover_unfinished(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    opts: ArbiterOptions,
+    stop: std.tasks.CancelToken,
+) -> RecoverySummary
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let total: u64 = 0u64
+    let confirmed: u64 = 0u64
+    let already: u64 = 0u64
+    let cancelled: u64 = 0u64
+    let expired: u64 = 0u64
+    let failed: u64 = 0u64
+    let transport: u64 = 0u64
+    let resent: u64 = 0u64
+    let db_err: str = "".clone()
+    let ur: Result<Vec<store.UnfinishedRequest>, store.StoreError> = db_unfinished(db)
+    let list: Vec<store.UnfinishedRequest> = match ur {
+        .Ok(x) => x,
+        .Err(e) => {
+            db_err = store_error_name(e)
+            Vec.new()
+        },
+    }
+    let i: u64 = 0u64
+    while i < list.len() {
+        let u: store.UnfinishedRequest = list.get(i) ?? store.UnfinishedRequest { id: "".clone(), thread: "".clone(), canal: "".clone(), decisao: "".clone(), command_id: "".clone(), decidido_em: 0i64 }
+        let (res, did_resend): (AnswerResult, bool) = recover_one(db, opts.clone(), u, stop)
+        total += 1u64
+        if did_resend { resent += 1u64 }
+        if res.outcome == "confirmed" { confirmed += 1u64 }
+        else if res.outcome == "already_decided" { already += 1u64 }
+        else if res.outcome == "cancelled" { cancelled += 1u64 }
+        else if res.outcome == "expired" { expired += 1u64 }
+        else if res.outcome == "failed" { failed += 1u64 }
+        else { transport += 1u64 }
+        i += 1u64
+    }
+    RecoverySummary { total: total, confirmed: confirmed, already_decided: already, cancelled: cancelled, expired: expired, failed: failed, transport: transport, resent: resent, error: db_err }
+}

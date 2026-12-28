@@ -1,0 +1,540 @@
+namespace http_inbox_prova
+
+fn out_line(s: str) needs { std.sys.Stdio } {
+    let line: str = "${s}\n"
+    let _ = std.sys.Stdio.write_out(line) ?? ()
+}
+
+fn clean(s: str) -> str {
+    let b: [u8] = s
+    let o: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c < 0x20u8 || c == 0x7fu8 { o.push_byte(63u8) } else { o.push_byte(c) }
+        i += 1u64
+    }
+    let r: Option<str> = try { Option.Some(o.into_str()?) } catch { std.Malformed { .. } => Option.None }
+    match r { Option.Some(v) => v, Option.None => "?".clone() }
+}
+
+fn str_arg(args: Vec<str>, flag: str, fallback: str) -> str {
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i + 1u64 < n {
+        if args[i] == flag { return args[i + 1u64].clone() }
+        i += 1u64
+    }
+    fallback.clone()
+}
+
+fn opt_arg(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i + 1u64 < n {
+        if args[i] == flag { return Option.Some(args[i + 1u64].clone()) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn u64_arg(args: Vec<str>, flag: str, fallback: u64) -> u64 {
+    let s: str = str_arg(args, flag, "")
+    if s.len == 0u64 { return fallback }
+    std.num.parse_u64(s) ?? fallback
+}
+
+fn i64_arg(args: Vec<str>, flag: str, fallback: i64) -> i64 {
+    let s: str = str_arg(args, flag, "")
+    if s.len == 0u64 { return fallback }
+    std.num.parse_i64(s) ?? fallback
+}
+
+fn all_arg(args: Vec<str>, flag: str) -> Vec<str> {
+    let o: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i + 1u64 < n {
+        if args[i] == flag { o.push(args[i + 1u64].clone()); i += 2u64 } else { i += 1u64 }
+    }
+    o
+}
+
+fn has_flag(args: Vec<str>, flag: str) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == flag { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn opt_txt(o: Option<str>) -> str {
+    match o { Option.Some(s) => clean(s), Option.None => "-".clone() }
+}
+
+fn txt_or_dash(s: str) -> str {
+    if s.len == 0u64 { "-".clone() } else { clean(s) }
+}
+
+fn bool_arg(args: Vec<str>, flag: str, fallback: bool) -> bool {
+    let s: str = str_arg(args, flag, "")
+    if s.len == 0u64 { return fallback }
+    s == "1" || s == "true"
+}
+
+fn err_name_store(e: store.StoreError) -> str {
+    match e {
+        .Corrupt => "corrupt".clone(), .SchemaTooNew => "schema_too_new".clone(), .Missing => "missing".clone(),
+        .AlreadyExists => "already_exists".clone(), .InvalidInput => "invalid_input".clone(), .Busy => "busy".clone(),
+        .Full => "full".clone(), .Io => "io".clone(),
+    }
+}
+
+fn parse_rules(spec: str) -> Vec<events.ChannelRule> {
+    let out: Vec<events.ChannelRule> = Vec.new()
+    for part in std.text.split(spec, ",") {
+        let item: str = part.trim()
+        if item.len == 0u64 { continue }
+        let cpos: u64 = item.len()
+        let j: u64 = 0u64
+        let found: bool = false
+        while j < item.len {
+            if item.byte(j) == 58u8 { cpos = j; found = true; break }
+            j += 1u64
+        }
+        let cid: str = if found { item[0u64..cpos].clone() } else { item.clone() }
+        let lv: str = if found { item[cpos + 1u64..item.len].clone() } else { "all".clone() }
+        let level: events.Level = if lv == "requests" { events.Level.Requests } else if lv == "important" { events.Level.Important } else { events.Level.All }
+        if cid.len > 0u64 { out.push(events.ChannelRule { id: cid, level: level }) }
+    }
+    out
+}
+
+fn cmd_prep_dir(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let p: str = if args.len() > 0u64 { args[0].clone() } else { "".clone() }
+    let r: Result<str, cfg.secure_fs.SecureError> = try { Result.Ok(cfg.secure_fs.prepare_root(p)?) } catch { e => Result.Err(e) }
+    match r {
+        .Ok(v) => { out_line("OK:${v}"); 0u8 },
+        .Err(e) => { out_line("REFUSED code=${e.code}"); 1u8 },
+    }
+}
+
+fn cmd_write_secret(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    if args.len() < 3u64 { out_line("ERROR uso=write-secret root rel src"); return 2u8 }
+    let root: str = args[0].clone()
+    let rel: str = args[1].clone()
+    let src: str = args[2].clone()
+    let txt_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(src)?) } catch { std.sys.IoError { .. } => Option.None, std.Malformed { .. } => Option.None }
+    let txt: str = match txt_opt { Option.Some(v) => v, Option.None => { out_line("REFUSED code=src"); return 1u8 } }
+    let r: Result<(), cfg.secure_fs.SecureError> = try { cfg.secure_fs.write_secret(root, rel, txt)?; Result.Ok(()) } catch { e => Result.Err(e) }
+    match r {
+        .Ok(_) => { out_line("OK"); 0u8 },
+        .Err(e) => { out_line("REFUSED code=${e.code}"); 1u8 },
+    }
+}
+
+fn cmd_enroll_totp(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let root: str = str_arg(args.clone(), "--root", "")
+    let ch: str = str_arg(args.clone(), "--channel", "")
+    let sec: str = str_arg(args.clone(), "--secret", "")
+    match totp.enroll_with_secret(root, ch, sec) {
+        Result.Ok(_) => { out_line("ENROLL ok=1"); 0u8 },
+        Result.Err(e) => { out_line("ENROLL ok=0 code=${totp.error_name(e)}"); 1u8 },
+    }
+}
+
+fn cmd_create_db(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let dbp: str = str_arg(args.clone(), "--db", "")
+    let csv: str = str_arg(args.clone(), "--channels", "alpha,beta,gamma")
+    let res: Result<store.Store, store.StoreError> = try { Result.Ok(store.create_store(dbp)?) } catch { e => Result.Err(e) }
+    let st: store.Store = match res { .Ok(v) => v, .Err(e) => { out_line("CREATE ok=0 error=${err_name_store(e)}"); return 1u8 } }
+    let ids: Vec<str> = Vec.new()
+    for part in std.text.split(csv, ",") {
+        let x: str = part.trim()
+        if x.len > 0u64 { ids.push(x) }
+    }
+    let sc: Result<store.SyncChannelsResult, store.StoreError> = try { Result.Ok(store.sync_channels(mut st, ids)?) } catch { e => Result.Err(e) }
+    store.close_store(move st)
+    match sc {
+        .Ok(_) => { out_line("CREATE ok=1"); 0u8 },
+        .Err(e) => { out_line("CREATE ok=0 error=${err_name_store(e)}"); 1u8 },
+    }
+}
+
+fn cmd_seed_request(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let dbp: str = str_arg(args.clone(), "--db", "")
+    let rid: str = str_arg(args.clone(), "--rid", "")
+    let thread: str = str_arg(args.clone(), "--thread", "thread-${rid}")
+    let expires: i64 = i64_arg(args.clone(), "--expires-ms", 0i64)
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let specs: Vec<str> = all_arg(args.clone(), "--ref")
+    let res: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(dbp)?) } catch { e => Result.Err(e) }
+    let st: store.Store = match res { .Ok(v) => v, .Err(e) => { out_line("SEED ok=0 error=${err_name_store(e)}"); return 1u8 } }
+    defer store.close_store(move st)
+    let payloads: Vec<store.ChannelPayload> = Vec.new()
+    let refs: Vec<store.ChannelRef> = Vec.new()
+    let si: u64 = 0u64
+    while si < specs.len() {
+        let spec: str = specs[si]
+        let colon: u64 = spec.len()
+        let j: u64 = 0u64
+        let found: bool = false
+        while j < spec.len {
+            if spec.byte(j) == 58u8 { colon = j; found = true; break }
+            j += 1u64
+        }
+        if found {
+            let can: str = spec[0u64..colon].clone()
+            let code: str = spec[colon + 1u64..spec.len].clone()
+            payloads.push(store.ChannelPayload { canal: can.clone(), payload: "{\"v\":2,\"type\":\"request.opened\",\"request\":{\"ref\":\"r_x\",\"code\":\"codigo\"}}" })
+            refs.push(store.ChannelRef { canal: can.clone(), codigo: code, valida_ate: expires })
+        }
+        si += 1u64
+    }
+    let fid: str = "notice:${rid}"
+    let rr: Result<store.RecordRequestResult, store.StoreError> = try {
+        Result.Ok(store.record_request(mut st, fid, "request.opened", payloads, Option.None, Option.None, rid, thread, expires, refs, now)?)
+    } catch { e => Result.Err(e) }
+    match rr {
+        .Ok(store.RecordRequestResult.New) => { out_line("SEED ok=1"); 0u8 },
+        .Ok(store.RecordRequestResult.Repeated) => { out_line("SEED ok=1 repeated=1"); 0u8 },
+        .Ok(store.RecordRequestResult.RefCollision) => { out_line("SEED ok=0 error=ref_collision"); 1u8 },
+        .Err(e) => { out_line("SEED ok=0 error=${err_name_store(e)}"); 1u8 },
+    }
+}
+
+fn cmd_deliver(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let dbp: str = str_arg(args.clone(), "--db", "")
+    let rid: str = str_arg(args.clone(), "--rid", "")
+    let cans: Vec<str> = all_arg(args.clone(), "--channel")
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let res: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(dbp)?) } catch { e => Result.Err(e) }
+    let st: store.Store = match res { .Ok(v) => v, .Err(e) => { out_line("DELIVER ok=0 error=${err_name_store(e)}"); return 1u8 } }
+    defer store.close_store(move st)
+    let fid: str = "notice:${rid}"
+    let i: u64 = 0u64
+    while i < cans.len() {
+        let r: Result<store.MarkResult, store.StoreError> = try { Result.Ok(store.mark_delivered(mut st, cans[i].clone(), fid.clone(), now)?) } catch { e => Result.Err(e) }
+        match r {
+            .Ok(_) => (),
+            .Err(e) => { out_line("DELIVER ok=0 error=${err_name_store(e)}"); return 1u8 },
+        }
+        i += 1u64
+    }
+    out_line("DELIVER ok=1")
+    0u8
+}
+
+layer TokenFile(path: str): mcp.TokenSource needs { std.sys.Fs } {
+    fn token() -> Option<mcp.Token> {
+        let text_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => Option.None, std.Malformed { .. } => Option.None }
+        match text_opt {
+            .Some(t) => {
+                let s: str = t.trim()
+                if s.len == 0u64 { Option.None } else { Option.Some(mcp.Token.from_str(s)) }
+            },
+            .None => Option.None,
+        }
+    }
+}
+
+fn make_arb_opts(args: Vec<str>) -> arbiter.ArbiterOptions {
+    let base: str = str_arg(args.clone(), "--base", "")
+    let rules_s: str = str_arg(args.clone(), "--rules", "alpha:all,beta:important,gamma:important")
+    arbiter.ArbiterOptions { base: base, rules: parse_rules(rules_s), locale: events.Locale.PtBr, ws: ws_t3.WsOptions {} }
+}
+
+fn make_inbox_opts(args: Vec<str>) -> http_inbox.InboxOptions {
+    let root: str = str_arg(args.clone(), "--root", "")
+    let channel: str = str_arg(args.clone(), "--channel", "alpha")
+    let url: str = str_arg(args.clone(), "--url", "")
+    http_inbox.InboxOptions {
+        root: root,
+        channel: channel,
+        url: url,
+        max_poll_s: u64_arg(args.clone(), "--max-poll-s", 2u64),
+        max_body: u64_arg(args.clone(), "--max-body", 1_048_576u64),
+        authenticator: bool_arg(args.clone(), "--authenticator", false),
+        curl_path: str_arg(args.clone(), "--curl-path", ""),
+        tmp_base: str_arg(args.clone(), "--tmp-base", ""),
+        connect_timeout_s: u64_arg(args.clone(), "--connect-timeout", 0u64),
+        max_time_s: u64_arg(args.clone(), "--max-time", 0u64),
+    }
+}
+
+fn print_report(prefix: str, r: http_inbox.PollReport) needs { std.sys.Stdio } {
+    let f: u64 = if r.fetched { 1u64 } else { 0u64 }
+    let o: u64 = if r.ok { 1u64 } else { 0u64 }
+    let ini: u64 = if r.initialized { 1u64 } else { 0u64 }
+    let re: u64 = if r.reread { 1u64 } else { 0u64 }
+    out_line("${prefix} fetched=${f} ok=${o} error=${txt_or_dash(r.error)} class=${txt_or_dash(r.class)} count=${r.count} new_lines=${r.new_lines} answers=${r.answers} ignored=${r.ignored} confirmed=${r.confirmed} already_decided=${r.already_decided} other=${r.other_outcomes} last_code=${txt_or_dash(r.last_code)} initialized=${ini} reread=${re}")
+}
+
+fn cmd_poll(args: Vec<str>) -> u8 needs {
+    mcp.TokenSource, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll,
+    std.sys.Process, std.sys.ProcSys, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, store.UmaskSys,
+    std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+} {
+    let dbp: str = str_arg(args.clone(), "--db", "")
+    let res: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(dbp)?) } catch { e => Result.Err(e) }
+    let st: store.Store = match res { .Ok(v) => v, .Err(e) => { out_line("OPEN_ERR error=${err_name_store(e)}"); return 1u8 } }
+    let db: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st)
+    let iopts: http_inbox.InboxOptions = make_inbox_opts(args.clone())
+    let aopts: arbiter.ArbiterOptions = make_arb_opts(args.clone())
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let stop: std.tasks.CancelToken = src.token()
+    let rep: http_inbox.PollReport = http_inbox.poll_once(db, iopts, aopts, stop)
+    let _ = std.tasks.CancelSource.close(move src)
+    print_report("POLL".clone(), rep)
+    std.sync.Shared.release_mutex_with<store.Store>(move db) { move v => store.close_store(move v) }
+    0u8
+}
+
+fn cmd_poll_loop(args: Vec<str>) -> u8 needs {
+    mcp.TokenSource, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll,
+    std.sys.Process, std.sys.ProcSys, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, store.UmaskSys,
+    std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+} {
+    let dbp: str = str_arg(args.clone(), "--db", "")
+    let duration: u64 = u64_arg(args.clone(), "--duration-ms", 300u64)
+    let res: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(dbp)?) } catch { e => Result.Err(e) }
+    let st: store.Store = match res { .Ok(v) => v, .Err(e) => { out_line("OPEN_ERR error=${err_name_store(e)}"); return 1u8 } }
+    let db: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st)
+    let iopts: http_inbox.InboxOptions = make_inbox_opts(args.clone())
+    let aopts: arbiter.ArbiterOptions = make_arb_opts(args.clone())
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let stats: http_inbox.PollLoopStats = http_inbox.PollLoopStats {
+        fetches: 0u64, errors: 0u64, answers: 0u64, confirmed: 0u64, already_decided: 0u64,
+        last_error: "".clone(), last_class: "".clone(),
+    }
+    scope {
+        let timer: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let ts: std.tasks.CancelSource = src.share()
+            defer std.tasks.CancelSource.close(move ts)
+            std.time.sleep(std.time.millis(duration.to_i64()))
+            std.tasks.CancelSource.cancel(ts)
+        }
+        let stop: std.tasks.CancelToken = src.token()
+        stats = http_inbox.run_poll_loop(db, iopts, aopts, stop)
+        let _ = std.tasks.Task.join_ok(move timer)
+    }
+    let _ = std.tasks.CancelSource.close(move src)
+    out_line("LOOP fetches=${stats.fetches} errors=${stats.errors} answers=${stats.answers} confirmed=${stats.confirmed} already_decided=${stats.already_decided} last_error=${txt_or_dash(stats.last_error)} last_class=${txt_or_dash(stats.last_class)}")
+    std.sync.Shared.release_mutex_with<store.Store>(move db) { move v => store.close_store(move v) }
+    0u8
+}
+
+fn cmd_answer_direct(args: Vec<str>) -> u8 needs {
+    mcp.TokenSource, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll,
+    std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, store.UmaskSys, std.os.Libc,
+    cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+} {
+    let dbp: str = str_arg(args.clone(), "--db", "")
+    let res: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(dbp)?) } catch { e => Result.Err(e) }
+    let st: store.Store = match res { .Ok(v) => v, .Err(e) => { out_line("OPEN_ERR error=${err_name_store(e)}"); return 1u8 } }
+    let db: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st)
+    let opts: arbiter.ArbiterOptions = make_arb_opts(args.clone())
+    let call: arbiter.ApprovalCall = arbiter.ApprovalCall {
+        channel: str_arg(args.clone(), "--channel", "beta"),
+        request_id: str_arg(args.clone(), "--request-id", ""),
+        response: str_arg(args.clone(), "--response", "approve"),
+        user_approved: true,
+        answer_id: str_arg(args.clone(), "--answer-id", ""),
+        code: opt_arg(args.clone(), "--code"),
+        ref_id: opt_arg(args.clone(), "--ref"),
+        totp: Option.None,
+        totp_required: false,
+        totp_secret: Option.None,
+    }
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let stop: std.tasks.CancelToken = src.token()
+    let r: arbiter.AnswerResult = arbiter.answer_approval(db, opts, call, stop)
+    let _ = std.tasks.CancelSource.close(move src)
+    let ans: u64 = if r.answered { 1u64 } else { 0u64 }
+    out_line("RESULT answered=${ans} outcome=${clean(r.outcome)} decision=${clean(r.decision)} winner_channel=${opt_txt(r.winner_channel)} winner_decision=${opt_txt(r.winner_decision)} code=${opt_txt(r.code)} error=${opt_txt(r.error)}")
+    std.sync.Shared.release_mutex_with<store.Store>(move db) { move v => store.close_store(move v) }
+    0u8
+}
+
+fn external_resolve(db: std.sync.Shared<std.sync.Mutex<store.Store>>, rid: str, decision: str, opts: arbiter.ArbiterOptions) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let fact_id: str = events.input_resolved_fact_id(rid)
+    let payloads: Vec<store.ChannelPayload> = events.resolved_payloads(opts.rules.clone(), fact_id.clone(), events.iso_now(), Option.None, "approval".clone(), opts.locale)
+    let spec: store.NoticeSpec = store.NoticeSpec { fact_id: fact_id, fact_type: events.TAG_REQUEST_RESOLVED.clone(), payloads: payloads, stream: Option.None, cursor: Option.None }
+    let res: Result<store.FinishResult, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<store.FinishResult, store.StoreError>>(db, |mut st: store.Store| -> Result<store.FinishResult, store.StoreError> {
+        let r: Result<store.FinishResult, store.StoreError> = try {
+            Result.Ok(store.finish_request(mut st, rid.clone(), store.FinishOutcome.AlreadyDecided, (std.sys.Clock.wall().ns / 1_000_000i64), Option.Some(decision.clone()), Option.Some("external".clone()), Option.Some(spec.clone()))?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+    match res {
+        .Ok(store.FinishResult.Finished) => true,
+        _ => false,
+    }
+}
+
+fn cmd_external(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, store.UmaskSys, std.os.Libc,
+    cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+} {
+    let dbp: str = str_arg(args.clone(), "--db", "")
+    let rid: str = str_arg(args.clone(), "--request-id", "")
+    let decision: str = str_arg(args.clone(), "--decision", "decline")
+    let res: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(dbp)?) } catch { e => Result.Err(e) }
+    let st: store.Store = match res { .Ok(v) => v, .Err(e) => { out_line("OPEN_ERR error=${err_name_store(e)}"); return 1u8 } }
+    let db: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st)
+    let opts: arbiter.ArbiterOptions = make_arb_opts(args.clone())
+    let ok: bool = external_resolve(db, rid, decision, opts)
+    out_line("EXTERNAL ok=${if ok { 1u64 } else { 0u64 }}")
+    std.sync.Shared.release_mutex_with<store.Store>(move db) { move v => store.close_store(move v) }
+    0u8
+}
+
+fn cmd_race(args: Vec<str>) -> u8 needs {
+    mcp.TokenSource, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll,
+    std.sys.Process, std.sys.ProcSys, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, store.UmaskSys,
+    std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+} {
+    let dbp: str = str_arg(args.clone(), "--db", "")
+    let mode: str = str_arg(args.clone(), "--mode", "poll-answer")
+    let rid: str = str_arg(args.clone(), "--request-id", "")
+    let iopts: http_inbox.InboxOptions = make_inbox_opts(args.clone())
+    let cred: http_inbox.PollCredentials = match http_inbox.prepare_credentials(iopts.clone()) {
+        Result.Ok(v) => v,
+        Result.Err(e) => { out_line("RACE_ERR error=${e}"); return 1u8 },
+    }
+    let race_token: str = cred.token.clone()
+    let race_secret: Option<str> = cred.totp_secret.clone()
+    let res: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(dbp)?) } catch { e => Result.Err(e) }
+    let st: store.Store = match res { .Ok(v) => v, .Err(e) => { out_line("OPEN_ERR error=${err_name_store(e)}"); return 1u8 } }
+    let db: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st)
+    let aopts: arbiter.ArbiterOptions = make_arb_opts(args.clone())
+    let out: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    let out2: std.sync.Shared<std.sync.Mutex<Vec<str>>> = out.share()
+    let db2: std.sync.Shared<std.sync.Mutex<store.Store>> = db.share()
+    let beta_ch: str = str_arg(args.clone(), "--beta-channel", "beta")
+    let beta_resp: str = str_arg(args.clone(), "--beta-response", "deny")
+    let beta_aid: str = str_arg(args.clone(), "--beta-aid", "beta-aid")
+    let beta_code: Option<str> = opt_arg(args.clone(), "--beta-code")
+    let beta_ref: Option<str> = opt_arg(args.clone(), "--beta-ref")
+    let ext_dec: str = str_arg(args.clone(), "--external-decision", "decline")
+    std.tasks.parallel_for(2u64, |idx: u64| {
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let stop: std.tasks.CancelToken = src.token()
+        if idx == 0u64 {
+            let rep: http_inbox.PollReport = http_inbox.poll_once_prepared(db2, iopts.clone(), race_token.clone(), race_secret.clone(), aopts.clone(), stop)
+            let f: u64 = if rep.fetched { 1u64 } else { 0u64 }
+            let o: u64 = if rep.ok { 1u64 } else { 0u64 }
+            let line: str = "RACE_A fetched=${f} ok=${o} error=${txt_or_dash(rep.error)} class=${txt_or_dash(rep.class)} confirmed=${rep.confirmed} already_decided=${rep.already_decided} answers=${rep.answers} last_code=${txt_or_dash(rep.last_code)}"
+            std.sync.Shared.with_mutex<Vec<str>, ()>(out2, |mut v: Vec<str>| -> () { v.push(line.clone()) })
+        } else {
+            let line: str = if mode == "poll-external" {
+                let ok: bool = external_resolve(db2, rid.clone(), ext_dec.clone(), aopts.clone())
+                "RACE_B external_ok=${if ok { 1u64 } else { 0u64 }}"
+            } else {
+                let call: arbiter.ApprovalCall = arbiter.ApprovalCall {
+                    channel: beta_ch.clone(),
+                    request_id: rid.clone(),
+                    response: beta_resp.clone(),
+                    user_approved: true,
+                    answer_id: beta_aid.clone(),
+                    code: beta_code.clone(),
+                    ref_id: beta_ref.clone(),
+                    totp: Option.None,
+                    totp_required: false,
+                    totp_secret: Option.None,
+                }
+                let r: arbiter.AnswerResult = arbiter.answer_approval(db2, aopts.clone(), call, stop)
+                let ans: u64 = if r.answered { 1u64 } else { 0u64 }
+                "RACE_B answered=${ans} outcome=${clean(r.outcome)} decision=${clean(r.decision)} winner_channel=${opt_txt(r.winner_channel)} winner_decision=${opt_txt(r.winner_decision)} code=${opt_txt(r.code)}"
+            }
+            std.sync.Shared.with_mutex<Vec<str>, ()>(out2, |mut v: Vec<str>| -> () { v.push(line.clone()) })
+        }
+        let _ = std.tasks.CancelSource.close(move src)
+    })
+    std.sync.Shared.release_mutex_with<store.Store>(move db2) { move v => store.close_store(move v) }
+    std.sync.Shared.release_mutex_with<Vec<str>>(move out2) { move v => () }
+    let lines: Vec<str> = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(out, |mut v: Vec<str>| -> Vec<str> { std.mem.take<Vec<str>>(mut v) })
+    std.sync.Shared.release_mutex_with<Vec<str>>(move out) { move v => () }
+    let i: u64 = 0u64
+    while i < lines.len() {
+        out_line(lines[i].clone())
+        i += 1u64
+    }
+    std.sync.Shared.release_mutex_with<store.Store>(move db) { move v => store.close_store(move v) }
+    0u8
+}
+
+fn cmd_unit(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let _ = args
+    let u1: str = http_inbox.build_since_url("https://host/inbox".clone(), 7i64)
+    let u2: str = http_inbox.build_since_url("https://host/inbox?x=1".clone(), 7i64)
+    let u3: str = http_inbox.build_since_url("https://host/inbox".clone(), -5i64)
+    let u4: str = http_inbox.build_since_url("https://host/inbox?".clone(), 9i64)
+    out_line("URL 1 ${u1} ok=${if u1 == "https://host/inbox?since=7" { 1u64 } else { 0u64 }}")
+    out_line("URL 2 ${u2} ok=${if u2 == "https://host/inbox?x=1&since=7" { 1u64 } else { 0u64 }}")
+    out_line("URL 3 ${u3} ok=${if u3 == "https://host/inbox?since=0" { 1u64 } else { 0u64 }}")
+    out_line("URL 4 ${u4} ok=${if u4 == "https://host/inbox?since=9" { 1u64 } else { 0u64 }}")
+    let good: str = "tok_Alpha-1.2_3/4+5=~"
+    let eol: str = "\n\r${good}\r\n"
+    out_line("TOK good ${match http_inbox.validate_token(good.clone()) { Result.Ok(_) => 1u64, Result.Err(_) => 0u64 }}")
+    out_line("TOK eol ${match http_inbox.validate_token(eol) { Result.Ok(v) => if v == good.clone() { 1u64 } else { 0u64 }, Result.Err(_) => 0u64 }}")
+    out_line("TOK empty ${match http_inbox.validate_token("\n\r".clone()) { Result.Ok(_) => 1u64, Result.Err(e) => if e == "secret_invalid" { 2u64 } else { 0u64 } }}")
+    out_line("TOK bad ${match http_inbox.validate_token("tok alpha".clone()) { Result.Ok(_) => 1u64, Result.Err(e) => if e == "secret_invalid" { 2u64 } else { 0u64 } }}")
+    out_line("CLASS http_401=${http_inbox.error_class("http_401".clone())} http_403=${http_inbox.error_class("http_403".clone())} http_400=${http_inbox.error_class("http_400".clone())} http_5xx=${http_inbox.error_class("http_5xx".clone())} timeout=${http_inbox.error_class("timeout".clone())} mismatch=${http_inbox.error_class("count_mismatch".clone())} secret=${http_inbox.error_class("secret_missing".clone())}")
+    out_line("UNIT_FIM")
+    0u8
+}
+
+fn dispatch(args: Vec<str>) -> u8 needs {
+    mcp.TokenSource, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll,
+    std.sys.Process, std.sys.ProcSys, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, store.UmaskSys,
+    cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+} {
+    if args.len() == 0u64 { out_line("ERROR usage=no_command"); return 2u8 }
+    let cmd: str = args[0].clone()
+    let rest: Vec<str> = Vec.new()
+    let i: u64 = 1u64
+    while i < args.len() { rest.push(args[i].clone()); i += 1u64 }
+    if cmd == "unit" { return cmd_unit(rest) }
+    if cmd == "prep-dir" { return cmd_prep_dir(rest) }
+    if cmd == "write-secret" { return cmd_write_secret(rest) }
+    if cmd == "enroll-totp" { return cmd_enroll_totp(rest) }
+    if cmd == "create-db" { return cmd_create_db(rest) }
+    if cmd == "seed-request" { return cmd_seed_request(rest) }
+    if cmd == "deliver" { return cmd_deliver(rest) }
+    if cmd == "poll" { return cmd_poll(rest) }
+    if cmd == "poll-loop" { return cmd_poll_loop(rest) }
+    if cmd == "answer" { return cmd_answer_direct(rest) }
+    if cmd == "external" { return cmd_external(rest) }
+    if cmd == "race" { return cmd_race(rest) }
+    out_line("ERROR usage=unknown_command cmd=${clean(cmd)}")
+    2u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args0: Vec<str> = std.os.args()
+    let token_path: str = str_arg(args0.clone(), "--token-file", "")
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            http.LiteralLookup,
+            std.tasks.PoolTasks,
+            std.os.Libc,
+            std.sys.ProcSys,
+            store.UmaskSys,
+            cfg.secure_fs.UmaskSys,
+            cfg.secure_fs.AclSys,
+            cfg.secure_fs.WinSecSys,
+            TokenFile(token_path),
+        } {
+            let args: Vec<str> = std.os.args()
+            dispatch(args)
+        }
+    }
+}

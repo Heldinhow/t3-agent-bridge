@@ -1,0 +1,585 @@
+// Backend Windows do runner: Job Object (KILL_ON_JOB_CLOSE) via std.sys.spawn_io
+// com own_group=true, encerramento direto da árvore e código de saída u32 bruto.
+// Fronteira: só este arquivo tem FFI e validação específica do Windows.
+namespace runner.win
+
+// O código de saída bruto (DWORD/u32) é lido por um handle próprio ao processo:
+// std.sys.Exit achata 0xC0000005 em sinal e 0x0100 em 1, o que perderia o valor.
+// A camada WinRawExit.Live esconde a FFI; quem a fornece (needs { std.sys.ProcSys },
+// que dá autoridade Ffi) é o caminho Windows de `run`, sem mudar a API pública.
+priv shareable service WinRawExit {
+    fn open_process(desired_access: u32, inherit_handle: i32, process_id: u32) -> u64;
+    fn get_exit_code_process(h_process: u64, mut exit_code: u32) -> i32;
+    fn wait_for_single_object(h_handle: u64, milliseconds: u32) -> u32;
+    fn close_handle(h_object: u64) -> i32;
+}
+
+priv shareable extern service WinRawExitFfi {
+    @target(os: "windows")
+    fn open_process(desired_access: u32, inherit_handle: i32, process_id: u32) -> u64 = "OpenProcess";
+    @target(os: "windows")
+    fn get_exit_code_process(h_process: u64, mut exit_code: u32) -> i32 = "GetExitCodeProcess";
+    @target(os: "windows")
+    fn wait_for_single_object(h_handle: u64, milliseconds: u32) -> u32 = "WaitForSingleObject";
+    @target(os: "windows")
+    fn close_handle(h_object: u64) -> i32 = "CloseHandle";
+}
+
+priv layer WinRawExit.Live: WinRawExit needs { WinRawExitFfi } {
+    fn open_process(desired_access: u32, inherit_handle: i32, process_id: u32) -> u64 {
+        if std.os.target() is .Windows {
+            WinRawExitFfi.open_process(desired_access, inherit_handle, process_id)
+        } else {
+            0u64
+        }
+    }
+    fn get_exit_code_process(h_process: u64, mut exit_code: u32) -> i32 {
+        if std.os.target() is .Windows {
+            WinRawExitFfi.get_exit_code_process(h_process, mut exit_code)
+        } else {
+            0i32
+        }
+    }
+    fn wait_for_single_object(h_handle: u64, milliseconds: u32) -> u32 {
+        if std.os.target() is .Windows {
+            WinRawExitFfi.wait_for_single_object(h_handle, milliseconds)
+        } else {
+            0u32
+        }
+    }
+    fn close_handle(h_object: u64) -> i32 {
+        if std.os.target() is .Windows {
+            WinRawExitFfi.close_handle(h_object)
+        } else {
+            0i32
+        }
+    }
+}
+
+// ---------- grupo da propria ponte (Job Object raiz) ----------
+// Layout Win64 de JOBOBJECT_EXTENDED_LIMIT_INFORMATION (144 bytes): LimitFlags fica no
+// offset 16, dentro de BasicLimitInformation. Construido campo a campo para nao depender
+// de preenchimento implicito.
+@repr(C) pub struct JobBasicLimit {
+    pub per_process_us: i64,
+    pub per_job_us: i64,
+    pub limit_flags: u32,
+    pub pad1: u32,
+    pub min_ws: u64,
+    pub max_ws: u64,
+    pub active_limit: u32,
+    pub pad2: u32,
+    pub affinity: u64,
+    pub priority: u32,
+    pub schedule: u32,
+}
+
+@repr(C) pub struct JobIoCounters {
+    pub read_ops: u64,
+    pub write_ops: u64,
+    pub other_ops: u64,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub other_bytes: u64,
+}
+
+@repr(C) pub struct JobExtendedLimit {
+    pub basic: JobBasicLimit,
+    pub io: JobIoCounters,
+    pub process_mem: u64,
+    pub job_mem: u64,
+    pub peak_process_mem: u64,
+    pub peak_job_mem: u64,
+}
+
+// Nome do atomo local (tabela por processo) que marca "grupo raiz ja criado".
+@repr(C) pub struct AtomName {
+    pub units: [u16; 48],
+}
+
+pub shareable service WinJobSys {
+    fn create_job_object_w(attrs: u64, name: u64) -> u64;
+    fn set_information_job_object(h_job: u64, info_class: u32, mut info: JobExtendedLimit, info_len: u32) -> i32;
+    fn assign_process_to_job_object(h_job: u64, h_process: u64) -> i32;
+    fn get_current_process() -> u64;
+    fn get_last_error() -> u32;
+    fn find_atom_w(mut name: AtomName) -> u16;
+    fn add_atom_w(mut name: AtomName) -> u16;
+    fn close_handle(h_object: u64) -> i32;
+}
+
+priv shareable extern service WinJobFfi {
+    @target(os: "windows")
+    fn create_job_object_w(attrs: u64, name: u64) -> u64 = "CreateJobObjectW";
+    @target(os: "windows")
+    fn set_information_job_object(h_job: u64, info_class: u32, mut info: JobExtendedLimit, info_len: u32) -> i32 = "SetInformationJobObject";
+    @target(os: "windows")
+    fn assign_process_to_job_object(h_job: u64, h_process: u64) -> i32 = "AssignProcessToJobObject";
+    @target(os: "windows")
+    fn get_current_process() -> u64 = "GetCurrentProcess";
+    @target(os: "windows")
+    fn get_last_error() -> u32 = "GetLastError";
+    @target(os: "windows")
+    fn find_atom_w(mut name: AtomName) -> u16 = "FindAtomW";
+    @target(os: "windows")
+    fn add_atom_w(mut name: AtomName) -> u16 = "AddAtomW";
+    @target(os: "windows")
+    fn close_handle(h_object: u64) -> i32 = "CloseHandle";
+}
+
+priv layer WinJobSys.Live: WinJobSys needs { WinJobFfi } {
+    fn create_job_object_w(attrs: u64, name: u64) -> u64 {
+        if std.os.target() is .Windows { WinJobFfi.create_job_object_w(attrs, name) } else { 0u64 }
+    }
+    fn set_information_job_object(h_job: u64, info_class: u32, mut info: JobExtendedLimit, info_len: u32) -> i32 {
+        if std.os.target() is .Windows { WinJobFfi.set_information_job_object(h_job, info_class, mut info, info_len) } else { 0i32 }
+    }
+    fn assign_process_to_job_object(h_job: u64, h_process: u64) -> i32 {
+        if std.os.target() is .Windows { WinJobFfi.assign_process_to_job_object(h_job, h_process) } else { 0i32 }
+    }
+    fn get_current_process() -> u64 {
+        if std.os.target() is .Windows { WinJobFfi.get_current_process() } else { 0u64 }
+    }
+    fn get_last_error() -> u32 {
+        if std.os.target() is .Windows { WinJobFfi.get_last_error() } else { 0u32 }
+    }
+    fn find_atom_w(mut name: AtomName) -> u16 {
+        if std.os.target() is .Windows { WinJobFfi.find_atom_w(mut name) } else { 0u16 }
+    }
+    fn add_atom_w(mut name: AtomName) -> u16 {
+        if std.os.target() is .Windows { WinJobFfi.add_atom_w(mut name) } else { 0u16 }
+    }
+    fn close_handle(h_object: u64) -> i32 {
+        if std.os.target() is .Windows { WinJobFfi.close_handle(h_object) } else { 0i32 }
+    }
+}
+
+const WIN_JOB_EXTENDED_LIMIT_INFO: u32 = 9u32
+const WIN_JOB_LIMIT_KILL_ON_JOB_CLOSE: u32 = 8192u32
+const WIN_JOB_EXT_SIZE: u32 = 144u32
+
+fn zero_job_limit() -> JobExtendedLimit {
+    JobExtendedLimit {
+        basic: JobBasicLimit {
+            per_process_us: 0i64, per_job_us: 0i64,
+            limit_flags: WIN_JOB_LIMIT_KILL_ON_JOB_CLOSE, pad1: 0u32,
+            min_ws: 0u64, max_ws: 0u64, active_limit: 0u32, pad2: 0u32,
+            affinity: 0u64, priority: 0u32, schedule: 0u32,
+        },
+        io: JobIoCounters {
+            read_ops: 0u64, write_ops: 0u64, other_ops: 0u64,
+            read_bytes: 0u64, write_bytes: 0u64, other_bytes: 0u64,
+        },
+        process_mem: 0u64, job_mem: 0u64, peak_process_mem: 0u64, peak_job_mem: 0u64,
+    }
+}
+
+fn grant_atom_name() -> AtomName {
+    let an: AtomName = AtomName { units: [0u16; 48] }
+    let key: str = "ponte.runner.rootjob"
+    let i: u64 = 0u64
+    while i < key.len {
+        an.units[i] = key.byte(i).to_u16()
+        i += 1u64
+    }
+    an.units[key.len] = 0u16
+    an
+}
+
+// Uma unica vez por processo: cria um Job Object com KILL_ON_JOB_CLOSE, poe o proprio
+// processo nele e deixa o handle aberto (nao herdavel; CreateJobObjectW sem atributos).
+// Os filhos passam a nascer dentro desse grupo; se a ponte morrer de qualquer forma,
+// o kernel fecha o handle e encerra todos os descendentes, inclusive os suspensos.
+// Chamadas seguintes no mesmo processo sao no-op (atomo local).
+fn adopt_process_tree_inner() -> Result<(), str> needs { WinJobSys } {
+    let an: AtomName = grant_atom_name()
+    if WinJobSys.find_atom_w(mut an) != 0u16 {
+        return Result.Ok(())
+    }
+    let job: u64 = WinJobSys.create_job_object_w(0u64, 0u64)
+    if job == 0u64 {
+        return Result.Err("CreateJobObjectW winerr=${WinJobSys.get_last_error()}")
+    }
+    let info: JobExtendedLimit = zero_job_limit()
+    if WinJobSys.set_information_job_object(job, WIN_JOB_EXTENDED_LIMIT_INFO, mut info, WIN_JOB_EXT_SIZE) == 0i32 {
+        let e: u32 = WinJobSys.get_last_error()
+        let _ = WinJobSys.close_handle(job)
+        return Result.Err("SetInformationJobObject winerr=${e}")
+    }
+    if WinJobSys.assign_process_to_job_object(job, WinJobSys.get_current_process()) == 0i32 {
+        let e: u32 = WinJobSys.get_last_error()
+        let _ = WinJobSys.close_handle(job)
+        return Result.Err("AssignProcessToJobObject winerr=${e}")
+    }
+    let _ = WinJobSys.add_atom_w(mut an)
+    // `job` fica aberto de proposito ate o fim do processo (KILL_ON_JOB_CLOSE).
+    Result.Ok(())
+}
+
+pub fn adopt_process_tree_win() -> Result<(), str> needs { std.sys.ProcSys } {
+    if std.os.target() is .Windows {
+        provide { WinJobSys.Live } { adopt_process_tree_inner() }
+    } else {
+        Result.Ok(())
+    }
+}
+
+const WIN_PROCESS_QUERY_LIMITED_INFORMATION: u32 = 4096u32   // 0x1000
+const WIN_SYNCHRONIZE: u32 = 1048576u32                     // 0x0010_0000
+// Espera máxima pelo término já pedido: um processo preso no kernel não trava a ponte.
+const WIN_EXIT_WAIT_MS: u32 = 5_000u32
+
+fn win_open_process(pid: u32) -> u64 needs { std.sys.ProcSys } {
+    if std.os.target() is .Windows {
+        if pid == 0u32 { return 0u64 }
+        provide { WinRawExit.Live } {
+            WinRawExit.open_process(WIN_PROCESS_QUERY_LIMITED_INFORMATION | WIN_SYNCHRONIZE, 0i32, pid)
+        }
+    } else {
+        0u64
+    }
+}
+
+fn win_close_process_handle(mut h: u64) needs { std.sys.ProcSys } {
+    if std.os.target() is .Windows {
+        if h != 0u64 {
+            provide { WinRawExit.Live } { let _ = WinRawExit.close_handle(h) }
+            h = 0u64
+        }
+    }
+}
+
+// Código bruto u32 do processo apontado por `h` (nosso handle, nunca reciclado
+// enquanto aberto). Espera o término para não ler código antigo de processo vivo.
+fn win_exit_code_u32(h: u64) -> Option<u32> needs { std.sys.ProcSys } {
+    if std.os.target() is .Windows {
+        if h == 0u64 { return Option.None }
+        provide { WinRawExit.Live } {
+            // Só WAIT_OBJECT_0 (0) garante código final; senão ele é desconhecido.
+            if WinRawExit.wait_for_single_object(h, WIN_EXIT_WAIT_MS) != 0u32 { return Option.None }
+            let code: u32 = 0u32
+            if WinRawExit.get_exit_code_process(h, mut code) != 0 {
+                Option.Some(code)
+            } else {
+                Option.None
+            }
+        }
+    } else {
+        Option.None
+    }
+}
+
+// Caminho absoluto do Windows: letra de unidade, ':' e '\' ou '/' (recusa UNC
+// '\\...', barra inicial, relativo e relativo a unidade 'C:x').
+fn windows_abs_program(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() < 3u64 { return false }
+    let d: u8 = b[0]
+    let letter: bool = (d >= 65u8 && d <= 90u8) || (d >= 97u8 && d <= 122u8)
+    if !letter || b[1] != 58u8 { return false }
+    b[2] == 92u8 || b[2] == 47u8
+}
+
+fn windows_program_has_bad_chars(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 2u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c < 32u8 || c == 34u8 || c == 60u8 || c == 62u8 || c == 124u8 || c == 63u8 || c == 42u8 || c == 58u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn windows_program_problem(s: str) -> Option<str> {
+    if s.len() == 0u64 {
+        return Option.Some("program must be an absolute path")
+    }
+    if runner.shared.has_nul(s) {
+        return Option.Some("program contains NUL")
+    }
+    if !windows_abs_program(s) {
+        return Option.Some("program must be an absolute Windows path")
+    }
+    if windows_program_has_bad_chars(s) {
+        return Option.Some("program path contains invalid characters")
+    }
+    if std.sys.win_is_batch_extension(s) {
+        return Option.Some("batch scripts (.bat/.cmd) are not allowed")
+    }
+    if !std.sys.win_is_native_binary_extension(s) {
+        return Option.Some("program must be a native .exe or .com file")
+    }
+    Option.None
+}
+
+fn env_entry_ok(e: str) -> bool {
+    if runner.shared.has_nul(e) { return false }
+    let b: [u8] = e
+    if b.len() < 2u64 { return false }
+    let eq: u64 = 0u64
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 61u8 {
+            eq = i
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    found && eq > 0u64 && eq < b.len()
+}
+
+pub fn run(spec: runner.RunSpec) -> runner.RunResult needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys } {
+    match windows_program_problem(spec.program) {
+        Option.Some(reason) => return runner.shared.failure_result(runner.RunFailure.Spawn { reason }),
+        Option.None => (),
+    }
+    if runner.shared.has_nul(spec.cwd) {
+        return runner.shared.failure_result(runner.RunFailure.Spawn { reason: "cwd contains NUL" })
+    }
+    for a in spec.args {
+        if runner.shared.has_nul(a) {
+            return runner.shared.failure_result(runner.RunFailure.Spawn { reason: "argument contains NUL" })
+        }
+    }
+    for e in spec.env {
+        if !env_entry_ok(e) {
+            return runner.shared.failure_result(runner.RunFailure.Spawn { reason: "environment entry must be KEY=VALUE without NUL" })
+        }
+    }
+    let cmd: std.sys.Command = std.sys.command(spec.program)
+    for a in spec.args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    // Ambiente exatamente o recebido: nada é acrescentado (nem SystemRoot).
+    cmd.env = Option.Some(spec.env.clone())
+    if spec.cwd.len() > 0u64 {
+        std.sys.in_dir(mut cmd, spec.cwd)
+    }
+    let timeout_ms: u64 = spec.timeout_ms
+    let timeout_ns: u64 = std.u64.saturating_mul(timeout_ms, 1_000_000u64)
+    // O orçamento da stdlib limita a escrita bloqueante em stdin ao mesmo prazo.
+    // timeout_ms == 0 é prazo imediato: o laço aborta antes de ler/escrever.
+    if timeout_ns > 0u64 {
+        std.sys.timeout(mut cmd, timeout_ns)
+    }
+    let stdin_bytes: Option<Vec<u8>> = spec.stdin.clone()
+    let has_stdin: bool = stdin_bytes is Option.Some { .. }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: if has_stdin { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null },
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+        Result.Ok(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let child: std.sys.IoChild = match move spawned {
+        .Ok(c) => c,
+        .Err(e) => {
+            let why: str = std.text.show(e.kind)
+            return runner.shared.failure_result(runner.RunFailure.Spawn { reason: why })
+        },
+    };
+    // Handle próprio ao processo (o PID não é reciclado enquanto este handle existir).
+    let raw_h: u64 = win_open_process(child.pid())
+    let limit: u64 = spec.max_output_bytes
+    let grace_ms: u64 = spec.kill_grace_ms
+    let grace_ns: u64 = std.u64.saturating_mul(grace_ms, 1_000_000u64)
+    let start: u64 = std.sys.Clock.now()
+    let deadline: u64 = runner.shared.sat_add_u64(start, timeout_ns)
+    let timed_out: bool = false
+    let cancelled: bool = false
+    let leader_exit: Option<std.sys.Exit> = Option.None
+    let leader_gone: bool = false
+    let exit_deadline: u64 = 0u64
+    let out_eof: bool = false
+    let err_eof: bool = false
+    let total_out: u64 = 0u64
+    let total_err: u64 = 0u64
+    let kept_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if limit < 65536u64 { limit } else { 65536u64 })
+    let kept_err: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if limit < 65536u64 { limit } else { 65536u64 })
+    let out_scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    let err_scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    let stdin_pos: u64 = 0u64
+    let stdin_closed: bool = false
+    let stdin_total: u64 = 0u64
+    match stdin_bytes {
+        Option.Some(v) => stdin_total = v.len(),
+        Option.None => (),
+    }
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        let progress: bool = false
+        if !leader_gone && std.tasks.scope_cancelled() {
+            cancelled = true
+            break
+        }
+        if !leader_gone && now >= deadline {
+            timed_out = true
+            break
+        }
+        if leader_gone && now >= exit_deadline {
+            break
+        }
+        if !stdin_closed {
+            match stdin_bytes {
+                Option.Some(v) => {
+                    if stdin_pos < stdin_total {
+                        let chunk: [u8] = v[stdin_pos..stdin_total]
+                        let wr: Result<u64, std.sys.IoError> = try {
+                            Result.Ok(child.write_some(chunk)?)
+                        } catch {
+                            e => Result.Err(e),
+                        };
+                        match move wr {
+                            .Ok(step) => {
+                                if step > 0u64 {
+                                    stdin_pos += step
+                                    progress = true
+                                }
+                                if stdin_pos >= stdin_total {
+                                    child.close_stdin()
+                                    stdin_closed = true
+                                }
+                            },
+                            .Err(e) => {
+                                child.close_stdin()
+                                stdin_closed = true
+                            },
+                        }
+                    } else {
+                        child.close_stdin()
+                        stdin_closed = true
+                    }
+                },
+                Option.None => {
+                    child.close_stdin()
+                    stdin_closed = true
+                },
+            }
+        }
+        if !out_eof {
+            out_scratch.clear()
+            let rd: Result<u64, std.sys.IoError> = try {
+                Result.Ok(child.read_stdout_within(mut out_scratch, 0u64)?)
+            } catch {
+                e => Result.Err(e),
+            };
+            match move rd {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        out_eof = true
+                    } else {
+                        total_out = runner.shared.sat_add_u64(total_out, n)
+                        runner.shared.append_kept(mut kept_out, out_scratch.view_of(), limit)
+                        progress = true
+                    }
+                },
+                .Err(e) => (),
+            }
+        }
+        if !err_eof {
+            err_scratch.clear()
+            let rd: Result<u64, std.sys.IoError> = try {
+                Result.Ok(child.read_stderr_within(mut err_scratch, 0u64)?)
+            } catch {
+                e => Result.Err(e),
+            };
+            match move rd {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        err_eof = true
+                    } else {
+                        total_err = runner.shared.sat_add_u64(total_err, n)
+                        runner.shared.append_kept(mut kept_err, err_scratch.view_of(), limit)
+                        progress = true
+                    }
+                },
+                .Err(e) => (),
+            }
+        }
+        if !leader_gone {
+            let st: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                Result.Ok(child.try_wait()?)
+            } catch {
+                e => Result.Err(e),
+            };
+            match move st {
+                .Ok(v) => match v {
+                    Option.Some(ex) => {
+                        leader_exit = Option.Some(ex)
+                        leader_gone = true
+                        exit_deadline = runner.shared.sat_add_u64(now, grace_ns)
+                        progress = true
+                    },
+                    Option.None => (),
+                },
+                .Err(e) => (),
+            }
+        }
+        if leader_gone && out_eof && err_eof {
+            break
+        }
+        if !progress {
+            std.time.sleep(std.time.millis(5))
+        }
+    }
+    let exit_code: Option<i64> = Option.None
+    if cancelled || timed_out {
+        // Sem aviso gentil confiável no Windows: CTRL_BREAK/CTRL_C podem atingir o
+        // console da ponte ou outros processos. abort() faz TerminateJobObject na
+        // árvore inteira e fecha todos os handles do IoChild.
+        child.abort()
+        match win_exit_code_u32(raw_h) {
+            Option.Some(code) => exit_code = Option.Some(code.to_i64()),
+            Option.None => (),
+        }
+    } else {
+        let closed: Result<std.sys.Output, std.sys.IoError> = try {
+            Result.Ok(child.close()?)
+        } catch {
+            e => Result.Err(e),
+        };
+        let raw_code: Option<u32> = win_exit_code_u32(raw_h)
+        match move closed {
+            .Ok(o) => match raw_code {
+                Option.Some(code) => exit_code = Option.Some(code.to_i64()),
+                Option.None => {
+                    if leader_exit is Option.Some(ex) {
+                        exit_code = runner.shared.exit_to_code(ex)
+                    } else {
+                        exit_code = runner.shared.exit_to_code(o.status)
+                    }
+                },
+            },
+            .Err(_) => match raw_code {
+                Option.Some(code) => exit_code = Option.Some(code.to_i64()),
+                Option.None => if leader_exit is Option.Some(ex) { exit_code = runner.shared.exit_to_code(ex) },
+            },
+        }
+    }
+    win_close_process_handle(mut raw_h)
+    let failure: Option<runner.RunFailure> = if timed_out {
+        Option.Some(runner.RunFailure.Timeout { timeout_ms: timeout_ms })
+    } else if cancelled {
+        Option.Some(runner.RunFailure.Cancelled)
+    } else {
+        Option.None
+    }
+    runner.RunResult {
+        ok: !timed_out && !cancelled,
+        exit_code: exit_code,
+        stdout: std.text.from_utf8_lossy(kept_out.view_of()),
+        stderr: std.text.from_utf8_lossy(kept_err.view_of()),
+        truncated: total_out > limit || total_err > limit,
+        failure: failure,
+    }
+}

@@ -1,0 +1,122 @@
+namespace appteste
+
+// Camadas de teste: falhas de gravação e pausas por serviço/camada, sem entrar
+// no programa de produção.
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SaveFault {
+    None,
+    NotWritten,
+    WrittenThenError,
+    Unreadable,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PauseStage {
+    None,
+    BeforeIssue,
+    AfterIssue,
+    AfterCommit,
+    BeforeRevoke,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PauseSpec {
+    pub stage: PauseStage = PauseStage.None,
+    pub ms: u64 = 0u64,
+    pub marker: str = "",
+}
+
+pub fn pausa_at(marker: str, ms: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if marker.len() > 0u64 {
+        let _ = std.sys.write_text(marker, "1") ?? ()
+    }
+    if ms > 0u64 {
+        std.time.sleep(std.time.millis(ms.to_i64()))
+    }
+}
+
+// Injeta falhas nas operações cruas do store (abaixo da releitura de ambiguidade).
+pub layer FaultRaw(fault: SaveFault, move armado: std.sync.Atomic<u64>): app.RawTokens needs { app.RawTokens } {
+    fn put(registro: token.Registro, now: i64) fails { token.ErroArmazenamento } {
+        if fault == SaveFault.NotWritten {
+            fail token.ErroArmazenamento { motivo: "store_io" }
+        } else if fault == SaveFault.WrittenThenError {
+            app.RawTokens.put(registro, now)?
+            fail token.ErroArmazenamento { motivo: "write_ambiguous" }
+        } else if fault == SaveFault.Unreadable {
+            armado.store(1u64, std.sync.Ordering.SeqCst)
+            fail token.ErroArmazenamento { motivo: "store_io" }
+        } else {
+            app.RawTokens.put(registro, now)?
+        }
+    }
+    fn get(nome: str) -> Option<token.Registro> fails { token.ErroArmazenamento } {
+        if fault == SaveFault.Unreadable && armado.load(std.sync.Ordering.SeqCst) == 1u64 {
+            armado.store(0u64, std.sync.Ordering.SeqCst)
+            fail token.ErroArmazenamento { motivo: "store_io" }
+        }
+        let res: Result<Option<token.Registro>, token.ErroArmazenamento> = try {
+            Result.Ok(app.RawTokens.get(nome)?)
+        } catch { e => Result.Err(e) }
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+}
+
+// Pausa antes/depois de salvar por cima de token.Armazenamento.
+pub layer PausaStorage(stage: PauseStage, marker: str, ms: u64): token.Armazenamento
+    needs { token.Armazenamento, std.sys.Fs, std.sys.Clock } {
+    fn salvar(registro: token.Registro) fails { token.ErroArmazenamento } {
+        if stage == PauseStage.AfterIssue {
+            pausa_at(marker.clone(), ms)
+        }
+        let res: Result<(), token.ErroArmazenamento> = try {
+            token.Armazenamento.salvar(registro)?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        match res {
+            .Ok(_) => {
+                if stage == PauseStage.AfterCommit {
+                    pausa_at(marker.clone(), ms)
+                }
+            },
+            .Err(e) => fail e,
+        }
+    }
+    fn carregar(nome: str) -> Option<token.Registro> fails { token.ErroArmazenamento } {
+        let res: Result<Option<token.Registro>, token.ErroArmazenamento> = try {
+            Result.Ok(token.Armazenamento.carregar(nome)?)
+        } catch { e => Result.Err(e) }
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+}
+
+pub layer PauseHooks(stage: PauseStage, marker: str, ms: u64): app.Hooks
+    needs { std.sys.Fs, std.sys.Clock } {
+    fn antes_emitir() {
+        if stage == PauseStage.BeforeIssue {
+            pausa_at(marker.clone(), ms)
+        }
+    }
+}
+
+fn is_revoke_url(url: str) -> bool {
+    url.ends_with("/oauth/mcp/revoke")
+}
+
+pub layer PauseClient(marker: str, stage: PauseStage, ms: u64): http.Client
+    needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if stage == PauseStage.BeforeRevoke && is_revoke_url(req.url) {
+            pausa_at(marker.clone(), ms)
+        }
+        http.Client.open(req)?
+    }
+    ..
+}

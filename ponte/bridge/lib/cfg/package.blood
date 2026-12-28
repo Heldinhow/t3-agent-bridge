@@ -1,0 +1,16 @@
+Package {
+    name: "cfg"
+    version: "0.1.0"
+    src: "."
+    ffi: Ffi {
+        symbols: [
+            "open", "openat", "close", "fstat", "lstat", "read", "write", "fsync", "fcntl", "rename", "unlink", "flock", "umask", "ftruncate", "mkdir",
+            "acl_get_fd_np", "acl_get_entry", "acl_get_tag_type", "acl_free", "__error", "memcpy", "bzero",
+            "__errno_location", "fgetxattr",
+            "@indirect", "CreateDirectoryW", "CreateFileW", "ReadFile", "WriteFile", "FlushFileBuffers", "SetFilePointerEx", "SetEndOfFile",
+            "GetFileSizeEx", "GetFileInformationByHandle", "GetFileType", "GetFinalPathNameByHandleW", "GetFileAttributesW", "LockFileEx", "UnlockFileEx",
+            "SetFileInformationByHandle", "CloseHandle", "LoadLibraryExW", "GetProcAddress", "FreeLibrary", "LocalFree", "GetCurrentProcess", "GetLastError",
+            "WideCharToMultiByte", "GetProcessHandleCount"
+        ]
+    }
+}

@@ -1,0 +1,269 @@
+// ACL e errno para macOS e Linux (POSIX). Fronteira pequena:
+// - macOS: acl_get_fd_np(ACL_TYPE_EXTENDED) + __error (codigo original, inalterado).
+// - Linux: fgetxattr em system.posix_acl_access e system.posix_acl_default + __errno_location.
+//   Sem xattr (ENODATA=61) ou FS sem ACL (ENOTSUP/ENOSYS) e normal; qualquer outro erro recusa.
+namespace cfg.secure_fs_acl
+
+@repr(C) pub struct XattrBuf { pub data: [u8; 4096] }
+
+fn mksec(code: str, path: str, detail: str) -> cfg.secure_fs.SecureError {
+    cfg.secure_fs.SecureError { code: code.clone(), path: path.clone(), detail: detail.clone() }
+}
+
+pub fn errno_read() -> i32 needs { cfg.secure_fs.AclSys } {
+    if std.os.linux() {
+        match cfg.secure_fs.AclSys.linux_errno_location() {
+            .Some(p) => {
+                let buf: [u8; 4] = [0u8; 4]
+                let _ = cfg.secure_fs.AclSys.memcpy(mut buf, .Some(p), 4u64)
+                let b0: u32 = buf[0].to_u32()
+                let b1: u32 = buf[1].to_u32()
+                let b2: u32 = buf[2].to_u32()
+                let b3: u32 = buf[3].to_u32()
+                (b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)).to_i32()
+            },
+            .None => 0i32,
+        }
+    } else if std.os.target_os() == 1u8 {
+        match cfg.secure_fs.AclSys.darwin_error() {
+            .Some(p) => {
+                let buf: [u8; 4] = [0u8; 4]
+                let _ = cfg.secure_fs.AclSys.memcpy(mut buf, .Some(p), 4u64)
+                let b0: u32 = buf[0].to_u32()
+                let b1: u32 = buf[1].to_u32()
+                let b2: u32 = buf[2].to_u32()
+                let b3: u32 = buf[3].to_u32()
+                (b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)).to_i32()
+            },
+            .None => 0i32,
+        }
+    } else {
+        0i32
+    }
+}
+
+pub fn errno_zero() needs { cfg.secure_fs.AclSys } {
+    if std.os.linux() {
+        match cfg.secure_fs.AclSys.linux_errno_location() {
+            .Some(p) => cfg.secure_fs.AclSys.bzero(.Some(p), 4u64),
+            .None => (),
+        }
+    } else if std.os.target_os() == 1u8 {
+        match cfg.secure_fs.AclSys.darwin_error() {
+            .Some(p) => cfg.secure_fs.AclSys.bzero(.Some(p), 4u64),
+            .None => (),
+        }
+    } else {
+        ()
+    }
+}
+
+// ---------- macOS ----------
+
+// AclSys: ACL_TYPE_EXTENDED = 0x100; ACL_EXTENDED_ALLOW = 1; ACL_EXTENDED_DENY = 2;
+// acl_get_entry devolve 0 no sucesso e -1 no fim/erro; errno 22 (EINVAL) no proximo
+// apos a ultima entrada e o fim normal; ENOENT (2) em acl_get_fd_np = sem ACL.
+fn darwin_check(fd: i32, path: str) -> Option<cfg.secure_fs.SecureError> needs { cfg.secure_fs.AclSys } {
+    errno_zero()
+    let acl: u64 = cfg.secure_fs.AclSys.acl_get_fd_np(fd, 256i32)
+    let eno0: i32 = errno_read()
+    errno_zero()
+    if acl == 0u64 {
+        if eno0 == 2i32 { return .None }
+        return .Some(mksec("acl_error", path, "acl_get_fd_np errno=${eno0}"))
+    }
+    let out: Option<cfg.secure_fs.SecureError> = .None
+    let more: bool = true
+    let first: bool = true
+    let stop: bool = false
+    while more && !stop {
+        let ep: [u64; 1] = [0u64; 1]
+        let eid: i32 = if first { 0i32 } else { -1i32 }
+        errno_zero()
+        let rc: i32 = cfg.secure_fs.AclSys.acl_get_entry(acl, eid, mut ep)
+        let eno1: i32 = errno_read()
+        errno_zero()
+        if rc == 0i32 {
+            let tag: [i32; 1] = [0i32; 1]
+            errno_zero()
+            let rc2: i32 = cfg.secure_fs.AclSys.acl_get_tag_type(ep[0], mut tag)
+            let eno2: i32 = errno_read()
+            errno_zero()
+            if rc2 != 0i32 {
+                out = .Some(mksec("acl_error", path, "acl_get_tag_type errno=${eno2}"))
+                stop = true
+            } else if tag[0] == 1i32 {
+                out = .Some(mksec("unsafe_acl", path, "ACL estendida com entrada allow"))
+                stop = true
+            } else if tag[0] == 2i32 {
+                first = false
+            } else {
+                out = .Some(mksec("unsafe_acl", path, "ACL estendida com entrada nao-deny tag=${tag[0]}"))
+                stop = true
+            }
+        } else {
+            if rc == -1i32 && !first && eno1 == 22i32 {
+                more = false
+            } else {
+                out = .Some(mksec("acl_error", path, "acl_get_entry rc=${rc} errno=${eno1}"))
+                stop = true
+            }
+        }
+    }
+    let _ = cfg.secure_fs.AclSys.acl_free(acl)
+    out
+}
+
+fn darwin_errno_probe(fd: i32) -> (bool, i32) needs { cfg.secure_fs.AclSys } {
+    errno_zero()
+    let acl: u64 = cfg.secure_fs.AclSys.acl_get_fd_np(fd, 256i32)
+    let eno: i32 = errno_read()
+    errno_zero()
+    if acl != 0u64 {
+        let _ = cfg.secure_fs.AclSys.acl_free(acl)
+        return (true, 0i32)
+    }
+    (false, eno)
+}
+
+// ---------- Linux ----------
+
+enum XRes { Absent, Unsupported, Data(u64), Err(i32) }
+
+// which: 0 = system.posix_acl_access, 1 = system.posix_acl_default
+fn xattr_name(which: u32) -> str {
+    if which == 0u32 { "system.posix_acl_access".clone() } else { "system.posix_acl_default".clone() }
+}
+
+fn xattr_read(fd: i32, which: u32, mut buf: XattrBuf) -> XRes needs { cfg.secure_fs.AclSys } {
+    let cname: std.ffi.CStr = if which == 0u32 { std.ffi.cstr_static("system.posix_acl_access") } else { std.ffi.cstr_static("system.posix_acl_default") }
+    let r: Result<i64, std.os.Errno> = try {
+        Result.Ok(cfg.secure_fs.AclSys.fgetxattr(fd, cname, mut buf, 4096u64)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match r {
+        .Ok(n) => {
+            if n < 0i64 { XRes.Err(-1i32) }
+            else if n.to_u64() > 4096u64 { XRes.Err(std.os.ERANGE) }
+            else { XRes.Data(n.to_u64()) }
+        },
+        .Err(std.os.Errno { code }) => {
+            // ENODATA = 61 no Linux (ausencia de xattr e normal)
+            if code == 61i32 { XRes.Absent }
+            else if code == std.os.ENOTSUP || code == std.os.ENOSYS { XRes.Unsupported }
+            else { XRes.Err(code) }
+        },
+    }
+}
+
+fn u16_le(b: [u8], off: u64) -> u64 { b[off].to_u64() | (b[off + 1u64].to_u64() << 8u64) }
+fn u32_le(b: [u8], off: u64) -> u64 { b[off].to_u64() | (b[off + 1u64].to_u64() << 8u64) | (b[off + 2u64].to_u64() << 16u64) | (b[off + 3u64].to_u64() << 24u64) }
+
+// Formato do xattr: header u32 (versao 2) + entradas de 8 bytes { tag u16, perm u16, id u32 }.
+// tags: 1=USER_OBJ, 2=USER, 4=GROUP_OBJ, 8=GROUP, 16=MASK, 32=OTHER.
+// Recusa qualquer ACL estendida que conceda permissao efetiva a quem nao e o dono
+// (grupo, outros, usuario nomeado diferente do dono, grupo nomeado). A do dono e aceita.
+fn linux_eval(fd: i32, which: u32, path: str, uid: u64, mut buf: XattrBuf) -> Option<cfg.secure_fs.SecureError> needs { cfg.secure_fs.AclSys } {
+    let name: str = xattr_name(which)
+    match xattr_read(fd, which, mut buf) {
+        .Absent => .None,
+        .Unsupported => .None,
+        .Err(code) => .Some(mksec("acl_error", path, "fgetxattr(${name}) errno=${code}")),
+        .Data(len) => {
+            if len < 4u64 || ((len - 4u64) % 8u64) != 0u64 {
+                return .Some(mksec("acl_error", path, "ACL ${name} malformada (len=${len})"))
+            }
+            let b: [u8] = buf.data
+            let ver: u64 = u32_le(b, 0u64)
+            if ver != 2u64 { return .Some(mksec("acl_error", path, "ACL ${name} versao=${ver} desconhecida")) }
+            let n: u64 = (len - 4u64) / 8u64
+            let mask: u64 = 7u64
+            let tem_mask: bool = false
+            let i: u64 = 0u64
+            while i < n {
+                let off: u64 = 4u64 + i * 8u64
+                if u16_le(b, off) == 16u64 { mask = u16_le(b, off + 2u64) & 7u64; tem_mask = true }
+                i += 1u64
+            }
+            let efetivo_mask: u64 = if tem_mask { mask } else { 7u64 }
+            let bad: Option<cfg.secure_fs.SecureError> = .None
+            let j: u64 = 0u64
+            while j < n && bad is .None {
+                let off: u64 = 4u64 + j * 8u64
+                let tag: u64 = u16_le(b, off)
+                let perm: u64 = u16_le(b, off + 2u64) & 7u64
+                let id: u64 = u32_le(b, off + 4u64)
+                if tag == 1u64 {
+                    // USER_OBJ: o dono; qualquer permissao
+                } else if tag == 2u64 {
+                    if id != uid && (perm & efetivo_mask) != 0u64 {
+                        bad = .Some(mksec("unsafe_acl", path, "ACL ${name} concede acesso ao usuario ${id}"))
+                    }
+                } else if tag == 4u64 {
+                    if (perm & efetivo_mask) != 0u64 {
+                        bad = .Some(mksec("unsafe_acl", path, "ACL ${name} concede acesso ao grupo (mask=${efetivo_mask})"))
+                    }
+                } else if tag == 8u64 {
+                    if (perm & efetivo_mask) != 0u64 {
+                        bad = .Some(mksec("unsafe_acl", path, "ACL ${name} concede acesso ao grupo nomeado ${id}"))
+                    }
+                } else if tag == 16u64 {
+                    // MASK: so modula permissoes
+                } else if tag == 32u64 {
+                    if perm != 0u64 {
+                        bad = .Some(mksec("unsafe_acl", path, "ACL ${name} concede acesso a outros"))
+                    }
+                } else {
+                    bad = .Some(mksec("unsafe_acl", path, "ACL ${name} com tag desconhecida ${tag}"))
+                }
+                j += 1u64
+            }
+            bad
+        },
+    }
+}
+
+fn linux_check(fd: i32, path: str) -> Option<cfg.secure_fs.SecureError> needs { cfg.secure_fs.AclSys } {
+    let uid: u64 = match std.os.current_euid() {
+        .Some(u) => u.to_u64(),
+        .None => 4294967295u64,
+    }
+    let b1: XattrBuf = XattrBuf { data: [0u8; 4096] }
+    let r1: Option<cfg.secure_fs.SecureError> = linux_eval(fd, 0u32, path, uid, mut b1)
+    if r1 is .Some(_) { return r1 }
+    let b2: XattrBuf = XattrBuf { data: [0u8; 4096] }
+    linux_eval(fd, 1u32, path, uid, mut b2)
+}
+
+fn linux_errno_probe(fd: i32) -> (bool, i32) needs { cfg.secure_fs.AclSys } {
+    let buf: XattrBuf = XattrBuf { data: [0u8; 4096] }
+    match xattr_read(fd, 0u32, mut buf) {
+        .Data(n) => if n >= 4u64 { (true, 0i32) } else { (false, 61i32) },
+        .Absent => (false, 61i32),
+        .Unsupported => (false, std.os.ENOTSUP),
+        .Err(code) => (false, code),
+    }
+}
+
+// ---------- entrada publica ----------
+
+pub fn acl_check_fd(fd: i32, path: str) -> Option<cfg.secure_fs.SecureError> needs { cfg.secure_fs.AclSys } {
+    if std.os.linux() {
+        linux_check(fd, path)
+    } else if std.os.target_os() == 1u8 {
+        darwin_check(fd, path)
+    } else {
+        .None
+    }
+}
+
+pub fn acl_errno_probe(fd: i32) -> (bool, i32) needs { cfg.secure_fs.AclSys } {
+    if std.os.linux() {
+        linux_errno_probe(fd)
+    } else if std.os.target_os() == 1u8 {
+        darwin_errno_probe(fd)
+    } else {
+        (false, 0i32)
+    }
+}

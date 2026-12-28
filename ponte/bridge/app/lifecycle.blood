@@ -1,0 +1,552 @@
+namespace app
+
+// Ciclo de vida do processo: trava antes do banco, configuração, banco 0600,
+// carga dos tokens e órfãs; encerramento em ordem inversa (banco, depois trava).
+
+@derive(std.Eq, std.Show)
+pub struct AppError {
+    pub kind: str,
+    pub detail: str,
+}
+
+pub fn AppError.message(e: AppError) -> str {
+    "${e.kind}: ${e.detail}"
+}
+
+fn err(kind: str, detail: str) -> AppError {
+    AppError { kind: kind.clone(), detail: detail.clone() }
+}
+
+@derive(std.Eq, std.Show)
+pub struct AppOptions {
+    pub home: str = "",
+    pub t3_home: str = "",
+    pub tmp: str = "",
+    pub prazo_ms: u64 = 30_000u64,
+    pub mcp_timeout_ms: u64 = 300_000u64,
+    // vazio: usa config.installation_name (nome da sessao configuravel)
+    pub name: str = "",
+    pub report_ms: u64 = 60_000u64,
+    pub cleanup_ms: u64 = 86_400_000u64,
+    pub event_reconcile_ms: u64 = 0u64,
+    pub event_retry_ms: u64 = 1_000u64,
+    pub event_alert_ms: u64 = 120_000u64,
+    pub event_tick_ms: u64 = 25u64,
+    pub event_request_ttl_ms: u64 = 86_400_000u64,
+    pub recover_ms: u64 = 30_000u64,
+    pub gate_claim_ms: u64 = 0u64,
+    pub gate_send_ms: u64 = 0u64,
+    pub gate_marker: str = "",
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Command {
+    Start,
+    Hold(u64),
+    LoginMcp,
+    IssueOperate,
+    RenewMcp,
+    RenewOperate,
+    VerifyStored,
+    Observe,
+    Report(i64),
+    Run,
+}
+
+fn with_installation_name(config: cfg.config.Config, opts: AppOptions) -> AppOptions {
+    if opts.name.len == 0u64 {
+        let out: AppOptions = AppOptions {
+            home: opts.home.clone(),
+            t3_home: opts.t3_home.clone(),
+            tmp: opts.tmp.clone(),
+            prazo_ms: opts.prazo_ms,
+            mcp_timeout_ms: opts.mcp_timeout_ms,
+            name: config.installation_name.clone(),
+            report_ms: opts.report_ms,
+            cleanup_ms: opts.cleanup_ms,
+            event_reconcile_ms: opts.event_reconcile_ms,
+            event_retry_ms: opts.event_retry_ms,
+            event_alert_ms: opts.event_alert_ms,
+            event_tick_ms: opts.event_tick_ms,
+            event_request_ttl_ms: opts.event_request_ttl_ms,
+            recover_ms: opts.recover_ms,
+            gate_claim_ms: opts.gate_claim_ms,
+            gate_send_ms: opts.gate_send_ms,
+            gate_marker: opts.gate_marker.clone(),
+        }
+        out
+    } else {
+        opts
+    }
+}
+
+// Ponto de extensão: o programa de produção fornece NoHooks (vazio); a prova
+// acrescenta marcos de teste por camada sem alterar este ciclo de vida.
+pub service Hooks {
+    fn antes_emitir();
+}
+
+pub layer NoHooks(): Hooks {
+    fn antes_emitir() {}
+}
+
+fn ends_sep(s: str) -> bool {
+    s.ends_with("/") || s.ends_with("\\")
+}
+
+fn db_path(root: str) -> str {
+    if ends_sep(root) {
+        "${root}ponte.sqlite"
+    } else {
+        "${root}/ponte.sqlite"
+    }
+}
+
+fn map_secure(e: cfg.secure_fs.SecureError) -> AppError {
+    if e.code == "already_locked" {
+        err("already_locked", e.detail)
+    } else if e.code == "missing" {
+        err("unsafe_file", "missing")
+    } else {
+        err("unsafe_file", e.code)
+    }
+}
+
+fn map_store(e: store.StoreError) -> AppError {
+    match e {
+        store.StoreError.Missing => err("database_missing", "ponte.sqlite"),
+        store.StoreError.Corrupt => err("database_corrupt", "ponte.sqlite"),
+        store.StoreError.SchemaTooNew => err("database_schema", "versao futura"),
+        store.StoreError.AlreadyExists => err("database_exists", "ponte.sqlite"),
+        store.StoreError.InvalidInput => err("store_error", "invalid_input"),
+        store.StoreError.Busy => err("store_error", "busy"),
+        store.StoreError.Full => err("store_error", "full"),
+        store.StoreError.Io => err("store_error", "io"),
+    }
+}
+
+fn map_token_parts(tipo: str, detalhe: str) -> AppError {
+    if tipo == "armazenamento_incerto" {
+        err("storage_uncertain", "${tipo}: ${detalhe}")
+    } else {
+        err("token_error", "${tipo}: ${detalhe}")
+    }
+}
+
+fn validity_name(reg: Option<token.Registro>, now: i64) -> str {
+    match reg {
+        .Some(r) => token.Validade.nome(token.status(r, now)),
+        .None => "Absent",
+    }
+}
+
+fn out(text: str) needs { std.sys.Stdio } {
+    print_line(text)
+}
+
+fn print_orphans(report: token.OrphanReport) needs { std.sys.Stdio } {
+    match report {
+        token.OrphanReport.Listed { orphans } => {
+            out("ORPHANS status=listed count=${orphans.len()}\n")
+            let i: u64 = 0u64
+            while i < orphans.len() {
+                out("ORPHAN id=${orphans[i]}\n")
+                i += 1u64
+            }
+        },
+        token.OrphanReport.ListFailed { reason } => out("ORPHANS status=list_failed reason=${reason}\n"),
+        token.OrphanReport.NoSavedRecord => out("ORPHANS status=no_saved_record\n"),
+    }
+}
+
+fn cli_config(config: cfg.config.Config, opts: AppOptions) -> token.ConfigCli {
+    token.ConfigCli {
+        caminho: config.t3_cli_path.clone(),
+        home: opts.home.clone(),
+        t3_home: opts.t3_home.clone(),
+        tmp: opts.tmp.clone(),
+        prazo_ms: opts.prazo_ms,
+        nome_sessao: opts.name.clone(),
+    }
+}
+
+fn load_tokens() -> Result<(Option<token.Registro>, Option<token.Registro>), AppError>
+    needs { token.Armazenamento } {
+    let mcp: Result<Option<token.Registro>, token.ErroArmazenamento> = try {
+        Result.Ok(token.Armazenamento.carregar(token.NOME_MCP)?)
+    } catch { e => Result.Err(e) }
+    let mcp_opt: Option<token.Registro> = match mcp {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(err("adapter_error", e.motivo)),
+    }
+    let op: Result<Option<token.Registro>, token.ErroArmazenamento> = try {
+        Result.Ok(token.Armazenamento.carregar(token.NOME_OPERATE)?)
+    } catch { e => Result.Err(e) }
+    let op_opt: Option<token.Registro> = match op {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(err("adapter_error", e.motivo)),
+    }
+    Result.Ok((mcp_opt, op_opt))
+}
+
+fn save_registry(registro: token.Registro) -> Result<(), AppError>
+    needs { token.Armazenamento } {
+    let res: Result<(), token.ErroArmazenamento> = try {
+        token.Armazenamento.salvar(registro)?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    match res {
+        .Ok(_) => Result.Ok(()),
+        .Err(e) => Result.Err(err("adapter_error", e.motivo)),
+    }
+}
+
+fn verify_tokens(mcp_opt: Option<token.Registro>, op_opt: Option<token.Registro>) -> Result<(), AppError>
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Client, http.HostLookup } {
+    let mcp_status: str = match mcp_opt {
+        .Some(r) => token.Verificacao.nome(token.verify(r)),
+        .None => "Absent",
+    }
+    let op_status: str = match op_opt {
+        .Some(r) => token.Verificacao.nome(token.verify(r)),
+        .None => "Absent",
+    }
+    let op_ws: str = match op_opt {
+        .Some(r) => if token.ler_ws_operate(r.issuer, r.segredo) { "ok" } else { "fail" },
+        .None => "absent",
+    }
+    out("VERIFY mcp=${mcp_status} operate=${op_status} operate_ws=${op_ws}\n")
+    if mcp_status == "Accepted" && op_status == "Accepted" && op_ws == "ok" {
+        Result.Ok(())
+    } else {
+        Result.Err(err("verify_failed", "mcp=${mcp_status} operate=${op_status} operate_ws=${op_ws}"))
+    }
+}
+
+pub fn run_inside(config: cfg.config.Config, opts: AppOptions, cmd: Command) -> Result<(), AppError>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, http.Client, http.HostLookup, token.AvisoMcp, token.Armazenamento, Hooks } {
+    let opts: AppOptions = with_installation_name(config.clone(), opts)
+    let loaded: Result<(Option<token.Registro>, Option<token.Registro>), AppError> = load_tokens()
+    let (mcp_opt, op_opt): (Option<token.Registro>, Option<token.Registro>) = match loaded {
+        .Ok(pair) => pair,
+        .Err(e) => return Result.Err(e),
+    }
+    let now: i64 = now_ms()
+    out("TOKENS mcp=${validity_name(mcp_opt.clone(), now)} operate=${validity_name(op_opt.clone(), now)}\n")
+    let cli: token.ConfigCli = cli_config(config.clone(), opts)
+    print_orphans(token.operate_orphans(cli.clone()))
+    match cmd {
+        Command.Start => {
+            out("START_OK\n")
+        },
+        Command.Hold(ms) => {
+            out("START_OK\nREADY\n")
+            // Parada limpa: CTRL_C (Int) e Term nos tres sistemas; no Windows tambem
+            // CTRL_BREAK, que chega como Signal.Quit. Ao receber, sai do laco e o
+            // encerramento normal libera banco, trava e umask e imprime SHUTDOWN_OK.
+            let watcher_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+                let sigs: Vec<std.sys.Signal> = [std.sys.Signal.Term, std.sys.Signal.Int]
+                if std.os.target_os() == 2u8 { sigs.push(std.sys.Signal.Quit) }
+                Result.Ok(std.sys.Signals.open(sigs)?)
+            } catch { e => Result.Err(e) }
+            let watcher: std.sys.SignalWatcher = match move watcher_res {
+                .Ok(w) => w,
+                .Err(_) => return Result.Err(err("signal_error", "nao foi possivel escutar sinais")),
+            }
+            defer std.sys.Signals.close(move watcher) ?? ()
+            let now0: u64 = std.sys.Clock.now()
+            let dur_ns: u64 = std.u64.saturating_mul(ms, 1_000_000u64)
+            let deadline: u64 = if now0 > std.u64.MAX - dur_ns { std.u64.MAX } else { now0 + dur_ns }
+            let stop: bool = false
+            while !stop {
+                let sres: Result<Option<std.sys.Signal>, std.sys.IoError> = try {
+                    Result.Ok(std.sys.Signals.try_recv(watcher)?)
+                } catch { e => Result.Err(e) }
+                match move sres {
+                    .Ok(v) => match v {
+                        Option.Some(_) => { stop = true; break },
+                        Option.None => (),
+                    },
+                    .Err(_) => (),
+                }
+                let now: u64 = std.sys.Clock.now()
+                if now >= deadline { break }
+                let rest_ns: u64 = deadline - now
+                let rest_ms: u64 = rest_ns / 1_000_000u64
+                let slice_ms: u64 = if rest_ms > 20u64 { 20u64 } else if rest_ms == 0u64 { 1u64 } else { rest_ms }
+                std.time.sleep(std.time.millis(slice_ms.to_i64()))
+            }
+        },
+        Command.LoginMcp => {
+            Hooks.antes_emitir()
+            let opcoes: token.OpcoesMcp = token.OpcoesMcp {
+                base: config.t3_address.clone(),
+                timeout_ms: opts.mcp_timeout_ms,
+                grace_ms: 600u64,
+                client_id: Option.None,
+                nome_sessao: opts.name.clone(),
+            }
+            let res: Result<token.Registro, AppError> = try {
+                Result.Ok(token.login_mcp(opcoes)?)
+            } catch {
+                token.ErroToken { tipo, detalhe } => Result.Err(map_token_parts(tipo, detalhe)),
+            }
+            let reg: token.Registro = match res {
+                .Ok(r) => r,
+                .Err(e) => return Result.Err(e),
+            }
+            match save_registry(reg) {
+                .Ok(_) => out("SAVE_OK kind=mcp\n"),
+                .Err(e) => return Result.Err(e),
+            }
+        },
+        Command.IssueOperate => {
+            Hooks.antes_emitir()
+            let res: Result<token.Registro, AppError> = try {
+                Result.Ok(token.issue_operate(cli, config.t3_address.clone())?)
+            } catch {
+                token.ErroToken { tipo, detalhe } => Result.Err(map_token_parts(tipo, detalhe)),
+            }
+            let reg: token.Registro = match res {
+                .Ok(r) => r,
+                .Err(e) => return Result.Err(e),
+            }
+            match save_registry(reg) {
+                .Ok(_) => out("SAVE_OK kind=operate\n"),
+                .Err(e) => return Result.Err(e),
+            }
+        },
+        Command.RenewMcp => {
+            Hooks.antes_emitir()
+            let opcoes: token.OpcoesMcp = token.OpcoesMcp {
+                base: config.t3_address.clone(),
+                timeout_ms: opts.mcp_timeout_ms,
+                grace_ms: 600u64,
+                client_id: Option.None,
+                nome_sessao: opts.name.clone(),
+            }
+            let res: Result<token.ResultadoRenovacao, AppError> = try {
+                Result.Ok(token.renew_mcp(opcoes)?)
+            } catch {
+                token.ErroToken { tipo, detalhe } => Result.Err(map_token_parts(tipo, detalhe)),
+                token.ErroArmazenamento { motivo } => Result.Err(err("adapter_error", motivo)),
+            }
+            let r: token.ResultadoRenovacao = match res {
+                .Ok(v) => v,
+                .Err(e) => return Result.Err(e),
+            }
+            out("RENEW_OK kind=mcp revocation=${token.Revogacao.nome(r.revogacao)} warning=[${r.aviso}]\n")
+        },
+        Command.RenewOperate => {
+            Hooks.antes_emitir()
+            let res: Result<token.ResultadoRenovacao, AppError> = try {
+                Result.Ok(token.renew_operate(cli, config.t3_address.clone())?)
+            } catch {
+                token.ErroToken { tipo, detalhe } => Result.Err(map_token_parts(tipo, detalhe)),
+                token.ErroArmazenamento { motivo } => Result.Err(err("adapter_error", motivo)),
+            }
+            let r: token.ResultadoRenovacao = match res {
+                .Ok(v) => v,
+                .Err(e) => return Result.Err(e),
+            }
+            out("RENEW_OK kind=operate revocation=${token.Revogacao.nome(r.revogacao)} warning=[${r.aviso}]\n")
+        },
+        Command.VerifyStored => {
+            match verify_tokens(mcp_opt, op_opt) {
+                .Ok(_) => (),
+                .Err(e) => return Result.Err(e),
+            }
+        },
+        Command.Observe => return Result.Err(err("usage", "observe tem ciclo proprio")),
+        Command.Report(_) => return Result.Err(err("usage", "report tem ciclo proprio")),
+        Command.Run => return Result.Err(err("usage", "run tem ciclo proprio")),
+    }
+    Result.Ok(())
+}
+
+fn acquire_lock(root: str) -> Result<(cfg.secure_fs.InstanceLock, u32), AppError>
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    // guarda o umask anterior para restaurar por último no encerramento
+    let old_umask: u32 = cfg.secure_fs.harden_process()
+    let res: Result<cfg.secure_fs.InstanceLock, cfg.secure_fs.SecureError> = try {
+        Result.Ok(cfg.secure_fs.start(root)?)
+    } catch { e => Result.Err(e) }
+    match res {
+        .Ok(lk) => Result.Ok((lk, old_umask)),
+        .Err(e) => {
+            let _ = cfg.secure_fs.UmaskSys.umask(old_umask)
+            Result.Err(map_secure(e))
+        },
+    }
+}
+
+fn load_config(root: str) -> Result<cfg.config.Config, AppError>
+    needs { std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let res: Result<cfg.config.Config, cfg.config.ConfigError> = try {
+        Result.Ok(cfg.config.load_config(root)?)
+    } catch { e => Result.Err(e) }
+    match res {
+        .Ok(c) => Result.Ok(c),
+        .Err(e) => Result.Err(err("config_invalid", cfg.config.ConfigError.message(e))),
+    }
+}
+
+fn open_database(path: str) -> Result<store.Store, AppError>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let res: Result<store.Store, store.StoreError> = try {
+        Result.Ok(store.open_store(path)?)
+    } catch { e => Result.Err(e) }
+    match res {
+        .Ok(st) => Result.Ok(st),
+        .Err(e) => Result.Err(map_store(e)),
+    }
+}
+
+fn check_database(path: str) -> Result<(), AppError>
+    needs { std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let res: Result<(), cfg.secure_fs.SecureError> = try {
+        cfg.secure_fs.check_db_files(path)?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    match res {
+        .Ok(_) => Result.Ok(()),
+        .Err(e) => Result.Err(err("unsafe_file", e.code)),
+    }
+}
+
+// Abre trava, configuração, banco e conferência; em erro desfaz trava e umask.
+pub fn open_session(root: str) -> Result<(cfg.secure_fs.InstanceLock, u32, cfg.config.Config, store.Store), AppError>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let lock_res: Result<(cfg.secure_fs.InstanceLock, u32), AppError> = acquire_lock(root)
+    let (lk, old_umask): (cfg.secure_fs.InstanceLock, u32) = match lock_res {
+        .Ok(pair) => pair,
+        .Err(e) => return Result.Err(e),
+    }
+    let config_res: Result<cfg.config.Config, AppError> = load_config(root)
+    let config: cfg.config.Config = match config_res {
+        .Ok(c) => c,
+        .Err(e) => {
+            cfg.secure_fs.lock_release(move lk)
+            let _ = cfg.secure_fs.UmaskSys.umask(old_umask)
+            return Result.Err(e)
+        },
+    }
+    let path: str = db_path(root)
+    let db_res: Result<store.Store, AppError> = open_database(path)
+    let st: store.Store = match db_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            cfg.secure_fs.lock_release(move lk)
+            let _ = cfg.secure_fs.UmaskSys.umask(old_umask)
+            return Result.Err(e)
+        },
+    }
+    let check_res: Result<(), AppError> = check_database(path)
+    match check_res {
+        .Ok(_) => (),
+        .Err(e) => {
+            store.close_store(move st)
+            cfg.secure_fs.lock_release(move lk)
+            let _ = cfg.secure_fs.UmaskSys.umask(old_umask)
+            return Result.Err(e)
+        },
+    }
+    Result.Ok((lk, old_umask, config, st))
+}
+
+pub fn finish_session(move lk: cfg.secure_fs.InstanceLock, old_umask: u32, res: Result<(), AppError>) -> Result<(), AppError>
+    needs { std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.WinSecSys } {
+    cfg.secure_fs.lock_release(move lk)
+    let _ = cfg.secure_fs.UmaskSys.umask(old_umask)
+    match res {
+        .Ok(_) => {
+            out("SHUTDOWN_OK\n")
+            Result.Ok(())
+        },
+        .Err(e) => Result.Err(e.clone()),
+    }
+}
+
+fn finish_session_quiet(move lk: cfg.secure_fs.InstanceLock, old_umask: u32, move res: Result<(), AppError>) -> Result<(), AppError>
+    needs { std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.WinSecSys } {
+    cfg.secure_fs.lock_release(move lk)
+    let _ = cfg.secure_fs.UmaskSys.umask(old_umask)
+    res
+}
+
+pub fn run_app(root: str, opts: AppOptions, cmd: Command) -> Result<(), AppError>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.os.Libc, http.Client, http.HostLookup, token.AvisoMcp, store.UmaskSys, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks } {
+    let opened: Result<(cfg.secure_fs.InstanceLock, u32, cfg.config.Config, store.Store), AppError> = open_session(root)
+    match opened {
+        .Ok((lk, old_umask, config, st)) => {
+            match cmd {
+                Command.Observe => {
+                    let res: Result<(), AppError> = observe_session(config, opts, move st)
+                    finish_session(move lk, old_umask, res)
+                },
+                Command.Report(since_ms) => {
+                    let res: Result<(), AppError> = report_session(move st, since_ms)
+                    finish_session_quiet(move lk, old_umask, res)
+                },
+                Command.Run => {
+                    let res: Result<(), AppError> = run_session(root.clone(), config.clone(), opts.clone(), move st)
+                    finish_session(move lk, old_umask, res)
+                },
+                _ => {
+                    let res: Result<(), AppError> = provide {
+                        StoreTokens(std.sync.Mutex.new<store.Store>(move st)),
+                        NoHooks,
+                        StoreStorage,
+                    } {
+                        run_inside(config, opts, cmd)
+                    }
+                    finish_session(move lk, old_umask, res)
+                },
+            }
+        },
+        .Err(e) => Result.Err(e),
+    }
+}
+
+fn create_locked(root: str) -> Result<(), AppError>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let _config: cfg.config.Config = match load_config(root) {
+        .Ok(c) => c,
+        .Err(e) => return Result.Err(e),
+    }
+    let path: str = db_path(root)
+    let res: Result<store.Store, store.StoreError> = try {
+        Result.Ok(store.create_store(path)?)
+    } catch { e => Result.Err(e) }
+    let st: store.Store = match res {
+        .Ok(s) => s,
+        .Err(e) => return Result.Err(map_store(e)),
+    }
+    match check_database(path) {
+        .Ok(_) => (),
+        .Err(e) => {
+            store.close_store(move st)
+            return Result.Err(e)
+        },
+    }
+    store.close_store(move st)
+    Result.Ok(())
+}
+
+pub fn create(root: str) -> Result<(), AppError>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, store.UmaskSys, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let lock_res: Result<(cfg.secure_fs.InstanceLock, u32), AppError> = acquire_lock(root)
+    let (lk, old_umask): (cfg.secure_fs.InstanceLock, u32) = match lock_res {
+        .Ok(pair) => pair,
+        .Err(e) => return Result.Err(e),
+    }
+    let inner: Result<(), AppError> = create_locked(root)
+    cfg.secure_fs.lock_release(move lk)
+    let _ = cfg.secure_fs.UmaskSys.umask(old_umask)
+    inner
+}
+
+pub fn start(root: str) -> Result<(), AppError>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.os.Libc, http.Client, http.HostLookup, token.AvisoMcp, store.UmaskSys, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks } {
+    run_app(root, AppOptions {}, Command.Start)
+}

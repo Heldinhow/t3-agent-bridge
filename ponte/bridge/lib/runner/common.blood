@@ -1,0 +1,78 @@
+// Lógica comum aos três sistemas: formatação de prazo, conversão de status,
+// aritmética saturada e acúmulo limitado de saída. Sem I/O e sem sistema.
+namespace runner.shared
+
+pub fn failure_result(move f: runner.RunFailure) -> runner.RunResult {
+    runner.RunResult {
+        ok: false,
+        exit_code: Option.None,
+        stdout: "",
+        stderr: "",
+        truncated: false,
+        failure: Option.Some(f),
+    }
+}
+
+pub fn exit_to_code(e: std.sys.Exit) -> Option<i64> {
+    match e {
+        std.sys.Exit.Code { code } => Option.Some(code.to_i64()),
+        std.sys.Exit.Signal { number } => Option.Some(0i64 - number.to_i64()),
+        std.sys.Exit.Unknown => Option.None,
+    }
+}
+
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+pub fn timeout_text(timeout_ms: u64) -> str {
+    if timeout_ms % 1000u64 == 0u64 {
+        let s: str = ""
+        s.push_u64(timeout_ms / 1000u64)
+        s
+    } else if timeout_ms % 100u64 == 0u64 {
+        let s: str = ""
+        s.push_u64(timeout_ms / 1000u64)
+        s.push(".")
+        let frac: u64 = (timeout_ms % 1000u64) / 100u64
+        s.push_u64(frac)
+        s
+    } else if timeout_ms % 10u64 == 0u64 {
+        let s: str = ""
+        s.push_u64(timeout_ms / 1000u64)
+        s.push(".")
+        let frac: u64 = timeout_ms % 1000u64
+        if frac < 100u64 { s.push("0") }
+        if frac < 10u64 { s.push("0") }
+        s.push_u64(frac)
+        s
+    } else {
+        let s: str = ""
+        s.push_u64(timeout_ms / 1000u64)
+        s.push(".")
+        let frac: u64 = timeout_ms % 1000u64
+        if frac < 100u64 { s.push("0") }
+        if frac < 10u64 { s.push("0") }
+        s.push_u64(frac)
+        s
+    }
+}
+
+pub fn append_kept(mut kept: std.bytes.Bytes, data: [u8], limit: u64) {
+    if kept.len() >= limit { return }
+    let room: u64 = limit - kept.len()
+    let take: u64 = if data.len() < room { data.len() } else { room }
+    if take > 0u64 {
+        kept.push_bytes(data[0..take])
+    }
+}
+
+pub fn has_nul(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 0u8 { return true }
+        i += 1u64
+    }
+    false
+}

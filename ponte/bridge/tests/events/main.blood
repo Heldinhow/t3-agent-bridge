@@ -1,0 +1,445 @@
+namespace events_prova
+
+// Programa de prova do modulo events. Nao imprime tokens nem segredos.
+
+fn out_line(s: str) needs { std.sys.Stdio } {
+    let line: str = "${s}\n"
+    let _ = std.sys.Stdio.write_out(line) ?? ()
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+fn clean(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c < 0x20u8 || c == 0x7fu8 { out.push_byte(63u8) } else { out.push_byte(c) }
+        i += 1u64
+    }
+    let r: Option<str> = try { Option.Some(out.into_str()?) } catch { std.Malformed { .. } => Option.None }
+    match r {
+        .Some(v) => v,
+        .None => "?".clone(),
+    }
+}
+
+fn val_arg(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i + 1u64 < n {
+        if args[i] == flag { return Option.Some(args[i + 1u64].clone()) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn str_arg(args: Vec<str>, flag: str, fallback: str) -> str {
+    match val_arg(args, flag) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+fn u64_arg(args: Vec<str>, flag: str, fallback: u64) -> u64 {
+    match val_arg(args, flag) {
+        .Some(v) => {
+            let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(v)?) } catch { _ => Option.None }
+            match parsed { .Some(n) => n, .None => fallback }
+        },
+        .None => fallback,
+    }
+}
+
+fn all_args(args: Vec<str>, flag: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i + 1u64 < n {
+        if args[i] == flag {
+            out.push(args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+layer TokenFile(path: str): mcp.TokenSource needs { std.sys.Fs } {
+    fn token() -> Option<mcp.Token> {
+        let text_opt: Option<str> = try {
+            Option.Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+            std.Malformed { .. } => Option.None,
+        }
+        match text_opt {
+            .Some(t) => {
+                let s: str = t.trim()
+                if s.len == 0u64 { Option.None } else { Option.Some(mcp.Token.from_str(s)) }
+            },
+            .None => Option.None,
+        }
+    }
+}
+
+fn parse_level(s: str) -> events.Level {
+    if s == "all" { return events.Level.All }
+    if s == "requests" { return events.Level.Requests }
+    events.Level.Important
+}
+
+fn find_byte_char(s: str, target: u8) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.len {
+        if s.byte(i) == target { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn parse_rules(spec: str) -> Vec<events.ChannelRule> {
+    let out: Vec<events.ChannelRule> = Vec.new()
+    for part in spec.split(",") {
+        let item: str = part.trim()
+        if item.len == 0u64 { continue }
+        let colon: Option<u64> = find_byte_char(item, 58u8)
+        match colon {
+            .Some(pos) => {
+                let id: str = item[0..pos]
+                let lv: str = item[pos + 1u64..item.len]
+                out.push(events.ChannelRule { id: id.trim().clone(), level: parse_level(lv.trim()) })
+            },
+            .None => out.push(events.ChannelRule { id: item.clone(), level: events.Level.Important }),
+        }
+    }
+    out
+}
+
+fn channel_ids(rules: Vec<events.ChannelRule>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < rules.len() {
+        let r: events.ChannelRule = rules.get(i) ?? events.ChannelRule { id: "".clone(), level: events.Level.Important }
+        out.push(r.id.clone())
+        i += 1u64
+    }
+    out
+}
+
+fn parse_locale(s: str) -> events.Locale {
+    if s == "en" { return events.Locale.En }
+    events.Locale.PtBr
+}
+
+fn opts_from_args(args: Vec<str>) -> mcp.ClientOptions {
+    let base: mcp.ClientOptions = mcp.ClientOptions {}
+    mcp.ClientOptions {
+        connect_timeout_ms: u64_arg(args.clone(), "--connect-timeout-ms", base.connect_timeout_ms),
+        headers_timeout_ms: u64_arg(args.clone(), "--headers-timeout-ms", base.headers_timeout_ms),
+        query_timeout_ms: u64_arg(args.clone(), "--query-timeout-ms", base.query_timeout_ms),
+        heartbeat_ms: u64_arg(args.clone(), "--heartbeat-ms", base.heartbeat_ms),
+        backoff_min_ms: u64_arg(args.clone(), "--min-backoff-ms", base.backoff_min_ms),
+        backoff_max_ms: u64_arg(args.clone(), "--max-backoff-ms", base.backoff_max_ms),
+        refused_retry_ms: u64_arg(args.clone(), "--refused-retry-ms", base.refused_retry_ms),
+        max_event_bytes: u64_arg(args.clone(), "--max-event-bytes", base.max_event_bytes),
+        max_response_bytes: u64_arg(args.clone(), "--max-response-bytes", base.max_response_bytes),
+        max_stream_bytes: u64_arg(args.clone(), "--max-stream-bytes", base.max_stream_bytes),
+        max_total: u64_arg(args.clone(), "--max-total", base.max_total),
+        page_limit: u64_arg(args.clone(), "--page-limit", base.page_limit),
+        max_pages: u64_arg(args.clone(), "--max-pages", base.max_pages),
+        stop_after_events: u64_arg(args.clone(), "--stop-after-events", base.stop_after_events),
+    }
+}
+
+fn db_path(args: Vec<str>) -> str {
+    let root: str = str_arg(args.clone(), "--root", "")
+    let nome: str = str_arg(args.clone(), "--db", "ponte.sqlite")
+    "${root}/${nome}"
+}
+
+fn error_name(e: store.StoreError) -> str {
+    match e {
+        store.StoreError.Corrupt => "corrupt",
+        store.StoreError.SchemaTooNew => "schema_too_new",
+        store.StoreError.Missing => "missing",
+        store.StoreError.AlreadyExists => "already_exists",
+        store.StoreError.InvalidInput => "invalid_input",
+        store.StoreError.Busy => "busy",
+        store.StoreError.Full => "full",
+        store.StoreError.Io => "io",
+    }
+}
+
+fn cmd_prepare_dir(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let p: str = if args.len() > 0u64 { args[0].clone() } else { "".clone() }
+    let r: Result<str, cfg.secure_fs.SecureError> = try { Result.Ok(cfg.secure_fs.prepare_root(p)?) } catch { e => Result.Err(e) }
+    match r {
+        .Ok(v) => {
+            out_line("OK:${v}")
+            0u8
+        },
+        .Err(e) => {
+            out_line("REFUSED code=${e.code} msg=${e.message()}")
+            1u8
+        },
+    }
+}
+
+fn cmd_init(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let path: str = db_path(args.clone())
+    let rules: Vec<events.ChannelRule> = parse_rules(str_arg(args.clone(), "--channels", ""))
+    let res: Result<store.Store, store.StoreError> = try { Result.Ok(store.create_store(path)?) } catch { e => Result.Err(e) }
+    match res {
+        .Err(e) => {
+            out_line("INIT ok=0 error=${error_name(e)}")
+            1u8
+        },
+        .Ok(st) => {
+            let sc: Result<store.SyncChannelsResult, store.StoreError> = try { Result.Ok(store.sync_channels(mut st, channel_ids(rules))?) } catch { e => Result.Err(e) }
+            match sc {
+                .Ok(v) => {
+                    store.close_store(move st)
+                    out_line("INIT ok=1 novos=${v.novos} ativados=${v.ativados} desativados=${v.desativados}")
+                    0u8
+                },
+                .Err(e) => {
+                    store.close_store(move st)
+                    out_line("INIT ok=0 error=${error_name(e)}")
+                    1u8
+                },
+            }
+        },
+    }
+}
+
+fn cmd_store_additions(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let path: str = db_path(args.clone())
+    let res: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(path)?) } catch { e => Result.Err(e) }
+    match res {
+        .Err(e) => {
+            out_line("STORE_ADD ok=0 error=${error_name(e)}")
+            1u8
+        },
+        .Ok(st) => {
+            let before: Result<Option<str>, store.StoreError> = try { Result.Ok(store.get_cursor(mut st, "stream.x")?) } catch { e => Result.Err(e) }
+            let b_txt: str = match before { .Ok(Option.None) => "none".clone(), .Ok(Option.Some(v)) => "some:${clean(v)}", .Err(e) => "error:${error_name(e)}" }
+            let hf0: Result<bool, store.StoreError> = try { Result.Ok(store.has_fact(mut st, "fact.empty")?) } catch { e => Result.Err(e) }
+            let h0_txt: str = match hf0 { .Ok(v) => if v { "1".clone() } else { "0".clone() }, .Err(e) => "error:${error_name(e)}" }
+            // fato silencioso: lista vazia de payloads grava fato e avanca cursor, sem fila
+            let empty: Vec<store.ChannelPayload> = Vec.new()
+            let rec: Result<store.RecordResult, store.StoreError> = try { Result.Ok(store.record_event(mut st, "fact.empty", "run.completed", empty, Option.Some("stream.x".clone()), Option.Some("c1".clone()), 1i64)?) } catch { e => Result.Err(e) }
+            let r_txt: str = match rec { .Ok(store.RecordResult.New) => "new".clone(), .Ok(store.RecordResult.Repeated) => "repeated".clone(), .Err(e) => "error:${error_name(e)}" }
+            let hf1: Result<bool, store.StoreError> = try { Result.Ok(store.has_fact(mut st, "fact.empty")?) } catch { e => Result.Err(e) }
+            let h1_txt: str = match hf1 { .Ok(v) => if v { "1".clone() } else { "0".clone() }, .Err(e) => "error:${error_name(e)}" }
+            let after: Result<Option<str>, store.StoreError> = try { Result.Ok(store.get_cursor(mut st, "stream.x")?) } catch { e => Result.Err(e) }
+            let a_txt: str = match after { .Ok(Option.None) => "none".clone(), .Ok(Option.Some(v)) => "some:${clean(v)}", .Err(e) => "error:${error_name(e)}" }
+            store.close_store(move st)
+            out_line("STORE_ADD before=${b_txt} has_before=${h0_txt} rec=${r_txt} has_after=${h1_txt} cursor_after=${a_txt}")
+            0u8
+        },
+    }
+}
+
+fn cmd_run(args: Vec<str>) -> u8 needs {
+    mcp.TokenSource, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.Process, std.os.Libc, store.UmaskSys, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys,
+    std.Unsafe, std.tasks.Tasks
+} {
+    let path: str = db_path(args.clone())
+    let base: str = str_arg(args.clone(), "--base", "")
+    let rules: Vec<events.ChannelRule> = parse_rules(str_arg(args.clone(), "--channels", ""))
+    let duration: u64 = u64_arg(args.clone(), "--duration-ms", 3000u64)
+    let opts: events.EventOptions = events.EventOptions {
+        base: base,
+        rules: rules,
+        locale: parse_locale(str_arg(args.clone(), "--locale", "pt-BR")),
+        reconcile_ms: u64_arg(args.clone(), "--reconcile-ms", 60_000u64),
+        retry_ms: u64_arg(args.clone(), "--retry-ms", 1_000u64),
+        unreachable_alert_ms: u64_arg(args.clone(), "--unreachable-alert-ms", 120_000u64),
+        request_ttl_ms: u64_arg(args.clone(), "--request-ttl-ms", 86_400_000u64),
+        tick_ms: u64_arg(args.clone(), "--tick-ms", 25u64),
+    }
+    let client: mcp.ClientOptions = opts_from_args(args.clone())
+    let open_res: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(path)?) } catch { e => Result.Err(e) }
+    let st: store.Store = match open_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            out_line("RUN_OPEN_ERROR error=${error_name(e)}")
+            return 1u8
+        },
+    }
+    let shared: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st)
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    out_line("RUN_START ms=${wall_ms()}")
+    scope {
+        let timer: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let ts: std.tasks.CancelSource = src.share()
+            defer std.tasks.CancelSource.close(move ts)
+            std.time.sleep(std.time.millis(duration.to_i64()))
+            out_line("STOP_REQUEST ms=${wall_ms()}")
+            std.tasks.CancelSource.cancel(ts)
+        }
+        let tok: std.tasks.CancelToken = src.token()
+        events.run_events(move shared, opts, client, tok)
+        let _ = std.tasks.Task.join_ok(move timer)
+    }
+    let _ = std.tasks.CancelSource.close(move src)
+    out_line("STOPPED ms=${wall_ms()}")
+    0u8
+}
+
+fn bsqlite_short(e: bsqlite.Error) -> str {
+    match e {
+        bsqlite.Error.Busy => "busy",
+        bsqlite.Error.Io => "io",
+        bsqlite.Error.Corrupt => "corrupt",
+        bsqlite.Error.Constraint => "constraint",
+        bsqlite.Error.Transaction => "transaction",
+        bsqlite.Error.Sql { .. } => "sql",
+        bsqlite.Error.Full => "full",
+        _ => "other",
+    }
+}
+
+fn open_rw_wait(path: str) -> Option<bsqlite.Database> needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([0u8; 16])
+    let tent: u64 = 0u64
+    while tent < 300u64 {
+        let r: Result<bsqlite.Database, bsqlite.Error> = try { Result.Ok(bsqlite.Database.open_rw_with_key(path.clone(), key.clone())?) } catch { e => Result.Err(e) }
+        match r {
+            .Ok(d) => return Option.Some(move d),
+            .Err(e) => {
+                if e is bsqlite.Error.Busy {
+                    tent += 1u64
+                    std.time.sleep(std.time.millis(10i64))
+                } else {
+                    out_line("DB_OPEN_ERR kind=${bsqlite_short(e)}")
+                    return Option.None
+                }
+            },
+        }
+    }
+    Option.None
+}
+
+fn cmd_hold_busy(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let path: str = db_path(args.clone())
+    let ms: u64 = u64_arg(args.clone(), "--ms", 1000u64)
+    let db_opt: Option<bsqlite.Database> = open_rw_wait(path)
+    match db_opt {
+        .None => {
+            out_line("HOLD_OPEN_ERR")
+            1u8
+        },
+        .Some(db) => {
+            defer bsqlite.Database.close(move db)
+            let begin_res: Result<bsqlite.Outcome, bsqlite.Error> = try { Result.Ok(db.exec("BEGIN IMMEDIATE")?) } catch { e => Result.Err(e) }
+            match begin_res {
+                .Err(e) => {
+                    out_line("HOLD_BEGIN_ERR kind=${bsqlite_short(e)}")
+                    return 1u8
+                },
+                .Ok(_) => (),
+            }
+            out_line("LOCKED")
+            std.time.sleep(std.time.millis(ms.to_i64()))
+            let rb: Result<bsqlite.Outcome, bsqlite.Error> = try { Result.Ok(db.exec("ROLLBACK")?) } catch { e => Result.Err(e) }
+            match rb {
+                .Ok(_) => {
+                    out_line("RELEASED")
+                    0u8
+                },
+                .Err(e) => {
+                    out_line("HOLD_ROLLBACK_ERR kind=${bsqlite_short(e)}")
+                    1u8
+                },
+            }
+        },
+    }
+}
+
+fn cmd_sql_exec(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let path: str = db_path(args.clone())
+    let sql: str = str_arg(args.clone(), "--sql", "")
+    let db_opt: Option<bsqlite.Database> = open_rw_wait(path)
+    match db_opt {
+        .None => {
+            out_line("SQL_OPEN_ERR")
+            1u8
+        },
+        .Some(db) => {
+            defer bsqlite.Database.close(move db)
+            let res: Result<bsqlite.Outcome, bsqlite.Error> = try { Result.Ok(db.exec(sql)?) } catch { e => Result.Err(e) }
+            match res {
+                .Ok(_) => {
+                    out_line("SQL_OK")
+                    0u8
+                },
+                .Err(e) => {
+                    out_line("SQL_ERR kind=${bsqlite_short(e)}")
+                    1u8
+                },
+            }
+        },
+    }
+}
+
+fn dispatch(args: Vec<str>) -> u8 needs {
+    mcp.TokenSource, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.Process, std.os.Libc, store.UmaskSys, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys,
+    std.Unsafe, std.tasks.Tasks
+} {
+    if args.len() == 0u64 {
+        out_line("ERROR usage=no_command")
+        return 2u8
+    }
+    let cmd: str = args[0].clone()
+    let rest: Vec<str> = Vec.new()
+    let i: u64 = 1u64
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i += 1u64
+    }
+    if cmd == "unit" { return cmd_unit(rest) }
+    if cmd == "prepare-dir" { return cmd_prepare_dir(rest) }
+    if cmd == "init" { return cmd_init(rest) }
+    if cmd == "store-additions" { return cmd_store_additions(rest) }
+    if cmd == "run" { return cmd_run(rest) }
+    if cmd == "hold-busy" { return cmd_hold_busy(rest) }
+    if cmd == "sql-exec" { return cmd_sql_exec(rest) }
+    out_line("ERROR usage=unknown_command cmd=${clean(cmd)}")
+    2u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args0: Vec<str> = std.os.args()
+    let token_path: str = str_arg(args0.clone(), "--token-file", "")
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            std.tasks.PoolTasks,
+            std.os.Libc,
+            std.sys.ProcSys,
+            store.UmaskSys,
+            cfg.secure_fs.UmaskSys,
+            cfg.secure_fs.AclSys,
+            cfg.secure_fs.WinSecSys,
+            TokenFile(token_path),
+        } {
+            match runner.adopt_process_tree() {
+                .Ok(_) => (),
+                .Err(why) => {
+                    out_line("ERROR kind=process_group detail=${why}")
+                    return 1u8
+                },
+            }
+            let args: Vec<str> = std.os.args()
+            dispatch(args)
+        }
+    }
+}

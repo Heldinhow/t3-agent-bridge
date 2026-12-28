@@ -1,0 +1,600 @@
+namespace cfgprovar
+
+fn out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+fn arg(a: Vec<str>, i: u64, d: str) -> str {
+    if a.len() > i { a[i].clone() } else { d.clone() }
+}
+
+fn arg_u64(a: Vec<str>, i: u64, d: u64) -> u64 {
+    if a.len() > i { std.num.parse_u64(a[i]) ?? d } else { d }
+}
+
+fn cmd_meta(a: Vec<str>) needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let i: u64 = 1u64
+    while i < a.len() {
+        let p: str = a[i].clone()
+        let r: Result<cfg.secure_fs.Meta, cfg.secure_fs.SecureError> = try {
+            Result<cfg.secure_fs.Meta, cfg.secure_fs.SecureError>.Ok(cfg.secure_fs.lstat_meta(p)?)
+        } catch {
+            e => Result<cfg.secure_fs.Meta, cfg.secure_fs.SecureError>.Err(e),
+        };
+        match r {
+            .Ok(m) => out("META\t${p}\t${m.uid}\t${m.mode}\t${m.nlink}\t${m.kind}\n")?,
+            .Err(e) => out("META_ERR\t${p}\t${e.code}\n")?,
+        }
+        i += 1u64
+    }
+}
+
+fn cmd_meta_fd(a: Vec<str>) needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let i: u64 = 1u64
+    while i < a.len() {
+        let p: str = a[i].clone()
+        let r: Result<cfg.secure_fs.Meta, cfg.secure_fs.SecureError> = try {
+            Result<cfg.secure_fs.Meta, cfg.secure_fs.SecureError>.Ok(cfg.secure_fs.fstat_meta(p)?)
+        } catch {
+            e => Result<cfg.secure_fs.Meta, cfg.secure_fs.SecureError>.Err(e),
+        };
+        match r {
+            .Ok(m) => out("META_FD\t${p}\t${m.uid}\t${m.mode}\t${m.nlink}\t${m.kind}\n")?,
+            .Err(e) => out("META_FD_ERR\t${p}\t${e.code}\n")?,
+        }
+        i += 1u64
+    }
+}
+
+fn cmd_check_file(a: Vec<str>) needs { std.sys.Stdio, std.os.Libc , cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe} fails { std.sys.IoError } {
+    let p: str = arg(a, 1u64, "/etc/hosts")
+    let r: Result<(), cfg.secure_fs.SecureError> = try {
+        cfg.secure_fs.check_secret_file(p)?
+        Result<(), cfg.secure_fs.SecureError>.Ok(())
+    } catch {
+        e => Result<(), cfg.secure_fs.SecureError>.Err(e),
+    };
+    match r {
+        .Ok(_) => out("OK\n")?,
+        .Err(e) => out("REFUSED code=${e.code} msg=${e.message()}\n")?,
+    }
+}
+
+fn cmd_check_db(a: Vec<str>) needs { std.sys.Stdio, std.os.Libc , cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe} fails { std.sys.IoError } {
+    let p: str = arg(a, 1u64, "/tmp/nonexistente-db")
+    let r: Result<(), cfg.secure_fs.SecureError> = try {
+        cfg.secure_fs.check_db_files(p)?
+        Result<(), cfg.secure_fs.SecureError>.Ok(())
+    } catch {
+        e => Result<(), cfg.secure_fs.SecureError>.Err(e),
+    };
+    match r {
+        .Ok(_) => out("OK\n")?,
+        .Err(e) => out("REFUSED code=${e.code} msg=${e.message()}\n")?,
+    }
+}
+
+fn cmd_read(a: Vec<str>) needs { std.sys.Stdio, std.os.Libc , cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe} fails { std.sys.IoError } {
+    let root: str = arg(a, 1u64, "/tmp")
+    let rel: str = arg(a, 2u64, "config.json")
+    let max: u64 = arg_u64(a, 3u64, 65536u64)
+    let r: Result<str, cfg.secure_fs.SecureError> = try {
+        Result<str, cfg.secure_fs.SecureError>.Ok(cfg.secure_fs.read_secret(root, rel, max)?)
+    } catch {
+        e => Result<str, cfg.secure_fs.SecureError>.Err(e),
+    };
+    match r {
+        .Ok(s) => out("OK:${s}\n")?,
+        .Err(e) => out("REFUSED code=${e.code} msg=${e.message()}\n")?,
+    }
+}
+
+fn cmd_read_loop(a: Vec<str>) needs { std.sys.Stdio, std.os.Libc , cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe} fails { std.sys.IoError } {
+    let root: str = arg(a, 1u64, "/tmp")
+    let rel: str = arg(a, 2u64, "segredo.txt")
+    let n: u64 = arg_u64(a, 3u64, 2000u64)
+    let esperado: str = arg(a, 4u64, "SEGURO")
+    let proibido: str = arg(a, 5u64, "ALVO")
+    let ok: u64 = 0u64
+    let refused: u64 = 0u64
+    let bad: u64 = 0u64
+    let other: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let r: Result<str, cfg.secure_fs.SecureError> = try {
+            Result<str, cfg.secure_fs.SecureError>.Ok(cfg.secure_fs.read_secret(root, rel, 65536u64)?)
+        } catch {
+            e => Result<str, cfg.secure_fs.SecureError>.Err(e),
+        };
+        match r {
+            .Ok(s) => {
+                if s == esperado { ok += 1u64 }
+                else if s == proibido { bad += 1u64 }
+                else { other += 1u64 }
+            },
+            .Err(_) => refused += 1u64,
+        }
+        i += 1u64
+    }
+    out("READ_LOOP total=${n} ok=${ok} refused=${refused} bad=${bad} other=${other}\n")?
+}
+
+fn cmd_write(a: Vec<str>) needs { std.sys.Stdio, std.os.Libc , cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.sys.Clock} fails { std.sys.IoError } {
+    let root: str = arg(a, 1u64, "/tmp")
+    let rel: str = arg(a, 2u64, "x.txt")
+    let data: str = arg(a, 3u64, "dados")
+    let r: Result<(), cfg.secure_fs.SecureError> = try {
+        cfg.secure_fs.write_secret(root, rel, data)?
+        Result<(), cfg.secure_fs.SecureError>.Ok(())
+    } catch {
+        e => Result<(), cfg.secure_fs.SecureError>.Err(e),
+    };
+    match r {
+        .Ok(_) => out("OK\n")?,
+        .Err(e) => out("REFUSED code=${e.code} msg=${e.message()}\n")?,
+    }
+}
+
+fn cmd_write_loop(a: Vec<str>) needs { std.sys.Stdio, std.os.Libc , cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.sys.Clock} fails { std.sys.IoError } {
+    let root: str = arg(a, 1u64, "/tmp")
+    let rel: str = arg(a, 2u64, "atomic.txt")
+    let size: u64 = arg_u64(a, 3u64, 131072u64)
+    let count: u64 = arg_u64(a, 4u64, 1000000u64)
+    let pa: str = std.text.repeat("A", size)
+    let pb: str = std.text.repeat("B", size)
+    out("START\n")?
+    let i: u64 = 0u64
+    let stop: bool = false
+    while !stop && i < count {
+        let data: str = if (i % 2u64) == 0u64 { pa } else { pb }
+        let r: Result<(), cfg.secure_fs.SecureError> = try {
+            cfg.secure_fs.write_secret(root, rel, data)?
+            Result<(), cfg.secure_fs.SecureError>.Ok(())
+        } catch {
+            e => Result<(), cfg.secure_fs.SecureError>.Err(e),
+        };
+        match r {
+            .Ok(_) => (),
+            .Err(e) => {
+                out("WRITE_ERR code=${e.code} msg=${e.message()}\n")?
+                stop = true
+            },
+        }
+        i += 1u64
+    }
+    if !stop { out("DONE\n")? }
+}
+
+fn cmd_cleanup(a: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc , cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe} fails { std.sys.IoError } {
+    let root: str = arg(a, 1u64, "/tmp")
+    let r: Result<u64, cfg.secure_fs.SecureError> = try {
+        Result<u64, cfg.secure_fs.SecureError>.Ok(cfg.secure_fs.cleanup_temps(root)?)
+    } catch {
+        e => Result<u64, cfg.secure_fs.SecureError>.Err(e),
+    };
+    match r {
+        .Ok(n) => out("CLEANED ${n}\n")?,
+        .Err(e) => out("REFUSED code=${e.code} msg=${e.message()}\n")?,
+    }
+}
+
+fn cmd_start(a: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Clock, cfg.secure_fs.UmaskSys , cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe} fails { std.sys.IoError } {
+    let root: str = arg(a, 1u64, "/tmp")
+    let r: Result<cfg.secure_fs.InstanceLock, cfg.secure_fs.SecureError> = try {
+        Result<cfg.secure_fs.InstanceLock, cfg.secure_fs.SecureError>.Ok(cfg.secure_fs.start(root)?)
+    } catch {
+        e => Result<cfg.secure_fs.InstanceLock, cfg.secure_fs.SecureError>.Err(e),
+    };
+    match r {
+        .Ok(lk) => {
+            out("START_OK pid=${lk.pid}\n")?
+            cfg.secure_fs.lock_release(move lk)
+        },
+        .Err(e) => out("REFUSED code=${e.code} msg=${e.message()}\n")?,
+    }
+}
+
+fn cmd_lock_race(a: Vec<str>) needs { std.sys.Stdio, std.os.Libc, std.sys.Clock , cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe} fails { std.sys.IoError } {
+    let root: str = arg(a, 1u64, "/tmp")
+    let hold_ms: i64 = arg_u64(a, 2u64, 20u64).to_i64()
+    let r: Result<cfg.secure_fs.InstanceLock, cfg.secure_fs.SecureError> = try {
+        Result<cfg.secure_fs.InstanceLock, cfg.secure_fs.SecureError>.Ok(cfg.secure_fs.lock_acquire(root)?)
+    } catch {
+        e => Result<cfg.secure_fs.InstanceLock, cfg.secure_fs.SecureError>.Err(e),
+    };
+    match r {
+        .Ok(lk) => {
+            out("WON pid=${lk.pid}\n")?
+            std.time.sleep(std.time.millis(hold_ms))
+            cfg.secure_fs.lock_release(move lk)
+            out("RELEASED\n")?
+        },
+        .Err(e) => out("LOCKED code=${e.code} msg=${e.message()}\n")?,
+    }
+}
+
+fn cmd_lock_race_go(a: Vec<str>) needs { std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Fs, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError } {
+    let root: str = arg(a, 1u64, "/tmp")
+    let hold_ms: i64 = arg_u64(a, 2u64, 20u64).to_i64()
+    let go_path: str = arg(a, 3u64, "/tmp/go")
+    out("READY\n")?
+    let waited: u64 = 0u64
+    while !std.sys.Fs.exists(go_path)? {
+        if waited >= 20000u64 {
+            out("GO_TIMEOUT\n")?
+            return
+        }
+        std.time.sleep(std.time.millis(1))
+        waited += 1u64
+    }
+    let r: Result<cfg.secure_fs.InstanceLock, cfg.secure_fs.SecureError> = try {
+        Result<cfg.secure_fs.InstanceLock, cfg.secure_fs.SecureError>.Ok(cfg.secure_fs.lock_acquire(root)?)
+    } catch {
+        e => Result<cfg.secure_fs.InstanceLock, cfg.secure_fs.SecureError>.Err(e),
+    };
+    match r {
+        .Ok(lk) => {
+            out("WON pid=${lk.pid}\n")?
+            std.time.sleep(std.time.millis(hold_ms))
+            // so solta quando a prova confirmar que todos ja tentaram (ate 30 s): sem isso, um processo
+            // atrasado pela carga da maquina ganharia legitimamente depois da soltura
+            let espera: u64 = 0u64
+            while !(std.sys.Fs.exists("${go_path}.fim") ?? false) && espera < 6000u64 {
+                std.time.sleep(std.time.millis(5))
+                espera += 1u64
+            }
+            cfg.secure_fs.lock_release(move lk)
+            out("RELEASED\n")?
+        },
+        .Err(e) => out("LOCKED code=${e.code} msg=${e.message()}\n")?,
+    }
+}
+
+fn cmd_lock_hold(a: Vec<str>) needs { std.sys.Stdio, std.os.Libc, std.sys.Clock , cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe} fails { std.sys.IoError } {
+    let root: str = arg(a, 1u64, "/tmp")
+    let secs: i64 = arg_u64(a, 2u64, 20u64).to_i64()
+    let r: Result<cfg.secure_fs.InstanceLock, cfg.secure_fs.SecureError> = try {
+        Result<cfg.secure_fs.InstanceLock, cfg.secure_fs.SecureError>.Ok(cfg.secure_fs.lock_acquire(root)?)
+    } catch {
+        e => Result<cfg.secure_fs.InstanceLock, cfg.secure_fs.SecureError>.Err(e),
+    };
+    match r {
+        .Ok(lk) => {
+            out("READY pid=${lk.pid}\n")?
+            std.time.sleep(std.time.seconds(secs))
+            cfg.secure_fs.lock_release(move lk)
+            out("DONE\n")?
+        },
+        .Err(e) => out("LOCKED code=${e.code} msg=${e.message()}\n")?,
+    }
+}
+
+fn cmd_lock_spawn_child(a: Vec<str>) needs { std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError } {
+    let root: str = arg(a, 1u64, "/tmp")
+    let secs: str = arg(a, 2u64, "5")
+    let r: Result<cfg.secure_fs.InstanceLock, cfg.secure_fs.SecureError> = try {
+        Result<cfg.secure_fs.InstanceLock, cfg.secure_fs.SecureError>.Ok(cfg.secure_fs.lock_acquire(root)?)
+    } catch {
+        e => Result<cfg.secure_fs.InstanceLock, cfg.secure_fs.SecureError>.Err(e),
+    };
+    let lk: cfg.secure_fs.InstanceLock = match r {
+        .Ok(l) => l,
+        .Err(e) => { out("LOCKED code=${e.code} msg=${e.message()}\n")?; return }
+    };
+    out("READY pid=${lk.pid}\n")?
+    let cmd: std.sys.Command = if std.os.target_os() == 2u8 {
+        let argv0: std.bytes.Bytes = std.os.argv0_bytes() ?? std.bytes.Bytes.new()
+        let exe: str = std.text.from_utf8_slice(argv0.view_of()) ?? "cfgprovar.exe"
+        let c: std.sys.Command = std.sys.command(exe)
+        std.sys.arg(mut c, "sleep-child")
+        std.sys.arg(mut c, secs)
+        c
+    } else {
+        let c: std.sys.Command = std.sys.command("/bin/sleep")
+        std.sys.arg(mut c, secs)
+        c
+    }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    opts.detached = true
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, opts)?
+    let cpid: u32 = child.pid()
+    let _ = std.sys.Stdio.write_out("CHILD pid=${cpid}\n") ?? ()
+    // Filho desprendido do Job Object do pai (Windows) / sessao propria (POSIX) para sobreviver
+    // a morte violenta do pai e provar que nao herdou a trava.
+    let dr: Result<u32, std.sys.IoDetachError> = std.sys.IoChild.detach(move child)
+    match dr {
+        .Ok(p) => out("DETACHED pid=${p}\n")?,
+        .Err(e) => { let err: std.sys.IoDetachError = e; std.sys.IoChild.abort(move err.child); out("DETACH_ERR\n")? },
+    }
+    std.time.sleep(std.time.seconds(30i64))
+}
+
+fn cmd_sleep_child(a: Vec<str>) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let secs: i64 = arg_u64(a, 1u64, 5u64).to_i64()
+    std.time.sleep(std.time.seconds(secs))
+    out("SLEPT\n")?
+}
+
+fn cmd_prepare_dir(a: Vec<str>) needs { std.sys.Stdio, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError } {
+    let p: str = arg(a, 1u64, "")
+    let r: Result<str, cfg.secure_fs.SecureError> = try {
+        Result<str, cfg.secure_fs.SecureError>.Ok(cfg.secure_fs.prepare_root(p)?)
+    } catch {
+        e => Result<str, cfg.secure_fs.SecureError>.Err(e),
+    };
+    match r {
+        .Ok(v) => out("OK:${v}\n")?,
+        .Err(e) => out("REFUSED code=${e.code} msg=${e.message()}\n")?,
+    }
+}
+
+fn cmd_config_load(a: Vec<str>) needs { std.sys.Stdio, std.os.Libc , cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe} fails { std.sys.IoError } {
+    let root: str = arg(a, 1u64, "/tmp")
+    let r: Result<cfg.config.Config, cfg.config.ConfigError> = try {
+        Result<cfg.config.Config, cfg.config.ConfigError>.Ok(cfg.config.load_config(root)?)
+    } catch {
+        e => Result<cfg.config.Config, cfg.config.ConfigError>.Err(e),
+    };
+    match r {
+        .Ok(_) => out("OK\n")?,
+        .Err(e) => out("ERR ${e.message()}\n")?,
+    }
+}
+
+fn cmd_config_display(a: Vec<str>) needs { std.sys.Stdio, std.os.Libc , cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe} fails { std.sys.IoError } {
+    let root: str = arg(a, 1u64, "/tmp")
+    let r: Result<cfg.config.Config, cfg.config.ConfigError> = try {
+        Result<cfg.config.Config, cfg.config.ConfigError>.Ok(cfg.config.load_config(root)?)
+    } catch {
+        e => Result<cfg.config.Config, cfg.config.ConfigError>.Err(e),
+    };
+    match r {
+        .Ok(c) => out("${cfg.config.display(c)}\n")?,
+        .Err(e) => out("ERR ${e.message()}\n")?,
+    }
+}
+
+fn cmd_config_batch(a: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let dir: str = arg(a, 1u64, "/tmp")
+    let list_r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        Result<Vec<std.sys.DirEntry>, std.sys.IoError>.Ok(std.sys.Fs.list(dir)?)
+    } catch {
+        e => Result<Vec<std.sys.DirEntry>, std.sys.IoError>.Err(e),
+    };
+    let entries: Vec<std.sys.DirEntry> = match list_r {
+        .Ok(v) => v,
+        .Err(_) => { out("LOTE_ERR list\n")?; return }
+    };
+    let total: u64 = entries.len()
+    let ok: u64 = 0u64
+    let errs: u64 = 0u64
+    let i: u64 = 0u64
+    while i < total {
+        let name: str = entries[i].name.clone()
+        let path: str = "${dir}/${name}"
+        let rd: Result<Vec<u8>, std.sys.IoError> = try {
+            Result<Vec<u8>, std.sys.IoError>.Ok(std.sys.Fs.read(path)?)
+        } catch {
+            e => Result<Vec<u8>, std.sys.IoError>.Err(e),
+        };
+        match rd {
+            .Ok(raw) => {
+                let pr: Result<cfg.config.Config, cfg.config.ConfigError> = try {
+                    Result<cfg.config.Config, cfg.config.ConfigError>.Ok(cfg.config.parse_bytes(raw.view_of())?)
+                } catch {
+                    e => Result<cfg.config.Config, cfg.config.ConfigError>.Err(e),
+                };
+                match pr {
+                    .Ok(_) => ok += 1u64,
+                    .Err(_) => errs += 1u64,
+                }
+            },
+            .Err(_) => errs += 1u64,
+        }
+        i += 1u64
+    }
+    out("LOTE total=${total} ok=${ok} err=${errs}\n")?
+}
+
+fn fd_count() -> u64 needs { std.sys.Fs, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError } {
+    if std.os.target_os() == 2u8 {
+        let hc: cfg.secure_fs_win.U32Out = cfg.secure_fs_win.U32Out { value: 0u32 }
+        let _ = cfg.secure_fs.WinSecSys.get_process_handle_count(cfg.secure_fs.WinSecSys.get_current_process(), mut hc)
+        return hc.value.to_u64()
+    } else {
+        let es: Vec<std.sys.DirEntry> = std.sys.Fs.list("/dev/fd")?
+        es.len()
+    }
+}
+
+fn rss_kb() -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    if std.os.target_os() == 2u8 {
+        return 0u64
+    } else {
+        let cmd: std.sys.Command = std.sys.command("/bin/ps")
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, "rss=")
+        std.sys.arg(mut cmd, "-p")
+        std.sys.arg(mut cmd, "${std.sys.Process.pid()}")
+        let o: std.sys.Output = std.sys.Process.run_status(cmd)?
+        std.num.parse_u64(o.stdout.trim()) ?? 0u64
+    }
+}
+
+fn cmd_acl_errno(a: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError } {
+    let what: str = arg(a, 1u64, "bad")
+    let r: (bool, i32) = if what == "bad" {
+        cfg.secure_fs.acl_errno_probe(-1i32)
+    } else {
+        let fd_res: Result<std.os.Fd, std.os.Errno> = try {
+            Result<std.os.Fd, std.os.Errno>.Ok(std.os.open(what, std.os.O_RDONLY, 0u32)?)
+        } catch {
+            e => Result<std.os.Fd, std.os.Errno>.Err(e),
+        };
+        match fd_res {
+            .Ok(fd) => {
+                let raw: i32 = std.os.into_raw(move fd)
+                let got: (bool, i32) = cfg.secure_fs.acl_errno_probe(raw)
+                std.sys.Fs.close_quiet(std.os.from_raw(raw))
+                got
+            },
+            .Err(std.os.Errno { code }) => (false, code),
+        }
+    };
+    let has: bool = r.0
+    let eno: i32 = r.1
+    out("ACL_ERRNO has=${has} eno=${eno}\n")?
+}
+
+fn cmd_config_show(a: Vec<str>) needs { std.sys.Stdio, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError } {
+    let root: str = arg(a, 1u64, "/tmp")
+    let r: Result<cfg.config.Config, cfg.config.ConfigError> = try {
+        Result<cfg.config.Config, cfg.config.ConfigError>.Ok(cfg.config.load_config(root)?)
+    } catch {
+        e => Result<cfg.config.Config, cfg.config.ConfigError>.Err(e),
+    };
+    match r {
+        .Ok(c) => {
+            out("SHOW_INSTALL ${c.installation_name} ${c.locale}\n")?
+            let i: u64 = 0u64
+            while i < c.channels.len() {
+                let ch: cfg.config.Channel = c.channels.get(i) ?? cfg.config.Channel {
+                    id: "".clone(), enabled: false, level: "important".clone(), authenticator: true,
+                    output: Option.None, input: Option.None,
+                }
+                out("SHOW_CHANNEL ${std.text.show(ch)}\n")?
+                i += 1u64
+            }
+            out("SHOW_CONFIG ${std.text.show(c)}\n")?
+        },
+        .Err(e) => out("ERR ${e.message()}\n")?,
+    }
+}
+
+fn cmd_acl_stress(a: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Process, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { std.sys.IoError } {
+    let root: str = arg(a, 1u64, "/tmp")
+    let rel: str = arg(a, 2u64, "ok.txt")
+    let allow_path: str = arg(a, 3u64, "/tmp/allow.txt")
+    let n: u64 = arg_u64(a, 4u64, 2000u64)
+    let full: str = "${root}/${rel}"
+    // aquecimento (aloca/free inicial) antes de medir as 2.000 verificacoes
+    let w: u64 = 0u64
+    while w < 2000u64 {
+        let _w1: Result<(), cfg.secure_fs.SecureError> = try {
+            cfg.secure_fs.check_secret_file(full)?
+            Result<(), cfg.secure_fs.SecureError>.Ok(())
+        } catch { e => Result<(), cfg.secure_fs.SecureError>.Err(e) };
+        let _w2: Result<str, cfg.secure_fs.SecureError> = try {
+            Result<str, cfg.secure_fs.SecureError>.Ok(cfg.secure_fs.read_secret(root, rel, 65536u64)?)
+        } catch { e => Result<str, cfg.secure_fs.SecureError>.Err(e) };
+        let _w3: Result<(), cfg.secure_fs.SecureError> = try {
+            cfg.secure_fs.check_secret_file(allow_path)?
+            Result<(), cfg.secure_fs.SecureError>.Ok(())
+        } catch { e => Result<(), cfg.secure_fs.SecureError>.Err(e) };
+        w += 1u64
+    }
+    let f0: u64 = fd_count()?
+    let r0: u64 = rss_kb()?
+    let errs: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c1: Result<(), cfg.secure_fs.SecureError> = try {
+            cfg.secure_fs.check_secret_file(full)?
+            Result<(), cfg.secure_fs.SecureError>.Ok(())
+        } catch {
+            e => Result<(), cfg.secure_fs.SecureError>.Err(e),
+        };
+        match c1 { .Ok(_) => (), .Err(_) => errs += 1u64 }
+        let c2: Result<str, cfg.secure_fs.SecureError> = try {
+            Result<str, cfg.secure_fs.SecureError>.Ok(cfg.secure_fs.read_secret(root, rel, 65536u64)?)
+        } catch {
+            e => Result<str, cfg.secure_fs.SecureError>.Err(e),
+        };
+        match c2 { .Ok(_) => (), .Err(_) => errs += 1u64 }
+        let c3: Result<(), cfg.secure_fs.SecureError> = try {
+            cfg.secure_fs.check_secret_file(allow_path)?
+            Result<(), cfg.secure_fs.SecureError>.Ok(())
+        } catch {
+            e => Result<(), cfg.secure_fs.SecureError>.Err(e),
+        };
+        match c3 {
+            .Ok(_) => errs += 1u64,
+            // Linux: a mascara da ACL aparece nos bits de grupo, conferidos antes da ACL
+            .Err(e) => if e.code != "unsafe_acl" && !(std.os.linux() && e.code == "unsafe_mode") { errs += 1u64 },
+        }
+        i += 1u64
+    }
+    let f1: u64 = fd_count()?
+    let r1: u64 = rss_kb()?
+    out("ACL_STRESS n=${n} fds_antes=${f0} fds_depois=${f1} rss_antes_kb=${r0} rss_depois_kb=${r1} erros=${errs}\n")?
+}
+
+fn cmd_umask_probe(a: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, cfg.secure_fs.UmaskSys } fails { std.sys.IoError } {
+    let path: str = arg(a, 1u64, "/tmp/umask-probe")
+    let _ = cfg.secure_fs.harden_process()
+    let fs_path: std.path.OsPath = std.path.OsPath.from_str(path)
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(fs_path, .ReadWriteCreateTrunc, 438u32)?
+    std.sys.Fs.close_quiet(move fd)
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    out("UMASK_MODE ${(st.mode.to_u64() & 511u64)}\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
+    provide { std.Unsafe } { provide { cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys } {
+        let a: Vec<str> = std.os.args()
+        let cmd: str = arg(a, 0u64, "")
+        if cmd == "meta" {
+            cmd_meta(a)?
+        } else if cmd == "meta-fd" {
+            cmd_meta_fd(a)?
+        } else if cmd == "check-file" {
+            cmd_check_file(a)?
+        } else if cmd == "check-db" {
+            cmd_check_db(a)?
+        } else if cmd == "read" {
+            cmd_read(a)?
+        } else if cmd == "read-loop" {
+            cmd_read_loop(a)?
+        } else if cmd == "write" {
+            cmd_write(a)?
+        } else if cmd == "write-loop" {
+            cmd_write_loop(a)?
+        } else if cmd == "cleanup" {
+            cmd_cleanup(a)?
+        } else if cmd == "start" {
+            cmd_start(a)?
+        } else if cmd == "lock-race" {
+            cmd_lock_race(a)?
+        } else if cmd == "lock-race-go" {
+            cmd_lock_race_go(a)?
+        } else if cmd == "lock-hold" {
+            cmd_lock_hold(a)?
+        } else if cmd == "lock-try" {
+            cmd_lock_race(a)?
+        } else if cmd == "lock-spawn-child" {
+            cmd_lock_spawn_child(a)?
+        } else if cmd == "sleep-child" {
+            cmd_sleep_child(a)?
+        } else if cmd == "prepare-dir" {
+            cmd_prepare_dir(a)?
+        } else if cmd == "config-load" {
+            cmd_config_load(a)?
+        } else if cmd == "config-display" {
+            cmd_config_display(a)?
+        } else if cmd == "config-batch" {
+            cmd_config_batch(a)?
+        } else if cmd == "config-show" {
+            cmd_config_show(a)?
+        } else if cmd == "acl-errno" {
+            cmd_acl_errno(a)?
+        } else if cmd == "acl-stress" {
+            cmd_acl_stress(a)?
+        } else if cmd == "umask-probe" {
+            cmd_umask_probe(a)?
+        } else {
+            out("COMANDO_DESCONHECIDO ${cmd}\n")?
+            return 2u8
+        }
+        0u8
+    } }
+}

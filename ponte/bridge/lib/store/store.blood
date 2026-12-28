@@ -1,0 +1,2574 @@
+// Módulo de estado da ponte: fatos, filas por canal, pedidos, respostas,
+// refs de uso único, tokens e manutenção. Todo o SQL fica aqui; cada operação
+// de negócio é inteira e o laço de transação/Busy/reabertura fica num lugar só.
+namespace store
+
+// umask: no Windows o CRT (ucrt) exporta umask; nao protege arquivos Win32, mas mantem a API
+// e e inofensivo. A protecao real no Windows e a DACL protegida (ver store_db.blood).
+pub shareable extern service UmaskSys {
+    fn umask(mask: u32) -> u32 = "umask";
+}
+
+pub const SCHEMA_VERSION: i64 = 2i64
+pub const DIAS_30_MS: i64 = 2_592_000_000i64
+// Banco ocupado por outro processo: insiste ate este prazo. E tempo, nao numero de tentativas, porque
+// a duracao de cada gravacao varia muito entre discos e sistemas.
+pub const LIMITE_BUSY_MS: u64 = 5000u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum StoreError {
+    Corrupt,
+    SchemaTooNew,
+    Missing,
+    AlreadyExists,
+    InvalidInput,
+    Busy,
+    Full,
+    Io,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ChannelPayload {
+    pub canal: str,
+    pub payload: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ChannelRef {
+    pub canal: str,
+    pub codigo: str,
+    pub valida_ate: i64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct NoticeSpec {
+    pub fact_id: str,
+    pub fact_type: str,
+    pub payloads: Vec<ChannelPayload>,
+    pub stream: Option<str>,
+    pub cursor: Option<str>,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RecordResult { New, Repeated }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RecordRequestResult { New, Repeated, RefCollision }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum OpenResult { Opened, AlreadyExists }
+
+@derive(std.Eq, std.Show)
+pub enum ClaimResult {
+    Won { request_id: str, command_id: str },
+    AlreadyDecided {
+        request_id: str,
+        canal: str,
+        decisao: str,
+        decisao_final: str,
+        origem_final: str,
+    },
+    NotFound,
+    Expired,
+    DuplicateAnswer { pedido: str, canal: str, desfecho: str, command_id: Option<str> },
+    RefNotFound,
+    RefUsed,
+    RefExpired,
+    RefMismatch,
+    TotpLocked,
+    TotpReused,
+    ChannelInactive,
+    UnknownChannel,
+}
+
+@derive(std.Eq, std.Show)
+pub struct InboxState {
+    pub curso: i64,
+    pub ultimo_indice: i64,
+    pub ancora: str,
+    pub atualizado_em: i64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct TotpStoreState {
+    pub ultimo_passo: i64,
+    pub falhas: i64,
+    pub primeira_falha_em: i64,
+    pub bloqueado_ate: i64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TotpFailOutcome {
+    Counted { falhas: i64, bloqueado: bool, bloqueado_ate: i64 },
+    Locked { bloqueado_ate: i64 },
+}
+
+@derive(std.Eq, std.Show)
+pub enum RefLookupInfo {
+    Found { request_id: str },
+    Used { request_id: str },
+    Expired { request_id: str },
+    NotFound,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FinishOutcome { Confirmed, AlreadyDecided, Expired, Cancelled, Failed }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FinishResult { Finished, NotFound, AlreadyFinished, Invalid }
+
+// Pedido que ninguém decidiu ainda; a conferência periódica compara com o T3.
+pub struct OpenRequest {
+    pub id: str,
+    pub thread: str,
+    pub expira_em: i64,
+}
+
+pub struct UnfinishedRequest {
+    pub id: str,
+    pub thread: str,
+    pub canal: str,
+    pub decisao: str,
+    pub command_id: str,
+    pub decidido_em: i64,
+}
+
+// Linha de requests para leitura pontual (repeticao de answer_id e conferencia de desfecho).
+@derive(std.Eq, std.Show)
+pub struct RequestInfo {
+    pub id: str,
+    pub thread: str,
+    pub estado: str,
+    pub canal_vencedor: Option<str>,
+    pub decisao: Option<str>,
+    pub command_id: Option<str>,
+    pub decisao_final: Option<str>,
+    pub origem_final: Option<str>,
+    pub decidido_em: Option<i64>,
+}
+
+@derive(std.Eq, std.Show)
+pub enum DeliveryResult {
+    Item { fact_id: str, payload: str, attempts: i64 },
+    Empty,
+    Paused,
+    Inactive,
+    UnknownChannel,
+}
+
+// Variante FIFO para o outbox: so entrega o pendente mais antigo do canal e, se
+// ele ainda estiver em espera, informa quando vence. Os demais so saem depois dele.
+@derive(std.Eq, std.Show)
+pub enum FifoDelivery {
+    Item { fact_id: str, payload: str, attempts: i64 },
+    Waiting { due_ms: i64 },
+    Empty,
+    Paused,
+    Inactive,
+    UnknownChannel,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MarkResult { Marked, NotFound, AlreadyDelivered }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RefPutResult { Stored, RequestNotFound, Collision, ChannelInactive, UnknownChannel }
+
+@derive(std.Eq, std.Show)
+pub enum RefLookupResult {
+    Found { request_id: str },
+    Used,
+    Expired,
+    NotFound,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct TokenPutResult {
+    pub trocado: bool,
+    pub limpeza_pendente: bool,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct TokenDeleteResult {
+    pub apagado: bool,
+    pub limpeza_pendente: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub enum TokenResult {
+    Found {
+        value: str,
+        scope: str,
+        emitido_em: i64,
+        expires_at: i64,
+        session_id: str,
+        issuer: str,
+    },
+    Expired { session_id: str },
+    Missing,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct SyncChannelsResult {
+    pub novos: i64,
+    pub ativados: i64,
+    pub desativados: i64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct CleanupResult {
+    pub facts: i64,
+    pub notices: i64,
+    pub requests: i64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Totals {
+    pub facts: i64,
+    pub queued: i64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct FactListing {
+    pub id: str,
+    pub tipo: str,
+    pub criado_em: i64,
+    pub payload: Option<str>,
+    pub canais: Vec<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct FactPage {
+    pub itens: Vec<FactListing>,
+    pub proximo: Option<i64>,
+}
+
+// O banco fica em Option para permitir fechar e reabrir depois de Full ou
+// falha de publicação sem deixar valor linear sem dono.
+pub linear struct Store {
+    priv db: Option<bsqlite.Database>,
+    priv caminho: str,
+    priv chave: std.crypto.SipKey,
+}
+
+// ---------------------------------------------------------------------------
+// utilidades e validação
+// ---------------------------------------------------------------------------
+
+fn canal_formato_ok(s: str) -> bool {
+    if s.len < 1u64 || s.len > 32u64 { return false }
+    if s == "external" { return false }
+    let i = 0u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        let alpha: bool = b >= 97u8 && b <= 122u8
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if i == 0u64 {
+            if !(alpha || digit) { return false }
+        } else {
+            if !(alpha || digit || b == 95u8 || b == 45u8) { return false }
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn origem_formato_ok(o: str) -> bool {
+    o == "external" || canal_formato_ok(o)
+}
+
+fn hash_hex(s: str) -> str {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    let d: [u8; 32] = std.crypto.sha256(b.view_of())
+    std.enc.hex_32(d)
+}
+
+fn command_id_de(pedido: str) -> str {
+    let s: str = "cmd:"
+    s.push(pedido)
+    let h: str = hash_hex(s)
+    let r: str = "cmd-"
+    r.push(h)
+    r
+}
+
+fn cel_i64(rs: bsqlite.RowSet, r: u64, c: u64) -> i64 {
+    match rs.cell(r, c) {
+        .Some(v) => v.as_i64() ?? 0i64,
+        .None => 0i64,
+    }
+}
+
+fn cel_str(rs: bsqlite.RowSet, r: u64, c: u64) -> str {
+    match rs.cell(r, c) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+fn cel_null(rs: bsqlite.RowSet, r: u64, c: u64) -> bool {
+    match rs.cell(r, c) {
+        .Some(v) => v is .Null,
+        .None => true,
+    }
+}
+
+fn opcional_str(rs: bsqlite.RowSet, r: u64, c: u64) -> Option<str> {
+    if cel_null(rs, r, c) { Option<str>.None } else { Option<str>.Some(cel_str(rs, r, c)) }
+}
+
+fn mapear_erro(e: bsqlite.Error) -> StoreError {
+    match e {
+        .Busy => StoreError.Busy,
+        .Full => StoreError.Full,
+        .Corrupt | .Truncated | .InvalidHeader => StoreError.Corrupt,
+        _ => StoreError.Io,
+    }
+}
+
+fn mapear_abertura(e: bsqlite.Error) -> StoreError {
+    match e {
+        .Busy => StoreError.Busy,
+        .Full => StoreError.Full,
+        .Io | .ResourceLimit => StoreError.Io,
+        _ => StoreError.Corrupt,
+    }
+}
+
+fn agora_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+fn dormir_busy(tent: u64) needs { std.sys.Clock } {
+    let ms: i64 = 1i64 + (tent % 4u64).to_i64()
+    std.time.sleep(std.time.millis(ms))
+}
+
+fn texto_val(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.text(s)
+}
+
+fn texto_ou_null(opt: Option<str>) -> bsqlite.OwnedVal {
+    match opt {
+        .Some(v) => bsqlite.OwnedVal.text(v),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+fn desfecho_str(d: FinishOutcome) -> str {
+    match d {
+        .Confirmed => "confirmado",
+        .AlreadyDecided => "ja_decidido",
+        .Expired => "expirado",
+        .Cancelled => "cancelado",
+        .Failed => "falhou",
+    }
+}
+
+fn payloads_validos(payloads: Vec<ChannelPayload>) -> bool {
+    let i = 0u64
+    while i < payloads.len() {
+        if !canal_formato_ok(payloads[i].canal) { return false }
+        let j = i + 1u64
+        while j < payloads.len() {
+            if payloads[j].canal == payloads[i].canal { return false }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn refs_validadas(refs: Vec<ChannelRef>) -> bool {
+    let i = 0u64
+    while i < refs.len() {
+        if !canal_formato_ok(refs[i].canal) || refs[i].codigo.len() == 0u64 || refs[i].valida_ate < 0i64 { return false }
+        let j = i + 1u64
+        while j < refs.len() {
+            if refs[j].canal == refs[i].canal { return false }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn stream_cursor_validos(stream: Option<str>, cursor: Option<str>) -> bool {
+    let ts: bool = stream is .Some(_)
+    let tc: bool = cursor is .Some(_)
+    if ts != tc { return false }
+    match stream {
+        .Some(s) => if s.len() == 0u64 { return false },
+        .None => (),
+    }
+    true
+}
+
+fn contem(lista: Vec<str>, s: str) -> bool {
+    let i = 0u64
+    while i < lista.len() {
+        if lista[i] == s { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn canais_existem(mut st: Store, canais: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if canais.len() == 0u64 { return true }
+    com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<bool, bsqlite.Error> = try {
+            let ok = true
+            let i = 0u64
+            while i < canais.len() {
+                let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(canais[i])]
+                let q: bsqlite.RowSet = db.query_params("SELECT count(*) FROM channels WHERE canal=?", p.view_of())?
+                if cel_i64(q, 0u64, 0u64) == 0i64 { ok = false }
+                i += 1u64
+            }
+            Result<bool, bsqlite.Error>.Ok(ok)
+        } catch { e => Result<bool, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+priv fn exigir_canais(mut st: Store, canais: Vec<str>) -> () needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !canais_existem(mut st, canais)? { fail StoreError.InvalidInput }
+}
+
+priv fn ativo_no_db(mut db: bsqlite.Database, channel: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(channel)]
+    let q: bsqlite.RowSet = db.query_params("SELECT ativo FROM channels WHERE canal=?", p.view_of())?
+    if q.len() == 0u64 { return -1i64 }
+    cel_i64(q, 0u64, 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// abertura, validação e invariantes
+// ---------------------------------------------------------------------------
+
+fn integrity_ok(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    let r: Result<bool, bsqlite.Error> = try {
+        let rs: bsqlite.RowSet = db.query("PRAGMA integrity_check")?
+        let ok: bool = rs.len() == 1u64 && cel_str(rs, 0u64, 0u64) == "ok"
+        Result<bool, bsqlite.Error>.Ok(ok)
+    } catch { e => Result<bool, bsqlite.Error>.Err(e) }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+fn invariantes_ok(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let vn: bsqlite.RowSet = db.query("SELECT count(*) FROM schema_version")?
+    let v1: bsqlite.RowSet = db.query("SELECT count(*) FROM schema_version WHERE versao = ${SCHEMA_VERSION}")?
+    let vok: bool = cel_i64(vn, 0u64, 0u64) == 1i64 && cel_i64(v1, 0u64, 0u64) == 1i64
+
+    let qch: bsqlite.RowSet = db.query("SELECT canal, ativo, pausado FROM channels")?
+    let chbadn: i64 = 0i64
+    let chi = 0u64
+    while chi < qch.len() {
+        let cc: str = cel_str(qch, chi, 0u64)
+        let atv: i64 = cel_i64(qch, chi, 1u64)
+        let psv: i64 = cel_i64(qch, chi, 2u64)
+        if !canal_formato_ok(cc) || !(atv == 0i64 || atv == 1i64) || !(psv == 0i64 || psv == 1i64) { chbadn += 1i64 }
+        chi += 1u64
+    }
+    let chok: bool = chbadn == 0i64
+
+    let fbad: bsqlite.RowSet = db.query("SELECT count(*) FROM facts WHERE id='' OR tipo=''")?
+    let fbadn: i64 = cel_i64(fbad, 0u64, 0u64)
+
+    let cbad: bsqlite.RowSet = db.query("SELECT count(*) FROM cursors WHERE stream=''")?
+    let cbadn: i64 = cel_i64(cbad, 0u64, 0u64)
+
+    let obad: bsqlite.RowSet = db.query("SELECT count(*) FROM outbox WHERE canal NOT IN (SELECT canal FROM channels) OR estado NOT IN ('pendente','entregue') OR tentativas < 0 OR proxima_tentativa < 0 OR fato_id NOT IN (SELECT id FROM facts) OR (estado='entregue' AND entregue_em IS NULL) OR (estado='pendente' AND entregue_em IS NOT NULL) OR (estado='entregue' AND payload <> '')")?
+    let obadn: i64 = cel_i64(obad, 0u64, 0u64)
+
+    let rbad: bsqlite.RowSet = db.query("SELECT count(*) FROM requests WHERE estado NOT IN ('aberto','reivindicado','confirmado','ja_decidido','expirado','cancelado','falhou') OR expira_em < 0 OR (fato_id IS NOT NULL AND fato_id NOT IN (SELECT id FROM facts)) OR (estado='aberto' AND (canal_vencedor IS NOT NULL OR decisao IS NOT NULL OR command_id IS NOT NULL OR decidido_em IS NOT NULL OR encerrado_em IS NOT NULL OR decisao_final IS NOT NULL OR origem_final IS NOT NULL)) OR (estado='reivindicado' AND (canal_vencedor IS NULL OR decisao IS NULL OR decisao='' OR command_id IS NULL OR command_id='' OR decidido_em IS NULL OR encerrado_em IS NOT NULL OR decisao_final IS NOT NULL OR origem_final IS NOT NULL)) OR ((canal_vencedor IS NULL) <> (decisao IS NULL)) OR ((canal_vencedor IS NULL) <> (command_id IS NULL)) OR ((canal_vencedor IS NULL) <> (decidido_em IS NULL)) OR (canal_vencedor IS NOT NULL AND (decisao='' OR command_id='' OR decidido_em < 0 OR canal_vencedor NOT IN (SELECT canal FROM channels))) OR ((decisao_final IS NULL) <> (origem_final IS NULL)) OR (decisao_final IS NOT NULL AND decisao_final='') OR (origem_final IS NOT NULL AND origem_final <> 'external' AND origem_final NOT IN (SELECT canal FROM channels)) OR (estado IN ('confirmado','ja_decidido','expirado','cancelado','falhou') AND encerrado_em IS NULL) OR (estado='confirmado' AND (canal_vencedor IS NULL OR decisao_final IS NULL OR origem_final IS NULL)) OR (estado='ja_decidido' AND (decisao_final IS NULL OR origem_final IS NULL)) OR (estado IN ('aberto','reivindicado') AND (encerrado_em IS NOT NULL OR decisao_final IS NOT NULL OR origem_final IS NOT NULL))")?
+    let rbadn: i64 = cel_i64(rbad, 0u64, 0u64)
+
+    let abad: bsqlite.RowSet = db.query("SELECT count(*) FROM answers WHERE canal NOT IN (SELECT canal FROM channels) OR desfecho NOT IN ('vencedor','ja_decidido','expirado') OR pedido_id NOT IN (SELECT id FROM requests)")?
+    let abadn: i64 = cel_i64(abad, 0u64, 0u64)
+
+    let fbad2: bsqlite.RowSet = db.query("SELECT count(*) FROM refs WHERE canal NOT IN (SELECT canal FROM channels) OR length(hash) <> 64 OR hash <> lower(hash) OR hash GLOB '*[^0-9a-f]*' OR pedido_id NOT IN (SELECT id FROM requests) OR valida_ate < 0 OR (usado_em IS NOT NULL AND usado_em < 0) OR (usado_em IS NOT NULL AND pedido_id IN (SELECT id FROM requests WHERE estado='aberto'))")?
+    let fbad2n: i64 = cel_i64(fbad2, 0u64, 0u64)
+
+    let awn: bsqlite.RowSet = db.query("SELECT count(*) FROM answers a JOIN requests r ON r.id = a.pedido_id WHERE a.desfecho='vencedor' AND (r.canal_vencedor IS NULL OR r.canal_vencedor <> a.canal)")?
+    let awinn: i64 = cel_i64(awn, 0u64, 0u64)
+
+    let tbad: bsqlite.RowSet = db.query("SELECT count(*) FROM tokens WHERE nome='' OR valor='' OR emitido_em < 0 OR expira_em < 0 OR issuer=''")?
+    let tbadn: i64 = cel_i64(tbad, 0u64, 0u64)
+
+    let mbad: bsqlite.RowSet = db.query("SELECT count(*) FROM manutencao WHERE nome <> 'tokens'")?
+    let mbadn: i64 = cel_i64(mbad, 0u64, 0u64)
+
+    let qcid: bsqlite.RowSet = db.query("SELECT id, command_id FROM requests WHERE command_id IS NOT NULL")?
+    let cidbadn: i64 = 0i64
+    let ci = 0u64
+    while ci < qcid.len() {
+        let rid: str = cel_str(qcid, ci, 0u64)
+        let cidv: str = cel_str(qcid, ci, 1u64)
+        if cidv != command_id_de(rid) { cidbadn += 1i64 }
+        ci += 1u64
+    }
+    let qwin: bsqlite.RowSet = db.query("SELECT id, canal_vencedor FROM requests WHERE canal_vencedor IS NOT NULL")?
+    let winbadn: i64 = 0i64
+    let wi = 0u64
+    while wi < qwin.len() {
+        let rid: str = cel_str(qwin, wi, 0u64)
+        let wc: str = cel_str(qwin, wi, 1u64)
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(rid), bsqlite.OwnedVal.text(wc)]
+        let qa: bsqlite.RowSet = db.query_params("SELECT count(*) FROM answers WHERE pedido_id=? AND canal=? AND desfecho='vencedor'", p.view_of())?
+        if cel_i64(qa, 0u64, 0u64) != 1i64 { winbadn += 1i64 }
+        wi += 1u64
+    }
+    let qof: bsqlite.RowSet = db.query("SELECT origem_final FROM requests WHERE origem_final IS NOT NULL")?
+    let ofbadn: i64 = 0i64
+    let ofi = 0u64
+    while ofi < qof.len() {
+        if !origem_formato_ok(cel_str(qof, ofi, 0u64)) { ofbadn += 1i64 }
+        ofi += 1u64
+    }
+    let ibad: bsqlite.RowSet = db.query("SELECT count(*) FROM inbox_state WHERE canal NOT IN (SELECT canal FROM channels) OR curso < 0 OR ultimo_indice < -1 OR ultimo_indice >= curso OR (ultimo_indice = -1 AND ancora <> '') OR (ultimo_indice >= 0 AND ancora = '') OR length(ancora) > 256 OR atualizado_em < 0")?
+    let ibadn: i64 = cel_i64(ibad, 0u64, 0u64)
+    let tsbad: bsqlite.RowSet = db.query("SELECT count(*) FROM totp_state WHERE canal NOT IN (SELECT canal FROM channels) OR ultimo_passo < -1 OR falhas < 0 OR primeira_falha_em < 0 OR bloqueado_ate < 0 OR atualizado_em < 0")?
+    let tsbadn: i64 = cel_i64(tsbad, 0u64, 0u64)
+
+    let ok: bool = vok && chok && fbadn == 0i64 && cbadn == 0i64 && obadn == 0i64 && rbadn == 0i64 && abadn == 0i64 && fbad2n == 0i64 && awinn == 0i64 && tbadn == 0i64 && mbadn == 0i64 && cidbadn == 0i64 && winbadn == 0i64 && ofbadn == 0i64 && ibadn == 0i64 && tsbadn == 0i64
+    ok
+}
+
+fn existe_arquivo(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<bool, std.sys.IoError> = try { Result<bool, std.sys.IoError>.Ok(std.sys.Fs.exists(path)?) } catch { e => Result<bool, std.sys.IoError>.Err(e) }
+    match r { .Ok(v) => v, .Err(_) => false }
+}
+
+fn remover_se_existe(path: str) needs { std.sys.Fs } {
+    if existe_arquivo(path) {
+        let r: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(path)?; Result<(), std.sys.IoError>.Ok(()) } catch { e => Result<(), std.sys.IoError>.Err(e) }
+        match r { .Ok(_) => (), .Err(_) => () }
+    }
+}
+
+fn remover_se_criado(path: str, existia: bool) needs { std.sys.Fs } {
+    if !existia { remover_se_existe(path) }
+}
+
+fn limpar_laterais_novos(path: str, hw: bool, hs: bool, hj: bool) needs { std.sys.Fs } {
+    remover_se_criado("$path-wal", hw)
+    remover_se_criado("$path-shm", hs)
+    remover_se_criado("$path-journal", hj)
+}
+
+fn tamanho_arquivo(path: str) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    let stt: Result<std.sys.Stat, std.sys.IoError> = try {
+        Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.stat(path)?)
+    } catch { e => Result<std.sys.Stat, std.sys.IoError>.Err(e) }
+    match move stt {
+        .Ok(st) => st.len.to_i64(),
+        .Err(_) => fail StoreError.Io,
+    }
+}
+
+enum Validacao { Versao(i64), MuitoNova, Invalida }
+
+fn validar_existente_ro(path: str, chave: std.crypto.SipKey) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let hw: bool = existe_arquivo("$path-wal")
+    let hs: bool = existe_arquivo("$path-shm")
+    let hj: bool = existe_arquivo("$path-journal")
+    let tent: u64 = 0u64
+    let inicio: u64 = agora_ms()
+    while true {
+        let ro: Result<bsqlite.Database, bsqlite.Error> = try {
+            Result<bsqlite.Database, bsqlite.Error>.Ok(bsqlite.Database.open_with_key(path, chave)?)
+        } catch { e => Result<bsqlite.Database, bsqlite.Error>.Err(e) }
+        let db = match move ro {
+            .Ok(d) => d,
+            .Err(e) => match e {
+                .Busy => {
+                    tent += 1u64
+                    if std.u64.saturating_sub(agora_ms(), inicio) >= LIMITE_BUSY_MS { fail StoreError.Busy }
+                    dormir_busy(tent)
+                    continue
+                },
+                _ => { limpar_laterais_novos(path, hw, hs, hj); fail mapear_abertura(e) },
+            },
+        }
+        let vr: Result<Validacao, bsqlite.Error> = try {
+            let ic = db.query("PRAGMA integrity_check")?
+            if !(ic.len() == 1u64 && cel_str(ic, 0u64, 0u64) == "ok") {
+                Result<Validacao, bsqlite.Error>.Ok(Validacao.Invalida)
+            } else {
+                let vn: bsqlite.RowSet = db.query("SELECT count(*) FROM schema_version")?
+                if cel_i64(vn, 0u64, 0u64) != 1i64 {
+                    Result<Validacao, bsqlite.Error>.Ok(Validacao.Invalida)
+                } else {
+                    let vmax: bsqlite.RowSet = db.query("SELECT versao FROM schema_version ORDER BY versao DESC LIMIT 1")?
+                    if vmax.len() == 0u64 {
+                        Result<Validacao, bsqlite.Error>.Ok(Validacao.Invalida)
+                    } else {
+                        let versao: i64 = cel_i64(vmax, 0u64, 0u64)
+                        if versao > SCHEMA_VERSION {
+                            Result<Validacao, bsqlite.Error>.Ok(Validacao.MuitoNova)
+                        } else if versao < 0i64 {
+                            Result<Validacao, bsqlite.Error>.Ok(Validacao.Invalida)
+                        } else if versao == SCHEMA_VERSION {
+                            if invariantes_ok(mut db)? {
+                                Result<Validacao, bsqlite.Error>.Ok(Validacao.Versao(versao))
+                            } else {
+                                Result<Validacao, bsqlite.Error>.Ok(Validacao.Invalida)
+                            }
+                        } else {
+                            Result<Validacao, bsqlite.Error>.Ok(Validacao.Versao(versao))
+                        }
+                    }
+                }
+            }
+        } catch { e => Result<Validacao, bsqlite.Error>.Err(e) }
+        bsqlite.Database.close(move db)
+        match move vr {
+            .Ok(Validacao.Versao(v)) => {
+                if v == SCHEMA_VERSION { return v }
+                return v
+            },
+            .Ok(Validacao.MuitoNova) => {
+                limpar_laterais_novos(path, hw, hs, hj)
+                fail StoreError.SchemaTooNew
+            },
+            .Ok(Validacao.Invalida) => {
+                limpar_laterais_novos(path, hw, hs, hj)
+                fail StoreError.Corrupt
+            },
+            .Err(e) => match e {
+                .Busy => {
+                    tent += 1u64
+                    if std.u64.saturating_sub(agora_ms(), inicio) >= LIMITE_BUSY_MS { fail StoreError.Busy }
+                    dormir_busy(tent)
+                },
+                _ => {
+                    limpar_laterais_novos(path, hw, hs, hj)
+                    fail mapear_abertura(e)
+                },
+            },
+        }
+    }
+    fail StoreError.Corrupt
+}
+
+fn aplicar_pragmas(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA synchronous=FULL")?
+    let _ = db.exec("PRAGMA fullfsync=ON")?
+    let _ = db.exec("PRAGMA journal_mode=WAL")?
+    let _ = db.exec("PRAGMA wal_autocheckpoint=1000")?
+    bsqlite.Database.set_busy_timeout(mut db, std.time.millis(3))
+}
+
+fn criar_esquema_sql(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS schema_version(versao INTEGER PRIMARY KEY, aplicada_em INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS facts(id TEXT PRIMARY KEY NOT NULL, tipo TEXT NOT NULL, criado_em INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS cursors(stream TEXT PRIMARY KEY NOT NULL, valor TEXT NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, canal TEXT NOT NULL, fato_id TEXT NOT NULL, payload TEXT NOT NULL, tentativas INTEGER NOT NULL DEFAULT 0, proxima_tentativa INTEGER NOT NULL DEFAULT 0, estado TEXT NOT NULL DEFAULT 'pendente', criado_em INTEGER NOT NULL, entregue_em INTEGER, UNIQUE(canal, fato_id))")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY NOT NULL, thread TEXT NOT NULL, estado TEXT NOT NULL, canal_vencedor TEXT, decisao TEXT, command_id TEXT, decidido_em INTEGER, criado_em INTEGER NOT NULL, expira_em INTEGER NOT NULL DEFAULT 0, encerrado_em INTEGER, decisao_final TEXT, origem_final TEXT, fato_id TEXT)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS answers(answer_id TEXT NOT NULL, pedido_id TEXT NOT NULL, canal TEXT NOT NULL, desfecho TEXT NOT NULL, criado_em INTEGER NOT NULL, PRIMARY KEY(canal, answer_id))")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS refs(canal TEXT NOT NULL, hash TEXT NOT NULL, pedido_id TEXT NOT NULL, valida_ate INTEGER NOT NULL, usado_em INTEGER, PRIMARY KEY(canal, hash))")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS tokens(nome TEXT PRIMARY KEY NOT NULL, valor TEXT NOT NULL, escopo TEXT NOT NULL DEFAULT '', emitido_em INTEGER NOT NULL, expira_em INTEGER NOT NULL DEFAULT 0, sessao_id TEXT NOT NULL DEFAULT '', issuer TEXT NOT NULL DEFAULT '', criado_em INTEGER NOT NULL, atualizado_em INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS channels(canal TEXT PRIMARY KEY NOT NULL, ativo INTEGER NOT NULL DEFAULT 1, pausado INTEGER NOT NULL DEFAULT 0, pausado_em INTEGER)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS manutencao(nome TEXT PRIMARY KEY NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS inbox_state(canal TEXT PRIMARY KEY NOT NULL, curso INTEGER NOT NULL DEFAULT 0, ultimo_indice INTEGER NOT NULL DEFAULT -1, ancora TEXT NOT NULL DEFAULT '', atualizado_em INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS totp_state(canal TEXT PRIMARY KEY NOT NULL, ultimo_passo INTEGER NOT NULL DEFAULT -1, falhas INTEGER NOT NULL DEFAULT 0, primeira_falha_em INTEGER NOT NULL DEFAULT 0, bloqueado_ate INTEGER NOT NULL DEFAULT 0, atualizado_em INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_outbox_fila ON outbox(canal, estado, proxima_tentativa, id)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_outbox_canal_id ON outbox(canal, estado, id)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_outbox_fato ON outbox(fato_id)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_requests_estado ON requests(estado, encerrado_em)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_requests_unfinished ON requests(estado, decidido_em)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_answers_pedido ON answers(pedido_id)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_refs_pedido ON refs(pedido_id)")?
+    let _ = db.exec("DELETE FROM schema_version")?
+    let _ = db.exec("INSERT INTO schema_version(versao, aplicada_em) VALUES(${SCHEMA_VERSION}, 0)")?
+}
+
+fn abrir_configurado(path: str, chave: std.crypto.SipKey) -> Result<bsqlite.Database, bsqlite.Error> needs { std.sys.Fs } {
+    let r: Result<bsqlite.Database, bsqlite.Error> = try {
+        Result<bsqlite.Database, bsqlite.Error>.Ok(bsqlite.Database.open_rw_with_key(path, chave)?)
+    } catch { e => Result<bsqlite.Database, bsqlite.Error>.Err(e) }
+    let db = match move r {
+        .Ok(d) => d,
+        .Err(e) => return Result<bsqlite.Database, bsqlite.Error>.Err(e),
+    }
+    let pr: Result<(), bsqlite.Error> = try {
+        aplicar_pragmas(mut db)?
+        Result<(), bsqlite.Error>.Ok(())
+    } catch { e => Result<(), bsqlite.Error>.Err(e) }
+    match pr {
+        .Ok(_) => Result<bsqlite.Database, bsqlite.Error>.Ok(move db),
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            Result<bsqlite.Database, bsqlite.Error>.Err(e)
+        },
+    }
+}
+
+fn abrir_configurado_retry(path: str, chave: std.crypto.SipKey) -> Result<bsqlite.Database, bsqlite.Error> needs { std.sys.Fs, std.sys.Clock } {
+    let tent: u64 = 0u64
+    let inicio: u64 = agora_ms()
+    while true {
+        let r: Result<bsqlite.Database, bsqlite.Error> = abrir_configurado(path, chave)
+        match move r {
+            .Ok(db) => return Result<bsqlite.Database, bsqlite.Error>.Ok(move db),
+            .Err(e) => match e {
+                .Busy => {
+                    tent += 1u64
+                    if std.u64.saturating_sub(agora_ms(), inicio) >= LIMITE_BUSY_MS { return Result<bsqlite.Database, bsqlite.Error>.Err(bsqlite.Error.Busy) }
+                    dormir_busy(tent)
+                },
+                _ => return Result<bsqlite.Database, bsqlite.Error>.Err(e),
+            },
+        }
+    }
+    Result<bsqlite.Database, bsqlite.Error>.Err(bsqlite.Error.Busy)
+}
+
+fn abrir_rw_retry(path: str, chave: std.crypto.SipKey) -> Result<bsqlite.Database, bsqlite.Error> needs { std.sys.Fs, std.sys.Clock } {
+    let tent: u64 = 0u64
+    let inicio: u64 = agora_ms()
+    while true {
+        let r: Result<bsqlite.Database, bsqlite.Error> = try {
+            Result<bsqlite.Database, bsqlite.Error>.Ok(bsqlite.Database.open_rw_with_key(path, chave)?)
+        } catch { e => Result<bsqlite.Database, bsqlite.Error>.Err(e) }
+        match move r {
+            .Ok(db) => return Result<bsqlite.Database, bsqlite.Error>.Ok(move db),
+            .Err(e) => match e {
+                .Busy => {
+                    tent += 1u64
+                    if std.u64.saturating_sub(agora_ms(), inicio) >= LIMITE_BUSY_MS { return Result<bsqlite.Database, bsqlite.Error>.Err(bsqlite.Error.Busy) }
+                    dormir_busy(tent)
+                },
+                _ => return Result<bsqlite.Database, bsqlite.Error>.Err(e),
+            },
+        }
+    }
+    Result<bsqlite.Database, bsqlite.Error>.Err(bsqlite.Error.Busy)
+}
+
+fn pegar_db(mut st: Store) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let opt = std.mem.take<Option<bsqlite.Database>>(mut st.db)
+    match move opt {
+        .Some(db) => return db,
+        .None => {
+            let chave: std.crypto.SipKey = st.chave
+            let r: Result<bsqlite.Database, bsqlite.Error> = abrir_configurado_retry(st.caminho.clone(), chave)
+            match move r {
+                .Ok(db) => return db,
+                .Err(e) => fail mapear_erro(e),
+            }
+        },
+    }
+    fail StoreError.Io
+}
+
+fn devolver_db(mut st: Store, move db: bsqlite.Database) needs { std.sys.Fs } {
+    let velho = std.mem.replace<Option<bsqlite.Database>>(mut st.db, .Some(move db))
+    match move velho {
+        .Some(d) => bsqlite.Database.close(move d),
+        .None => (),
+    }
+}
+
+fn reabrir_conexao(mut st: Store) needs { std.sys.Fs, std.sys.Clock } {
+    let chave: std.crypto.SipKey = st.chave
+    let r: Result<bsqlite.Database, bsqlite.Error> = abrir_configurado_retry(st.caminho.clone(), chave)
+    match move r {
+        .Ok(db) => {
+            let velho = std.mem.replace<Option<bsqlite.Database>>(mut st.db, .Some(move db))
+            match move velho {
+                .Some(d) => bsqlite.Database.close(move d),
+                .None => (),
+            }
+        },
+        .Err(_) => (),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// laço único de transação/Busy/reabertura e de leitura
+// ---------------------------------------------------------------------------
+
+priv fn com_conexao<T>(
+    mut st: Store,
+    corpo: |mut bsqlite.Database| -> Result<T, bsqlite.Error>,
+) -> T needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let tent: u64 = 0u64
+    let inicio: u64 = agora_ms()
+    while true {
+        let db: bsqlite.Database = pegar_db(mut st)?
+        let r: Result<T, bsqlite.Error> = corpo(mut db)
+        match move r {
+            .Ok(v) => {
+                devolver_db(mut st, move db)
+                return move v
+            },
+            .Err(e) => match e {
+                .Busy => {
+                    if db.is_in_transaction() {
+                        let rb: Result<bsqlite.Outcome, bsqlite.Error> = try { Result<bsqlite.Outcome, bsqlite.Error>.Ok(db.exec("ROLLBACK")?) } catch { e2 => Result<bsqlite.Outcome, bsqlite.Error>.Err(e2) }
+                        match move rb { .Ok(_) => (), .Err(_) => () }
+                    }
+                    if db.is_poisoned() {
+                        bsqlite.Database.close(move db)
+                        reabrir_conexao(mut st)
+                    } else {
+                        devolver_db(mut st, move db)
+                    }
+                    tent += 1u64
+                    if std.u64.saturating_sub(agora_ms(), inicio) >= LIMITE_BUSY_MS { fail StoreError.Busy }
+                    dormir_busy(tent)
+                },
+                _ => {
+                    bsqlite.Database.close(move db)
+                    reabrir_conexao(mut st)
+                    fail mapear_erro(e)
+                },
+            },
+        }
+    }
+    fail StoreError.Io
+}
+
+priv fn com_tx<T>(
+    mut st: Store,
+    hook: (u32) -> (),
+    corpo: |mut bsqlite.Database| -> Result<T, bsqlite.Error>,
+) -> T needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    com_conexao(mut st, { mut db: bsqlite.Database =>
+        let r: Result<T, bsqlite.Error> = try {
+            let _ = db.exec("BEGIN IMMEDIATE")?
+            let v: Result<T, bsqlite.Error> = corpo(mut db)
+            match move v {
+                .Ok(x) => {
+                    hook(1u32)
+                    let _ = db.exec("COMMIT")?
+                    hook(2u32)
+                    Result<T, bsqlite.Error>.Ok(move x)
+                },
+                .Err(e) => Result<T, bsqlite.Error>.Err(e),
+            }
+        } catch { e => Result<T, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+priv fn com_leitura<T>(
+    mut st: Store,
+    corpo: |mut bsqlite.Database| -> Result<T, bsqlite.Error>,
+) -> T needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    com_conexao(mut st, corpo)?
+}
+
+// ---------------------------------------------------------------------------
+// abertura, criação e migração
+// ---------------------------------------------------------------------------
+
+fn migrar(mut db: bsqlite.Database, de: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let v: i64 = de
+    while v < SCHEMA_VERSION {
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        if v == 0i64 {
+            criar_esquema_sql(mut db)?
+        } else if v == 1i64 {
+            let _ = db.exec("CREATE TABLE IF NOT EXISTS inbox_state(canal TEXT PRIMARY KEY NOT NULL, curso INTEGER NOT NULL DEFAULT 0, ultimo_indice INTEGER NOT NULL DEFAULT -1, ancora TEXT NOT NULL DEFAULT '', atualizado_em INTEGER NOT NULL)")?
+            let _ = db.exec("CREATE TABLE IF NOT EXISTS totp_state(canal TEXT PRIMARY KEY NOT NULL, ultimo_passo INTEGER NOT NULL DEFAULT -1, falhas INTEGER NOT NULL DEFAULT 0, primeira_falha_em INTEGER NOT NULL DEFAULT 0, bloqueado_ate INTEGER NOT NULL DEFAULT 0, atualizado_em INTEGER NOT NULL)")?
+            let _ = db.exec("UPDATE schema_version SET versao = 2, aplicada_em = 0 WHERE versao = 1")?
+        }
+        v += 1i64
+        let _ = db.exec("COMMIT")?
+    }
+}
+
+fn manutencao_pendente_no_db(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let q: bsqlite.RowSet = db.query("SELECT count(*) FROM manutencao WHERE nome='tokens'")?
+    cel_i64(q, 0u64, 0u64) > 0i64
+}
+
+fn concluir_manutencao(mut st: Store) -> () needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let pend: bool = com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<bool, bsqlite.Error> = try {
+            Result<bool, bsqlite.Error>.Ok(manutencao_pendente_no_db(mut db)?)
+        } catch { e => Result<bool, bsqlite.Error>.Err(e) }
+        r
+    })?
+    if !pend { return () }
+    com_conexao(mut st, { mut db: bsqlite.Database =>
+        let r: Result<(), bsqlite.Error> = try {
+            let _ = db.exec("VACUUM")?
+            let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+            let _ = db.exec("BEGIN IMMEDIATE")?
+            let _ = db.exec("DELETE FROM manutencao WHERE nome='tokens'")?
+            let _ = db.exec("COMMIT")?
+            Result<(), bsqlite.Error>.Ok(())
+        } catch { e => Result<(), bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+pub fn manutencao_pendente(mut st: Store) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let pend: bool = com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<bool, bsqlite.Error> = try {
+            Result<bool, bsqlite.Error>.Ok(manutencao_pendente_no_db(mut db)?)
+        } catch { e => Result<bool, bsqlite.Error>.Err(e) }
+        r
+    })?
+    if !pend { return false }
+    concluir_manutencao(mut st)?
+    true
+}
+
+// ---------- protecao do banco no Windows ----------
+// No Windows nao ha umask efetivo para arquivos Win32: db, -wal, -shm e -journal herdam a
+// DACL protegida do diretorio pai (o bsqlite abre via std, sem lpSecurityAttributes). Por isso
+// exigimos que o diretorio pai ja seja privado ANTES de criar/abrir e conferimos dono/DACL de
+// todos os arquivos do banco depois de abrir. Nos demais sistemas nada muda.
+
+fn dirname_win(path: str) -> str {
+    let i: u64 = path.len
+    let found: i64 = -1i64
+    while i > 0u64 {
+        i -= 1u64
+        let b: u8 = path.byte(i)
+        if b == 92u8 || b == 47u8 { found = i.to_i64(); break }
+    }
+    if found < 0i64 { return "".clone() }
+    let cut: u64 = found.to_u64()
+    if cut == 0u64 { return "".clone() }
+    let bytes: [u8] = path
+    std.text.from_utf8_slice(bytes[0..cut]) ?? "".clone()
+}
+
+fn exigir_pai_privado(path: str) needs { cfg.secure_fs.WinSecSys, std.Unsafe } fails { StoreError } {
+    if std.os.target_os() == 2u8 {
+        let dir: str = dirname_win(path)
+        let r: Result<(), cfg.secure_fs.SecureError> = try { cfg.secure_fs.ensure_db_dir_private(dir)?; Result.Ok(()) } catch { e => Result.Err(e) }
+        match r {
+            .Ok(_) => (),
+            .Err(_) => fail StoreError.Io,
+        }
+    }
+}
+
+fn finalizar_store(move st: Store, path: str) -> Store needs { std.sys.Fs, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { StoreError } {
+    if std.os.target_os() == 2u8 {
+        let r: Result<(), cfg.secure_fs.SecureError> = try { cfg.secure_fs.check_db_files(path)?; Result.Ok(()) } catch { e => Result.Err(e) }
+        match r {
+            .Ok(_) => (),
+            .Err(_) => { close_store(move st); fail StoreError.Io },
+        }
+    }
+    st
+}
+
+pub fn open_store(path: str) -> Store needs { std.sys.Fs, std.sys.Random, std.sys.Clock, UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { StoreError } {
+    if path.len() == 0u64 { fail StoreError.InvalidInput }
+    exigir_pai_privado(path)?
+    let _ = UmaskSys.umask(0o077u32)
+    let chave: std.crypto.SipKey = std.crypto.SipKey.random() ?? fail StoreError.Io
+    if !existe_arquivo(path) { fail StoreError.Missing }
+    let tam: i64 = tamanho_arquivo(path)?
+    if tam == 0i64 { fail StoreError.Corrupt }
+    let versao_existente: i64 = validar_existente_ro(path, chave)?
+    let r0: Result<bsqlite.Database, bsqlite.Error> = abrir_configurado_retry(path, chave)
+    let db = match move r0 {
+        .Ok(d) => d,
+        .Err(e) => fail mapear_erro(e),
+    }
+    if versao_existente < SCHEMA_VERSION {
+        let mr: Result<(), bsqlite.Error> = try {
+            migrar(mut db, versao_existente)?
+            Result<(), bsqlite.Error>.Ok(())
+        } catch { e => Result<(), bsqlite.Error>.Err(e) }
+        match mr {
+            .Ok(_) => (),
+            .Err(e) => { bsqlite.Database.close(move db); fail mapear_erro(e) },
+        }
+        let iokr: Result<bool, bsqlite.Error> = try { Result<bool, bsqlite.Error>.Ok(invariantes_ok(mut db)?) } catch { e => Result<bool, bsqlite.Error>.Err(e) }
+        match iokr {
+            .Ok(true) => (),
+            .Ok(false) => { bsqlite.Database.close(move db); fail StoreError.Corrupt },
+            .Err(e) => { bsqlite.Database.close(move db); fail mapear_erro(e) },
+        }
+    }
+    let st = Store { db: .Some(move db), caminho: path.clone(), chave }
+    let mr: Result<bool, StoreError> = try { Result<bool, StoreError>.Ok(manutencao_pendente(mut st)?) } catch { e => Result<bool, StoreError>.Err(e) }
+    // Limpeza que não coube agora (disco cheio, banco lido por outro programa)
+    // não impede a ponte de abrir: continua gravada como pendente.
+    let st_final: Store = match mr {
+        .Ok(_) => st,
+        .Err(e) => match e {
+            .Busy | .Full | .Io => st,
+            _ => { close_store(move st); fail e },
+        },
+    }
+    finalizar_store(move st_final, path)?
+}
+
+pub fn close_store(move st: Store) needs { std.sys.Fs } {
+    let Store { db, .. } = move st
+    match move db {
+        .Some(d) => bsqlite.Database.close(move d),
+        .None => (),
+    }
+}
+
+priv fn tabelas_de_dados_vazias(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let q: bsqlite.RowSet = db.query("SELECT count(*) FROM facts")?
+    if cel_i64(q, 0u64, 0u64) != 0i64 { return false }
+    let q: bsqlite.RowSet = db.query("SELECT count(*) FROM cursors")?
+    if cel_i64(q, 0u64, 0u64) != 0i64 { return false }
+    let q: bsqlite.RowSet = db.query("SELECT count(*) FROM outbox")?
+    if cel_i64(q, 0u64, 0u64) != 0i64 { return false }
+    let q: bsqlite.RowSet = db.query("SELECT count(*) FROM requests")?
+    if cel_i64(q, 0u64, 0u64) != 0i64 { return false }
+    let q: bsqlite.RowSet = db.query("SELECT count(*) FROM answers")?
+    if cel_i64(q, 0u64, 0u64) != 0i64 { return false }
+    let q: bsqlite.RowSet = db.query("SELECT count(*) FROM refs")?
+    if cel_i64(q, 0u64, 0u64) != 0i64 { return false }
+    let q: bsqlite.RowSet = db.query("SELECT count(*) FROM tokens")?
+    if cel_i64(q, 0u64, 0u64) != 0i64 { return false }
+    let q: bsqlite.RowSet = db.query("SELECT count(*) FROM manutencao")?
+    if cel_i64(q, 0u64, 0u64) != 0i64 { return false }
+    let q: bsqlite.RowSet = db.query("SELECT count(*) FROM channels")?
+    if cel_i64(q, 0u64, 0u64) != 0i64 { return false }
+    let q: bsqlite.RowSet = db.query("SELECT count(*) FROM inbox_state")?
+    if cel_i64(q, 0u64, 0u64) != 0i64 { return false }
+    let q: bsqlite.RowSet = db.query("SELECT count(*) FROM totp_state")?
+    if cel_i64(q, 0u64, 0u64) != 0i64 { return false }
+    true
+}
+
+pub fn create_store(path: str) -> Store needs { std.sys.Fs, std.sys.Random, std.sys.Clock, UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { StoreError } {
+    create_store_with_hook(path, { _p: u32 => () })?
+}
+
+fn checar_resto_vazio(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ic: bsqlite.RowSet = db.query("PRAGMA integrity_check")?
+    if !(ic.len() == 1u64 && cel_str(ic, 0u64, 0u64) == "ok") { return false }
+    let fora: bsqlite.RowSet = db.query("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('schema_version','facts','cursors','outbox','requests','answers','refs','tokens','channels','manutencao','inbox_state','totp_state')")?
+    if cel_i64(fora, 0u64, 0u64) != 0i64 { return false }
+    let sv: bsqlite.RowSet = db.query("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='schema_version'")?
+    if cel_i64(sv, 0u64, 0u64) > 0i64 {
+        let qn: bsqlite.RowSet = db.query("SELECT count(*) FROM schema_version")?
+        let n: i64 = cel_i64(qn, 0u64, 0u64)
+        if n > 1i64 { return false }
+        if n == 1i64 {
+            let qv: bsqlite.RowSet = db.query("SELECT versao FROM schema_version LIMIT 1")?
+            if qv.len() == 0u64 || cel_i64(qv, 0u64, 0u64) != SCHEMA_VERSION { return false }
+        }
+    }
+    let qd: bsqlite.RowSet = db.query("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('facts','cursors','outbox','requests','answers','refs','tokens','channels','manutencao','inbox_state','totp_state')")?
+    let i = 0u64
+    while i < qd.len() {
+        let nm: str = cel_str(qd, i, 0u64)
+        let qc: bsqlite.RowSet = db.query("SELECT count(*) FROM ${nm}")?
+        if cel_i64(qc, 0u64, 0u64) != 0i64 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn preparar_esquema_com_hook(mut db: bsqlite.Database, hook: (u32) -> ()) -> Result<(), bsqlite.Error> needs { std.sys.Fs } {
+    let r: Result<(), bsqlite.Error> = try {
+        let _ = db.exec("PRAGMA synchronous=FULL")?
+        let _ = db.exec("PRAGMA fullfsync=ON")?
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        criar_esquema_sql(mut db)?
+        let _ = db.exec("DELETE FROM schema_version WHERE versao <> ${SCHEMA_VERSION}")?
+        hook(1u32)
+        let _ = db.exec("COMMIT")?
+        hook(2u32)
+        aplicar_pragmas(mut db)?
+        Result<(), bsqlite.Error>.Ok(())
+    } catch { e => Result<(), bsqlite.Error>.Err(e) }
+    r
+}
+
+priv fn create_store_with_hook(path: str, hook: (u32) -> ()) -> Store needs { std.sys.Fs, std.sys.Random, std.sys.Clock, UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { StoreError } {
+    if path.len() == 0u64 { fail StoreError.InvalidInput }
+    exigir_pai_privado(path)?
+    let _ = UmaskSys.umask(0o077u32)
+    let chave: std.crypto.SipKey = std.crypto.SipKey.random() ?? fail StoreError.Io
+    let precisa_criar = false
+    if existe_arquivo(path) {
+        let tam: i64 = tamanho_arquivo(path)?
+        if tam == 0i64 {
+            // criação interrompida nunca deixa WAL com dados: se há, o banco foi esvaziado
+            if existe_arquivo("$path-wal") {
+                if tamanho_arquivo("$path-wal")? > 0i64 { fail StoreError.AlreadyExists }
+            }
+            remover_se_existe(path)
+            remover_se_existe("$path-wal")
+            remover_se_existe("$path-shm")
+            remover_se_existe("$path-journal")
+            precisa_criar = true
+        } else {
+            let ro_res: Result<bool, bsqlite.Error> = try {
+                let ro: bsqlite.Database = bsqlite.Database.open_with_key(path, chave)?
+                let okr: Result<bool, bsqlite.Error> = try {
+                    let ic: bsqlite.RowSet = ro.query("PRAGMA integrity_check")?
+                    if !(ic.len() == 1u64 && cel_str(ic, 0u64, 0u64) == "ok") {
+                        Result<bool, bsqlite.Error>.Ok(false)
+                    } else {
+                        let vn: bsqlite.RowSet = ro.query("SELECT count(*) FROM schema_version")?
+                        if cel_i64(vn, 0u64, 0u64) != 1i64 {
+                            Result<bool, bsqlite.Error>.Ok(false)
+                        } else {
+                            let v: bsqlite.RowSet = ro.query("SELECT versao FROM schema_version LIMIT 1")?
+                            if v.len() == 0u64 || cel_i64(v, 0u64, 0u64) != SCHEMA_VERSION {
+                                Result<bool, bsqlite.Error>.Ok(false)
+                            } else if invariantes_ok(mut ro)? && tabelas_de_dados_vazias(mut ro)? {
+                                Result<bool, bsqlite.Error>.Ok(true)
+                            } else {
+                                Result<bool, bsqlite.Error>.Ok(false)
+                            }
+                        }
+                    }
+                } catch { e => Result<bool, bsqlite.Error>.Err(e) }
+                bsqlite.Database.close(move ro)
+                okr
+            } catch { e => Result<bool, bsqlite.Error>.Err(e) }
+            match move ro_res {
+                .Ok(true) => {
+                    let r0: Result<bsqlite.Database, bsqlite.Error> = abrir_configurado_retry(path, chave)
+                    let db = match move r0 { .Ok(d) => d, .Err(e) => fail mapear_erro(e) }
+                    hook(3u32)
+                    return finalizar_store(Store { db: .Some(move db), caminho: path.clone(), chave }, path)?
+                },
+                .Ok(false) => fail StoreError.AlreadyExists,
+                .Err(_) => {
+                    let r0: Result<bsqlite.Database, bsqlite.Error> = abrir_rw_retry(path, chave)
+                    let db = match move r0 { .Ok(d) => d, .Err(e) => fail mapear_erro(e) }
+                    let vazio: Result<bool, bsqlite.Error> = try {
+                        Result<bool, bsqlite.Error>.Ok(checar_resto_vazio(mut db)?)
+                    } catch { e => Result<bool, bsqlite.Error>.Err(e) }
+                    match vazio {
+                        .Ok(true) => {
+                            hook(0u32)
+                            let prep: Result<(), bsqlite.Error> = preparar_esquema_com_hook(mut db, hook)
+                            match prep {
+                                .Ok(_) => { hook(3u32); return finalizar_store(Store { db: .Some(move db), caminho: path.clone(), chave }, path)? },
+                                .Err(e) => { bsqlite.Database.close(move db); fail mapear_erro(e) },
+                            }
+                        },
+                        .Ok(false) => { bsqlite.Database.close(move db); fail StoreError.AlreadyExists },
+                        .Err(e) => { bsqlite.Database.close(move db); fail mapear_erro(e) },
+                    }
+                },
+            }
+        }
+    } else {
+        precisa_criar = true
+    }
+    if precisa_criar {
+        let r0: Result<bsqlite.Database, bsqlite.Error> = abrir_rw_retry(path, chave)
+        let db = match move r0 { .Ok(d) => d, .Err(e) => fail mapear_erro(e) }
+        hook(0u32)
+        let prep: Result<(), bsqlite.Error> = preparar_esquema_com_hook(mut db, hook)
+        match prep {
+            .Ok(_) => { hook(3u32); return finalizar_store(Store { db: .Some(move db), caminho: path.clone(), chave }, path)? },
+            .Err(e) => { bsqlite.Database.close(move db); fail mapear_erro(e) },
+        }
+    }
+    fail StoreError.Corrupt
+}
+
+// ---------------------------------------------------------------------------
+// fatos e filas
+// ---------------------------------------------------------------------------
+
+priv fn inserir_fato_se_novo(
+    mut db: bsqlite.Database,
+    fact_id: str,
+    fact_type: str,
+    payloads: Vec<ChannelPayload>,
+    stream: Option<str>,
+    cursor: Option<str>,
+    now: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p0: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(fact_id)]
+    let ja: bsqlite.RowSet = db.query_params("SELECT count(*) FROM facts WHERE id = ?", p0.view_of())?
+    let existe: i64 = cel_i64(ja, 0u64, 0u64)
+    let novo: bool = existe == 0i64
+    if novo {
+        let p1: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(fact_id), bsqlite.OwnedVal.text(fact_type), bsqlite.OwnedVal.Int(now)]
+        let _ = db.exec_params("INSERT INTO facts(id, tipo, criado_em) VALUES(?, ?, ?)", p1.view_of())?
+        let k = 0u64
+        while k < payloads.len() {
+            let c: str = payloads[k].canal
+            let pl: str = payloads[k].payload
+            if ativo_no_db(mut db, c)? == 1i64 {
+                let p2: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(c),
+                    bsqlite.OwnedVal.text(fact_id),
+                    bsqlite.OwnedVal.text(pl),
+                    bsqlite.OwnedVal.Int(now),
+                    bsqlite.OwnedVal.Int(now),
+                ]
+                let _ = db.exec_params("INSERT INTO outbox(canal, fato_id, payload, tentativas, proxima_tentativa, estado, criado_em, entregue_em) VALUES(?, ?, ?, 0, ?, 'pendente', ?, NULL)", p2.view_of())?
+            }
+            k += 1u64
+        }
+    }
+    let tem_stream: bool = stream is .Some(_)
+    if tem_stream {
+        let stv: str = match stream { .Some(v) => v, .None => "" }
+        let cuv: str = match cursor { .Some(v) => v, .None => "" }
+        let p3: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(stv), bsqlite.OwnedVal.text(cuv)]
+        let _ = db.exec_params("INSERT OR REPLACE INTO cursors(stream, valor) VALUES(?, ?)", p3.view_of())?
+    }
+    novo
+}
+
+pub fn record_event(
+    mut st: Store,
+    fact_id: str,
+    fact_type: str,
+    payloads: Vec<ChannelPayload>,
+    stream: Option<str>,
+    cursor: Option<str>,
+    now: i64,
+) -> RecordResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    record_event_with_hook(mut st, fact_id, fact_type, payloads, stream, cursor, now, { _p: u32 => () })?
+}
+
+priv fn record_event_with_hook(
+    mut st: Store,
+    fact_id: str,
+    fact_type: str,
+    payloads: Vec<ChannelPayload>,
+    stream: Option<str>,
+    cursor: Option<str>,
+    now: i64,
+    hook: (u32) -> (),
+) -> RecordResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if fact_id.len() == 0u64 || fact_type.len() == 0u64 { fail StoreError.InvalidInput }
+    if !stream_cursor_validos(stream, cursor) { fail StoreError.InvalidInput }
+    if !payloads_validos(payloads) { fail StoreError.InvalidInput }
+    let cans: Vec<str> = Vec.with_capacity(payloads.len())
+    let ci = 0u64
+    while ci < payloads.len() { cans.push(payloads[ci].canal.clone()); ci += 1u64 }
+    exigir_canais(mut st, cans)?
+    com_tx(mut st, hook, { mut db: bsqlite.Database =>
+        let r: Result<RecordResult, bsqlite.Error> = try {
+            let novo: bool = inserir_fato_se_novo(mut db, fact_id, fact_type, payloads, stream, cursor, now)?
+            Result<RecordResult, bsqlite.Error>.Ok(if novo { RecordResult.New } else { RecordResult.Repeated })
+        } catch { e => Result<RecordResult, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+pub fn get_cursor(mut st: Store, stream: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if stream.len() == 0u64 { fail StoreError.InvalidInput }
+    com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<Option<str>, bsqlite.Error> = try {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(stream)]
+            let q: bsqlite.RowSet = db.query_params("SELECT valor FROM cursors WHERE stream=?", p.view_of())?
+            if q.len() == 0u64 {
+                Result<Option<str>, bsqlite.Error>.Ok(Option.None)
+            } else {
+                Result<Option<str>, bsqlite.Error>.Ok(Option.Some(cel_str(q, 0u64, 0u64)))
+            }
+        } catch { e => Result<Option<str>, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+// Instante (ms) em que o fato foi gravado; None se nao existe.
+pub fn fact_time(mut st: Store, id: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if id.len() == 0u64 { return Option.None }
+    com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<Option<i64>, bsqlite.Error> = try {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id)]
+            let q: bsqlite.RowSet = db.query_params("SELECT criado_em FROM facts WHERE id=?", p.view_of())?
+            if q.len() == 0u64 {
+                Result<Option<i64>, bsqlite.Error>.Ok(Option.None)
+            } else {
+                Result<Option<i64>, bsqlite.Error>.Ok(Option.Some(cel_i64(q, 0u64, 0u64)))
+            }
+        } catch { e => Result<Option<i64>, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+pub fn has_fact(mut st: Store, id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if id.len() == 0u64 { return false }
+    com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<bool, bsqlite.Error> = try {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id)]
+            let q: bsqlite.RowSet = db.query_params("SELECT count(*) FROM facts WHERE id=?", p.view_of())?
+            Result<bool, bsqlite.Error>.Ok(cel_i64(q, 0u64, 0u64) > 0i64)
+        } catch { e => Result<bool, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+pub fn record_request(
+    mut st: Store,
+    fact_id: str,
+    fact_type: str,
+    payloads: Vec<ChannelPayload>,
+    stream: Option<str>,
+    cursor: Option<str>,
+    request_id: str,
+    thread: str,
+    expires_at: i64,
+    refs: Vec<ChannelRef>,
+    now: i64,
+) -> RecordRequestResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    record_request_with_hook(mut st, fact_id, fact_type, payloads, stream, cursor, request_id, thread, expires_at, refs, now, { _p: u32 => () })?
+}
+
+priv fn record_request_with_hook(
+    mut st: Store,
+    fact_id: str,
+    fact_type: str,
+    payloads: Vec<ChannelPayload>,
+    stream: Option<str>,
+    cursor: Option<str>,
+    request_id: str,
+    thread: str,
+    expires_at: i64,
+    refs: Vec<ChannelRef>,
+    now: i64,
+    hook: (u32) -> (),
+) -> RecordRequestResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if fact_id.len() == 0u64 || fact_type.len() == 0u64 || request_id.len() == 0u64 || thread.len() == 0u64 || expires_at < 0i64 { fail StoreError.InvalidInput }
+    if !stream_cursor_validos(stream, cursor) || !payloads_validos(payloads) || !refs_validadas(refs) { fail StoreError.InvalidInput }
+    let cans: Vec<str> = Vec.with_capacity(payloads.len() + refs.len())
+    let ci0 = 0u64
+    while ci0 < payloads.len() { cans.push(payloads[ci0].canal.clone()); ci0 += 1u64 }
+    let ci1 = 0u64
+    while ci1 < refs.len() { cans.push(refs[ci1].canal.clone()); ci1 += 1u64 }
+    exigir_canais(mut st, cans)?
+    com_tx(mut st, hook, { mut db: bsqlite.Database =>
+        let r: Result<RecordRequestResult, bsqlite.Error> = try {
+            // colisões de ref primeiro: nada é escrito se houver colisão (ignora canais inativos)
+            let ci = 0u64
+            let colisao = false
+            while ci < refs.len() {
+                if ativo_no_db(mut db, refs[ci].canal)? == 1i64 {
+                    let h: str = hash_hex(refs[ci].codigo)
+                    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(refs[ci].canal), bsqlite.OwnedVal.text(h)]
+                    let q: bsqlite.RowSet = db.query_params("SELECT pedido_id FROM refs WHERE canal=? AND hash=?", p.view_of())?
+                    if q.len() > 0u64 {
+                        if cel_str(q, 0u64, 0u64) != request_id { colisao = true }
+                    }
+                }
+                ci += 1u64
+            }
+            if colisao {
+                Result<RecordRequestResult, bsqlite.Error>.Ok(RecordRequestResult.RefCollision)
+            } else {
+                let mudou = false
+                let fato_novo: bool = inserir_fato_se_novo(mut db, fact_id, fact_type, payloads, stream, cursor, now)?
+                if fato_novo { mudou = true }
+                let p0: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(request_id)]
+                let qr: bsqlite.RowSet = db.query_params("SELECT count(*) FROM requests WHERE id=?", p0.view_of())?
+                let pedido_novo: bool = cel_i64(qr, 0u64, 0u64) == 0i64
+                if pedido_novo {
+                    let p1: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.text(request_id),
+                        bsqlite.OwnedVal.text(thread),
+                        bsqlite.OwnedVal.text(fact_id),
+                        bsqlite.OwnedVal.Int(now),
+                        bsqlite.OwnedVal.Int(expires_at),
+                    ]
+                    let _ = db.exec_params("INSERT INTO requests(id, thread, fato_id, estado, canal_vencedor, decisao, command_id, decidido_em, criado_em, expira_em, encerrado_em, decisao_final, origem_final) VALUES(?, ?, ?, 'aberto', NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, NULL)", p1.view_of())?
+                    mudou = true
+                }
+                // Reentrega do mesmo pedido nao gera novos refs: ref/code so nascem com a linha nova.
+                if pedido_novo {
+                    let ri = 0u64
+                    while ri < refs.len() {
+                        if ativo_no_db(mut db, refs[ri].canal)? == 1i64 {
+                            let h: str = hash_hex(refs[ri].codigo)
+                            let p2: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(refs[ri].canal), bsqlite.OwnedVal.text(h)]
+                            let q2: bsqlite.RowSet = db.query_params("SELECT count(*) FROM refs WHERE canal=? AND hash=?", p2.view_of())?
+                            if cel_i64(q2, 0u64, 0u64) == 0i64 {
+                                let p3: Vec<bsqlite.OwnedVal> = [
+                                    bsqlite.OwnedVal.text(refs[ri].canal),
+                                    bsqlite.OwnedVal.text(h),
+                                    bsqlite.OwnedVal.text(request_id),
+                                    bsqlite.OwnedVal.Int(refs[ri].valida_ate),
+                                ]
+                                let _ = db.exec_params("INSERT INTO refs(canal, hash, pedido_id, valida_ate, usado_em) VALUES(?, ?, ?, ?, NULL)", p3.view_of())?
+                                mudou = true
+                            }
+                        }
+                        ri += 1u64
+                    }
+                }
+                Result<RecordRequestResult, bsqlite.Error>.Ok(if mudou { RecordRequestResult.New } else { RecordRequestResult.Repeated })
+            }
+        } catch { e => Result<RecordRequestResult, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+// ---------------------------------------------------------------------------
+// pedidos
+// ---------------------------------------------------------------------------
+
+pub fn open_request(mut st: Store, id: str, thread: str, expires_at: i64, now: i64) -> OpenResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if id.len() == 0u64 || thread.len() == 0u64 || expires_at < 0i64 { fail StoreError.InvalidInput }
+    com_tx(mut st, { _p: u32 => () }, { mut db: bsqlite.Database =>
+        let r: Result<OpenResult, bsqlite.Error> = try {
+            let p0: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id)]
+            let q: bsqlite.RowSet = db.query_params("SELECT count(*) FROM requests WHERE id = ?", p0.view_of())?
+            let existe: i64 = cel_i64(q, 0u64, 0u64)
+            if existe > 0i64 {
+                Result<OpenResult, bsqlite.Error>.Ok(OpenResult.AlreadyExists)
+            } else {
+                let p1: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(thread), bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(expires_at)]
+                let _ = db.exec_params("INSERT INTO requests(id, thread, estado, canal_vencedor, decisao, command_id, decidido_em, criado_em, expira_em, encerrado_em, decisao_final, origem_final) VALUES(?, ?, 'aberto', NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, NULL)", p1.view_of())?
+                Result<OpenResult, bsqlite.Error>.Ok(OpenResult.Opened)
+            }
+        } catch { e => Result<OpenResult, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+// O id da resposta só é único dentro do canal: dois canais podem numerar as
+// mensagens do mesmo jeito.
+priv fn duplicado_se_existe(mut db: bsqlite.Database, channel: str, answer_id: str) -> Result<Option<ClaimResult>, bsqlite.Error> needs { std.sys.Fs } {
+    let r: Result<Option<ClaimResult>, bsqlite.Error> = try {
+        let pa: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.text(answer_id)]
+        let qa: bsqlite.RowSet = db.query_params("SELECT pedido_id, canal, desfecho FROM answers WHERE canal = ? AND answer_id = ?", pa.view_of())?
+        if qa.len() == 0u64 {
+            Result<Option<ClaimResult>, bsqlite.Error>.Ok(Option<ClaimResult>.None)
+        } else {
+            let ped: str = cel_str(qa, 0u64, 0u64)
+            let can: str = cel_str(qa, 0u64, 1u64)
+            let des: str = cel_str(qa, 0u64, 2u64)
+            let cid: Option<str> = if des == "vencedor" {
+                let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(ped)]
+                let q: bsqlite.RowSet = db.query_params("SELECT command_id FROM requests WHERE id = ?", p.view_of())?
+                if q.len() > 0u64 && !cel_null(q, 0u64, 0u64) { Option<str>.Some(cel_str(q, 0u64, 0u64)) } else { Option<str>.None }
+            } else { Option<str>.None }
+            Result<Option<ClaimResult>, bsqlite.Error>.Ok(Option<ClaimResult>.Some(ClaimResult.DuplicateAnswer { pedido: ped, canal: can, desfecho: des, command_id: cid }))
+        }
+    } catch { e => Result<Option<ClaimResult>, bsqlite.Error>.Err(e) }
+    r
+}
+
+priv fn claim_pedido_no_db(
+    mut db: bsqlite.Database,
+    request_id: str,
+    channel: str,
+    decision: str,
+    answer_id: str,
+    now: i64,
+) -> ClaimResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let dup: Option<ClaimResult> = duplicado_se_existe(mut db, channel, answer_id)?
+    match dup {
+        .Some(v) => return v,
+        .None => (),
+    }
+    let atv: i64 = ativo_no_db(mut db, channel)?
+    if atv < 0i64 { return ClaimResult.UnknownChannel }
+    if atv == 0i64 { return ClaimResult.ChannelInactive }
+    let pr: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(request_id)]
+    let qr: bsqlite.RowSet = db.query_params("SELECT estado, canal_vencedor, decisao, command_id, expira_em, decisao_final, origem_final FROM requests WHERE id = ?", pr.view_of())?
+    if qr.len() == 0u64 { return ClaimResult.NotFound }
+    let estado: str = cel_str(qr, 0u64, 0u64)
+    if estado == "aberto" {
+        let expira: i64 = cel_i64(qr, 0u64, 4u64)
+        if expira > 0i64 && now >= expira {
+            let p1: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(request_id)]
+            let _ = db.exec_params("UPDATE requests SET estado='expirado', encerrado_em=? WHERE id=? AND estado='aberto'", p1.view_of())?
+            let p2: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(answer_id), bsqlite.OwnedVal.text(request_id), bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.Int(now)]
+            let _ = db.exec_params("INSERT INTO answers(answer_id, pedido_id, canal, desfecho, criado_em) VALUES(?, ?, ?, 'expirado', ?)", p2.view_of())?
+            return ClaimResult.Expired
+        }
+        let cid: str = command_id_de(request_id)
+        let p1: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.text(decision), bsqlite.OwnedVal.text(cid), bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(request_id)]
+        let ch: i64 = db.exec_params("UPDATE requests SET estado='reivindicado', canal_vencedor=?, decisao=?, command_id=?, decidido_em=? WHERE id=? AND estado='aberto'", p1.view_of())?
+        if ch != 1i64 { fail bsqlite.Error.Corrupt }
+        let p2: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(answer_id), bsqlite.OwnedVal.text(request_id), bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.Int(now)]
+        let _ = db.exec_params("INSERT INTO answers(answer_id, pedido_id, canal, desfecho, criado_em) VALUES(?, ?, ?, 'vencedor', ?)", p2.view_of())?
+        return ClaimResult.Won { request_id: request_id.clone(), command_id: cid }
+    }
+    let venc: Option<str> = opcional_str(qr, 0u64, 1u64)
+    let dec: Option<str> = opcional_str(qr, 0u64, 2u64)
+    let dfin: Option<str> = opcional_str(qr, 0u64, 5u64)
+    let ofin: Option<str> = opcional_str(qr, 0u64, 6u64)
+    match venc {
+        .Some(wc) => {
+            let dc: str = match dec { .Some(v) => v, .None => "" }
+            let ff: str = match dfin { .Some(v) => v, .None => dc.clone() }
+            let oo: str = match ofin { .Some(v) => v, .None => wc.clone() }
+            let p2: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(answer_id), bsqlite.OwnedVal.text(request_id), bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.Int(now)]
+            let _ = db.exec_params("INSERT INTO answers(answer_id, pedido_id, canal, desfecho, criado_em) VALUES(?, ?, ?, 'ja_decidido', ?)", p2.view_of())?
+            ClaimResult.AlreadyDecided { request_id: request_id.clone(), canal: wc, decisao: dc, decisao_final: ff, origem_final: oo }
+        },
+        .None => match dfin {
+            .Some(ff) => {
+                let oo: str = match ofin { .Some(v) => v, .None => "" }
+                let p2: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(answer_id), bsqlite.OwnedVal.text(request_id), bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.Int(now)]
+                let _ = db.exec_params("INSERT INTO answers(answer_id, pedido_id, canal, desfecho, criado_em) VALUES(?, ?, ?, 'ja_decidido', ?)", p2.view_of())?
+                ClaimResult.AlreadyDecided { request_id: request_id.clone(), canal: "", decisao: "", decisao_final: ff, origem_final: oo }
+            },
+            .None => {
+                let p2: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(answer_id), bsqlite.OwnedVal.text(request_id), bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.Int(now)]
+                let _ = db.exec_params("INSERT INTO answers(answer_id, pedido_id, canal, desfecho, criado_em) VALUES(?, ?, ?, 'expirado', ?)", p2.view_of())?
+                ClaimResult.Expired
+            },
+        },
+    }
+}
+
+pub fn claim_request(mut st: Store, request_id: str, channel: str, decision: str, answer_id: str, now: i64) -> ClaimResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    claim_request_with_hook(mut st, request_id, channel, decision, answer_id, now, { _p: u32 => () })?
+}
+
+priv fn claim_request_with_hook(
+    mut st: Store, request_id: str, channel: str, decision: str, answer_id: str, now: i64, hook: (u32) -> (),
+) -> ClaimResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if request_id.len() == 0u64 || decision.len() == 0u64 || answer_id.len() == 0u64 || !canal_formato_ok(channel) { fail StoreError.InvalidInput }
+    com_tx(mut st, hook, { mut db: bsqlite.Database =>
+        let r: Result<ClaimResult, bsqlite.Error> = try {
+            Result<ClaimResult, bsqlite.Error>.Ok(claim_pedido_no_db(mut db, request_id, channel, decision, answer_id, now)?)
+        } catch { e => Result<ClaimResult, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+pub fn claim_by_ref(
+    mut st: Store, channel: str, code: str, decision: str, answer_id: str, now: i64,
+) -> ClaimResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    claim_by_ref_with_hook(mut st, channel, code, decision, answer_id, now, { _p: u32 => () })?
+}
+
+priv fn claim_by_ref_with_hook(
+    mut st: Store, channel: str, code: str, decision: str, answer_id: str, now: i64, hook: (u32) -> (),
+) -> ClaimResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !canal_formato_ok(channel) || code.len() == 0u64 || decision.len() == 0u64 || answer_id.len() == 0u64 { fail StoreError.InvalidInput }
+    let h: str = hash_hex(code)
+    com_tx(mut st, hook, { mut db: bsqlite.Database =>
+        let r: Result<ClaimResult, bsqlite.Error> = try {
+            let dup: Option<ClaimResult> = duplicado_se_existe(mut db, channel, answer_id)?
+            match dup {
+                .Some(v) => Result<ClaimResult, bsqlite.Error>.Ok(v),
+                .None => {
+                    let atv: i64 = ativo_no_db(mut db, channel)?
+                    if atv < 0i64 { return Result<ClaimResult, bsqlite.Error>.Ok(ClaimResult.UnknownChannel) }
+                    if atv == 0i64 { return Result<ClaimResult, bsqlite.Error>.Ok(ClaimResult.ChannelInactive) }
+                    let p0: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.text(h)]
+                    let q: bsqlite.RowSet = db.query_params("SELECT pedido_id, valida_ate, usado_em FROM refs WHERE canal=? AND hash=?", p0.view_of())?
+                    if q.len() == 0u64 {
+                        Result<ClaimResult, bsqlite.Error>.Ok(ClaimResult.RefNotFound)
+                    } else if !cel_null(q, 0u64, 2u64) {
+                        Result<ClaimResult, bsqlite.Error>.Ok(ClaimResult.RefUsed)
+                    } else {
+                        let ate: i64 = cel_i64(q, 0u64, 1u64)
+                        if now >= ate {
+                            Result<ClaimResult, bsqlite.Error>.Ok(ClaimResult.RefExpired)
+                        } else {
+                            let ped: str = cel_str(q, 0u64, 0u64)
+                            let p1: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.text(h)]
+                            let ch: i64 = db.exec_params("UPDATE refs SET usado_em=? WHERE canal=? AND hash=? AND usado_em IS NULL", p1.view_of())?
+                            if ch != 1i64 { fail bsqlite.Error.Corrupt }
+                            Result<ClaimResult, bsqlite.Error>.Ok(claim_pedido_no_db(mut db, ped, channel, decision, answer_id, now)?)
+                        }
+                    }
+                },
+            }
+        } catch { e => Result<ClaimResult, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+pub fn finish_request(
+    mut st: Store,
+    request_id: str,
+    outcome: FinishOutcome,
+    now: i64,
+    decisao_final: Option<str>,
+    origem_final: Option<str>,
+    notice: Option<NoticeSpec>,
+) -> FinishResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    finish_request_with_hook(mut st, request_id, outcome, now, decisao_final, origem_final, notice, { _p: u32 => () })?
+}
+
+priv fn finish_request_with_hook(
+    mut st: Store,
+    request_id: str,
+    outcome: FinishOutcome,
+    now: i64,
+    decisao_final: Option<str>,
+    origem_final: Option<str>,
+    notice: Option<NoticeSpec>,
+    hook: (u32) -> (),
+) -> FinishResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if request_id.len() == 0u64 { fail StoreError.InvalidInput }
+    let tem_df: bool = decisao_final is .Some(_)
+    let tem_of: bool = origem_final is .Some(_)
+    if tem_df != tem_of { fail StoreError.InvalidInput }
+    match decisao_final {
+        .Some(v) => if v.len() == 0u64 { fail StoreError.InvalidInput },
+        .None => (),
+    }
+    match origem_final {
+        .Some(o) => if !origem_formato_ok(o) { fail StoreError.InvalidInput },
+        .None => (),
+    }
+    let est: str = desfecho_str(outcome)
+    match notice {
+        .Some(n) => {
+            if n.fact_id.len() == 0u64 || n.fact_type.len() == 0u64 { fail StoreError.InvalidInput }
+            if !stream_cursor_validos(n.stream, n.cursor) || !payloads_validos(n.payloads) { fail StoreError.InvalidInput }
+            let cans: Vec<str> = Vec.with_capacity(n.payloads.len())
+            let k = 0u64
+            while k < n.payloads.len() { cans.push(n.payloads[k].canal.clone()); k += 1u64 }
+            exigir_canais(mut st, cans)?
+        },
+        .None => (),
+    }
+    let origem_arg: Option<str> = origem_final
+    com_tx(mut st, hook, { mut db: bsqlite.Database =>
+        let r: Result<FinishResult, bsqlite.Error> = try {
+            let p0: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(request_id)]
+            let q: bsqlite.RowSet = db.query_params("SELECT estado, canal_vencedor, decisao, command_id FROM requests WHERE id = ?", p0.view_of())?
+            if q.len() == 0u64 {
+                Result<FinishResult, bsqlite.Error>.Ok(FinishResult.NotFound)
+            } else {
+                let estado_atual: str = cel_str(q, 0u64, 0u64)
+                if estado_atual != "aberto" && estado_atual != "reivindicado" {
+                    Result<FinishResult, bsqlite.Error>.Ok(FinishResult.AlreadyFinished)
+                } else {
+                    let venc: Option<str> = opcional_str(q, 0u64, 1u64)
+                    let dec: Option<str> = opcional_str(q, 0u64, 2u64)
+                    let valido = true
+                    let df: Option<str> = match decisao_final { .Some(v) => Option<str>.Some(v.clone()), .None => Option<str>.None }
+                    let of: Option<str> = match origem_arg { .Some(v) => Option<str>.Some(v.clone()), .None => Option<str>.None }
+                    match outcome {
+                        .Confirmed => {
+                            match venc {
+                                .None => { valido = false },
+                                .Some(wc) => {
+                                    if !tem_df {
+                                        match dec {
+                                            .Some(d) => df = Option<str>.Some(d),
+                                            .None => { valido = false },
+                                        }
+                                        of = Option<str>.Some(wc)
+                                    }
+                                },
+                            }
+                        },
+                        .AlreadyDecided => {
+                            if !tem_df {
+                                match venc {
+                                    .Some(wc) => {
+                                        match dec {
+                                            .Some(d) => df = Option<str>.Some(d),
+                                            .None => { valido = false },
+                                        }
+                                        of = Option<str>.Some(wc)
+                                    },
+                                    .None => { valido = false },
+                                }
+                            }
+                        },
+                        _ => (),
+                    }
+                    match of {
+                        .Some(o) => {
+                            if o != "external" {
+                                let po: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(o)]
+                                let qo: bsqlite.RowSet = db.query_params("SELECT count(*) FROM channels WHERE canal=?", po.view_of())?
+                                if cel_i64(qo, 0u64, 0u64) == 0i64 { valido = false }
+                            }
+                        },
+                        .None => (),
+                    }
+                    if !valido {
+                        Result<FinishResult, bsqlite.Error>.Ok(FinishResult.Invalid)
+                    } else {
+                        let p1: Vec<bsqlite.OwnedVal> = [
+                            bsqlite.OwnedVal.text(est),
+                            bsqlite.OwnedVal.Int(now),
+                            texto_ou_null(df),
+                            texto_ou_null(of),
+                            bsqlite.OwnedVal.text(request_id),
+                        ]
+                        let ch: i64 = db.exec_params("UPDATE requests SET estado=?, encerrado_em=?, decisao_final=?, origem_final=? WHERE id=? AND estado IN ('aberto','reivindicado')", p1.view_of())?
+                        if ch != 1i64 { fail bsqlite.Error.Corrupt }
+                        match notice {
+                            .Some(n) => {
+                                let _ = inserir_fato_se_novo(mut db, n.fact_id, n.fact_type, n.payloads, n.stream, n.cursor, now)?
+                            },
+                            .None => (),
+                        }
+                        Result<FinishResult, bsqlite.Error>.Ok(FinishResult.Finished)
+                    }
+                }
+            }
+        } catch { e => Result<FinishResult, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+pub fn open_requests(mut st: Store) -> Vec<OpenRequest> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<Vec<OpenRequest>, bsqlite.Error> = try {
+            let rs: bsqlite.RowSet = db.query("SELECT id, thread, expira_em FROM requests WHERE estado='aberto' ORDER BY criado_em, id")?
+            let out: Vec<OpenRequest> = Vec.with_capacity(rs.len())
+            let i = 0u64
+            while i < rs.len() {
+                out.push(OpenRequest { id: cel_str(rs, i, 0u64), thread: cel_str(rs, i, 1u64), expira_em: cel_i64(rs, i, 2u64) })
+                i += 1u64
+            }
+            Result<Vec<OpenRequest>, bsqlite.Error>.Ok(move out)
+        } catch { e => Result<Vec<OpenRequest>, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+pub fn request_info(mut st: Store, request_id: str) -> Option<RequestInfo> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if request_id.len() == 0u64 { return Option.None }
+    com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<Option<RequestInfo>, bsqlite.Error> = try {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(request_id)]
+            let rs: bsqlite.RowSet = db.query_params("SELECT id, thread, estado, canal_vencedor, decisao, command_id, decisao_final, origem_final, decidido_em FROM requests WHERE id=?", p.view_of())?
+            if rs.len() == 0u64 {
+                Result<Option<RequestInfo>, bsqlite.Error>.Ok(Option.None)
+            } else {
+                let di: Option<i64> = if cel_null(rs, 0u64, 8u64) { Option.None } else { Option.Some(cel_i64(rs, 0u64, 8u64)) }
+                Result<Option<RequestInfo>, bsqlite.Error>.Ok(Option.Some(RequestInfo {
+                    id: cel_str(rs, 0u64, 0u64),
+                    thread: cel_str(rs, 0u64, 1u64),
+                    estado: cel_str(rs, 0u64, 2u64),
+                    canal_vencedor: opcional_str(rs, 0u64, 3u64),
+                    decisao: opcional_str(rs, 0u64, 4u64),
+                    command_id: opcional_str(rs, 0u64, 5u64),
+                    decisao_final: opcional_str(rs, 0u64, 6u64),
+                    origem_final: opcional_str(rs, 0u64, 7u64),
+                    decidido_em: di,
+                }))
+            }
+        } catch { e => Result<Option<RequestInfo>, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+pub fn unfinished_requests(mut st: Store) -> Vec<UnfinishedRequest> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<Vec<UnfinishedRequest>, bsqlite.Error> = try {
+            let rs: bsqlite.RowSet = db.query("SELECT id, thread, canal_vencedor, decisao, command_id, decidido_em FROM requests WHERE estado='reivindicado' ORDER BY decidido_em, id")?
+            let out: Vec<UnfinishedRequest> = Vec.with_capacity(rs.len())
+            let i = 0u64
+            while i < rs.len() {
+                out.push(UnfinishedRequest {
+                    id: cel_str(rs, i, 0u64),
+                    thread: cel_str(rs, i, 1u64),
+                    canal: cel_str(rs, i, 2u64),
+                    decisao: cel_str(rs, i, 3u64),
+                    command_id: cel_str(rs, i, 4u64),
+                    decidido_em: cel_i64(rs, i, 5u64),
+                })
+                i += 1u64
+            }
+            Result<Vec<UnfinishedRequest>, bsqlite.Error>.Ok(move out)
+        } catch { e => Result<Vec<UnfinishedRequest>, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+// ---------------------------------------------------------------------------
+// filas por canal
+// ---------------------------------------------------------------------------
+
+pub fn next_delivery(mut st: Store, channel: str, now: i64) -> DeliveryResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !canal_formato_ok(channel) { fail StoreError.InvalidInput }
+    com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<DeliveryResult, bsqlite.Error> = try {
+            let pc: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(channel)]
+            let qc: bsqlite.RowSet = db.query_params("SELECT ativo, pausado FROM channels WHERE canal = ?", pc.view_of())?
+            if qc.len() == 0u64 {
+                Result<DeliveryResult, bsqlite.Error>.Ok(DeliveryResult.UnknownChannel)
+            } else if cel_i64(qc, 0u64, 0u64) == 0i64 {
+                Result<DeliveryResult, bsqlite.Error>.Ok(DeliveryResult.Inactive)
+            } else if cel_i64(qc, 0u64, 1u64) != 0i64 {
+                Result<DeliveryResult, bsqlite.Error>.Ok(DeliveryResult.Paused)
+            } else {
+                let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.Int(now)]
+                let qo: bsqlite.RowSet = db.query_params("SELECT fato_id, payload, tentativas FROM outbox WHERE canal = ? AND estado='pendente' AND proxima_tentativa <= ? ORDER BY id LIMIT 1", p.view_of())?
+                if qo.len() == 0u64 {
+                    Result<DeliveryResult, bsqlite.Error>.Ok(DeliveryResult.Empty)
+                } else {
+                    Result<DeliveryResult, bsqlite.Error>.Ok(DeliveryResult.Item {
+                        fact_id: cel_str(qo, 0u64, 0u64),
+                        payload: cel_str(qo, 0u64, 1u64),
+                        attempts: cel_i64(qo, 0u64, 2u64),
+                    })
+                }
+            }
+        } catch { e => Result<DeliveryResult, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+pub fn next_delivery_fifo(mut st: Store, channel: str, now: i64) -> FifoDelivery needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !canal_formato_ok(channel) { fail StoreError.InvalidInput }
+    com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<FifoDelivery, bsqlite.Error> = try {
+            let pc: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(channel)]
+            let qc: bsqlite.RowSet = db.query_params("SELECT ativo, pausado FROM channels WHERE canal = ?", pc.view_of())?
+            if qc.len() == 0u64 {
+                Result<FifoDelivery, bsqlite.Error>.Ok(FifoDelivery.UnknownChannel)
+            } else if cel_i64(qc, 0u64, 0u64) == 0i64 {
+                Result<FifoDelivery, bsqlite.Error>.Ok(FifoDelivery.Inactive)
+            } else if cel_i64(qc, 0u64, 1u64) != 0i64 {
+                Result<FifoDelivery, bsqlite.Error>.Ok(FifoDelivery.Paused)
+            } else {
+                let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(channel)]
+                let qo: bsqlite.RowSet = db.query_params("SELECT fato_id, payload, tentativas, proxima_tentativa FROM outbox WHERE canal = ? AND estado='pendente' ORDER BY id LIMIT 1", p.view_of())?
+                if qo.len() == 0u64 {
+                    Result<FifoDelivery, bsqlite.Error>.Ok(FifoDelivery.Empty)
+                } else {
+                    let due: i64 = cel_i64(qo, 0u64, 3u64)
+                    if due > now {
+                        Result<FifoDelivery, bsqlite.Error>.Ok(FifoDelivery.Waiting { due_ms: due })
+                    } else {
+                        Result<FifoDelivery, bsqlite.Error>.Ok(FifoDelivery.Item {
+                            fact_id: cel_str(qo, 0u64, 0u64),
+                            payload: cel_str(qo, 0u64, 1u64),
+                            attempts: cel_i64(qo, 0u64, 2u64),
+                        })
+                    }
+                }
+            }
+        } catch { e => Result<FifoDelivery, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+pub fn mark_delivered(mut st: Store, channel: str, fact_id: str, now: i64) -> MarkResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    mark_delivered_with_hook(mut st, channel, fact_id, now, { _p: u32 => () })?
+}
+
+priv fn mark_delivered_with_hook(
+    mut st: Store, channel: str, fact_id: str, now: i64, hook: (u32) -> (),
+) -> MarkResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !canal_formato_ok(channel) || fact_id.len() == 0u64 { fail StoreError.InvalidInput }
+    com_tx(mut st, hook, { mut db: bsqlite.Database =>
+        let r: Result<MarkResult, bsqlite.Error> = try {
+            let p0: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.text(fact_id)]
+            let q: bsqlite.RowSet = db.query_params("SELECT estado FROM outbox WHERE canal = ? AND fato_id = ?", p0.view_of())?
+            if q.len() == 0u64 {
+                Result<MarkResult, bsqlite.Error>.Ok(MarkResult.NotFound)
+            } else if cel_str(q, 0u64, 0u64) == "entregue" {
+                Result<MarkResult, bsqlite.Error>.Ok(MarkResult.AlreadyDelivered)
+            } else {
+                let p1: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.text(fact_id)]
+                let ch: i64 = db.exec_params("UPDATE outbox SET estado='entregue', entregue_em=?, tentativas=tentativas+1, payload='' WHERE canal=? AND fato_id=? AND estado='pendente'", p1.view_of())?
+                if ch != 1i64 { fail bsqlite.Error.Corrupt }
+                Result<MarkResult, bsqlite.Error>.Ok(MarkResult.Marked)
+            }
+        } catch { e => Result<MarkResult, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+pub fn mark_failed(mut st: Store, channel: str, fact_id: str, next_attempt: i64) -> MarkResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    mark_failed_with_hook(mut st, channel, fact_id, next_attempt, { _p: u32 => () })?
+}
+
+priv fn mark_failed_with_hook(
+    mut st: Store, channel: str, fact_id: str, next_attempt: i64, hook: (u32) -> (),
+) -> MarkResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !canal_formato_ok(channel) || fact_id.len() == 0u64 || next_attempt < 0i64 { fail StoreError.InvalidInput }
+    com_tx(mut st, hook, { mut db: bsqlite.Database =>
+        let r: Result<MarkResult, bsqlite.Error> = try {
+            let p0: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.text(fact_id)]
+            let q: bsqlite.RowSet = db.query_params("SELECT estado FROM outbox WHERE canal = ? AND fato_id = ?", p0.view_of())?
+            if q.len() == 0u64 {
+                Result<MarkResult, bsqlite.Error>.Ok(MarkResult.NotFound)
+            } else if cel_str(q, 0u64, 0u64) == "entregue" {
+                Result<MarkResult, bsqlite.Error>.Ok(MarkResult.AlreadyDelivered)
+            } else {
+                let p1: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(next_attempt), bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.text(fact_id)]
+                let ch: i64 = db.exec_params("UPDATE outbox SET tentativas=tentativas+1, proxima_tentativa=? WHERE canal=? AND fato_id=? AND estado='pendente'", p1.view_of())?
+                if ch != 1i64 { fail bsqlite.Error.Corrupt }
+                Result<MarkResult, bsqlite.Error>.Ok(MarkResult.Marked)
+            }
+        } catch { e => Result<MarkResult, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+pub fn pause_channel(mut st: Store, channel: str, now: i64) -> () needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !canal_formato_ok(channel) { fail StoreError.InvalidInput }
+    let cans: Vec<str> = [channel.clone()]
+    exigir_canais(mut st, cans)?
+    com_tx(mut st, { _p: u32 => () }, { mut db: bsqlite.Database =>
+        let r: Result<(), bsqlite.Error> = try {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(channel)]
+            let _ = db.exec_params("UPDATE channels SET pausado=1, pausado_em=? WHERE canal=?", p.view_of())?
+            Result<(), bsqlite.Error>.Ok(())
+        } catch { e => Result<(), bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+pub fn resume_channel(mut st: Store, channel: str, now: i64) -> () needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let _ = now
+    if !canal_formato_ok(channel) { fail StoreError.InvalidInput }
+    let cans: Vec<str> = [channel.clone()]
+    exigir_canais(mut st, cans)?
+    com_tx(mut st, { _p: u32 => () }, { mut db: bsqlite.Database =>
+        let r: Result<(), bsqlite.Error> = try {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(channel)]
+            let _ = db.exec_params("UPDATE channels SET pausado=0, pausado_em=NULL WHERE canal=?", p.view_of())?
+            Result<(), bsqlite.Error>.Ok(())
+        } catch { e => Result<(), bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+pub fn channel_paused(mut st: Store, channel: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !canal_formato_ok(channel) { fail StoreError.InvalidInput }
+    let cans: Vec<str> = [channel.clone()]
+    exigir_canais(mut st, cans)?
+    com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<bool, bsqlite.Error> = try {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(channel)]
+            let q: bsqlite.RowSet = db.query_params("SELECT pausado FROM channels WHERE canal = ?", p.view_of())?
+            Result<bool, bsqlite.Error>.Ok(q.len() > 0u64 && cel_i64(q, 0u64, 0u64) != 0i64)
+        } catch { e => Result<bool, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+// ---------------------------------------------------------------------------
+// canais configuráveis
+// ---------------------------------------------------------------------------
+
+pub fn sync_channels(mut st: Store, channels: Vec<str>) -> SyncChannelsResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    sync_channels_with_hook(mut st, channels, { _p: u32 => () })?
+}
+
+priv fn sync_channels_with_hook(mut st: Store, channels: Vec<str>, hook: (u32) -> ()) -> SyncChannelsResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let i = 0u64
+    while i < channels.len() {
+        if !canal_formato_ok(channels[i]) { fail StoreError.InvalidInput }
+        let j = i + 1u64
+        while j < channels.len() {
+            if channels[j] == channels[i] { fail StoreError.InvalidInput }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    com_tx(mut st, hook, { mut db: bsqlite.Database =>
+        let r: Result<SyncChannelsResult, bsqlite.Error> = try {
+            let novos: i64 = 0i64
+            let ativados: i64 = 0i64
+            let desativados: i64 = 0i64
+            let qall: bsqlite.RowSet = db.query("SELECT canal FROM channels")?
+            let existentes: Vec<str> = Vec.with_capacity(qall.len())
+            let ei = 0u64
+            while ei < qall.len() {
+                existentes.push(cel_str(qall, ei, 0u64))
+                ei += 1u64
+            }
+            let ai = 0u64
+            while ai < existentes.len() {
+                let c: str = existentes[ai].clone()
+                if !contem(channels, c) {
+                    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(c)]
+                    let ch: i64 = db.exec_params("UPDATE channels SET ativo=0 WHERE canal=? AND ativo <> 0", p.view_of())?
+                    if ch == 1i64 { desativados += 1i64 }
+                }
+                ai += 1u64
+            }
+            let li = 0u64
+            while li < channels.len() {
+                let c: str = channels[li].clone()
+                let p0: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(c)]
+                let q: bsqlite.RowSet = db.query_params("SELECT count(*) FROM channels WHERE canal=?", p0.view_of())?
+                if cel_i64(q, 0u64, 0u64) == 0i64 {
+                    let p1: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(c)]
+                    let _ = db.exec_params("INSERT INTO channels(canal, ativo, pausado, pausado_em) VALUES(?, 1, 0, NULL)", p1.view_of())?
+                    novos += 1i64
+                } else {
+                    let p1: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(c)]
+                    let ch: i64 = db.exec_params("UPDATE channels SET ativo=1 WHERE canal=? AND ativo <> 1", p1.view_of())?
+                    if ch == 1i64 { ativados += 1i64 }
+                }
+                li += 1u64
+            }
+            Result<SyncChannelsResult, bsqlite.Error>.Ok(SyncChannelsResult { novos: novos, ativados: ativados, desativados: desativados })
+        } catch { e => Result<SyncChannelsResult, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+// ---------------------------------------------------------------------------
+// refs
+// ---------------------------------------------------------------------------
+
+pub fn put_ref(mut st: Store, channel: str, request_id: str, code: str, valid_until: i64) -> RefPutResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !canal_formato_ok(channel) || request_id.len() == 0u64 || code.len() == 0u64 || valid_until < 0i64 { fail StoreError.InvalidInput }
+    let h: str = hash_hex(code)
+    com_tx(mut st, { _p: u32 => () }, { mut db: bsqlite.Database =>
+        let r: Result<RefPutResult, bsqlite.Error> = try {
+            let atv: i64 = ativo_no_db(mut db, channel)?
+            if atv < 0i64 {
+                Result<RefPutResult, bsqlite.Error>.Ok(RefPutResult.UnknownChannel)
+            } else if atv == 0i64 {
+                Result<RefPutResult, bsqlite.Error>.Ok(RefPutResult.ChannelInactive)
+            } else {
+            let p0: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(request_id)]
+            let q: bsqlite.RowSet = db.query_params("SELECT count(*) FROM requests WHERE id = ?", p0.view_of())?
+            if cel_i64(q, 0u64, 0u64) == 0i64 {
+                Result<RefPutResult, bsqlite.Error>.Ok(RefPutResult.RequestNotFound)
+            } else {
+                let p1: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.text(h)]
+                let qe: bsqlite.RowSet = db.query_params("SELECT count(*) FROM refs WHERE canal=? AND hash=?", p1.view_of())?
+                if cel_i64(qe, 0u64, 0u64) > 0i64 {
+                    Result<RefPutResult, bsqlite.Error>.Ok(RefPutResult.Collision)
+                } else {
+                    let p2: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.text(h), bsqlite.OwnedVal.text(request_id), bsqlite.OwnedVal.Int(valid_until)]
+                    let _ = db.exec_params("INSERT INTO refs(canal, hash, pedido_id, valida_ate, usado_em) VALUES(?, ?, ?, ?, NULL)", p2.view_of())?
+                    Result<RefPutResult, bsqlite.Error>.Ok(RefPutResult.Stored)
+                }
+            }
+            }
+        } catch { e => Result<RefPutResult, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+pub fn lookup_ref(mut st: Store, channel: str, code: str, now: i64) -> RefLookupResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !canal_formato_ok(channel) || code.len() == 0u64 { fail StoreError.InvalidInput }
+    let h: str = hash_hex(code)
+    com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<RefLookupResult, bsqlite.Error> = try {
+            let p0: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.text(h)]
+            let q: bsqlite.RowSet = db.query_params("SELECT pedido_id, valida_ate, usado_em FROM refs WHERE canal = ? AND hash = ?", p0.view_of())?
+            if q.len() == 0u64 {
+                Result<RefLookupResult, bsqlite.Error>.Ok(RefLookupResult.NotFound)
+            } else if !cel_null(q, 0u64, 2u64) {
+                Result<RefLookupResult, bsqlite.Error>.Ok(RefLookupResult.Used)
+            } else {
+                let ate: i64 = cel_i64(q, 0u64, 1u64)
+                if now >= ate {
+                    Result<RefLookupResult, bsqlite.Error>.Ok(RefLookupResult.Expired)
+                } else {
+                    Result<RefLookupResult, bsqlite.Error>.Ok(RefLookupResult.Found { request_id: cel_str(q, 0u64, 0u64) })
+                }
+            }
+        } catch { e => Result<RefLookupResult, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+// ---------------------------------------------------------------------------
+// tokens e manutenção
+// ---------------------------------------------------------------------------
+
+pub fn put_token(
+    mut st: Store, name: str, value: str, scope: str, emitido_em: i64,
+    expires_at: i64, session_id: str, issuer: str, now: i64,
+) -> TokenPutResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    put_token_with_hook(mut st, name, value, scope, emitido_em, expires_at, session_id, issuer, now, { _p: u32 => () }, false)?
+}
+
+priv fn put_token_with_hook(
+    mut st: Store, name: str, value: str, scope: str, emitido_em: i64,
+    expires_at: i64, session_id: str, issuer: str, now: i64,
+    hook: (u32) -> (), falhar_manutencao: bool,
+) -> TokenPutResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if name.len() == 0u64 || value.len() == 0u64 || emitido_em < 0i64 || expires_at < 0i64 || issuer.len() == 0u64 { fail StoreError.InvalidInput }
+    let trocado: bool = com_tx(mut st, hook, { mut db: bsqlite.Database =>
+        let r: Result<bool, bsqlite.Error> = try {
+            let p0: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(name)]
+            let q: bsqlite.RowSet = db.query_params("SELECT count(*) FROM tokens WHERE nome = ?", p0.view_of())?
+            let existia: bool = cel_i64(q, 0u64, 0u64) > 0i64
+            if existia {
+                let p1: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(value), bsqlite.OwnedVal.text(scope), bsqlite.OwnedVal.Int(emitido_em),
+                    bsqlite.OwnedVal.Int(expires_at), bsqlite.OwnedVal.text(session_id),
+                    bsqlite.OwnedVal.text(issuer), bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(name),
+                ]
+                let ch: i64 = db.exec_params("UPDATE tokens SET valor=?, escopo=?, emitido_em=?, expira_em=?, sessao_id=?, issuer=?, atualizado_em=? WHERE nome=?", p1.view_of())?
+                if ch != 1i64 { fail bsqlite.Error.Corrupt }
+                let _ = db.exec("INSERT OR IGNORE INTO manutencao(nome) VALUES('tokens')")?
+            } else {
+                let p1: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.text(value), bsqlite.OwnedVal.text(scope),
+                    bsqlite.OwnedVal.Int(emitido_em), bsqlite.OwnedVal.Int(expires_at),
+                    bsqlite.OwnedVal.text(session_id), bsqlite.OwnedVal.text(issuer),
+                    bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(now),
+                ]
+                let _ = db.exec_params("INSERT INTO tokens(nome, valor, escopo, emitido_em, expira_em, sessao_id, issuer, criado_em, atualizado_em) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)", p1.view_of())?
+            }
+            Result<bool, bsqlite.Error>.Ok(existia)
+        } catch { e => Result<bool, bsqlite.Error>.Err(e) }
+        r
+    })?
+    if !trocado {
+        return TokenPutResult { trocado: false, limpeza_pendente: false }
+    }
+    if falhar_manutencao {
+        return TokenPutResult { trocado: true, limpeza_pendente: true }
+    }
+    let mr: Result<(), StoreError> = try { concluir_manutencao(mut st)?; Result<(), StoreError>.Ok(()) } catch { e => Result<(), StoreError>.Err(e) }
+    match mr {
+        .Ok(_) => TokenPutResult { trocado: true, limpeza_pendente: false },
+        .Err(_) => TokenPutResult { trocado: true, limpeza_pendente: true },
+    }
+}
+
+pub fn get_token(mut st: Store, name: str, now: i64) -> TokenResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if name.len() == 0u64 { fail StoreError.InvalidInput }
+    com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<TokenResult, bsqlite.Error> = try {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(name)]
+            let q: bsqlite.RowSet = db.query_params("SELECT valor, escopo, emitido_em, expira_em, sessao_id, issuer FROM tokens WHERE nome = ?", p.view_of())?
+            if q.len() == 0u64 {
+                Result<TokenResult, bsqlite.Error>.Ok(TokenResult.Missing)
+            } else {
+                let exp: i64 = cel_i64(q, 0u64, 3u64)
+                if exp != 0i64 && now >= exp {
+                    Result<TokenResult, bsqlite.Error>.Ok(TokenResult.Expired { session_id: cel_str(q, 0u64, 4u64) })
+                } else {
+                    Result<TokenResult, bsqlite.Error>.Ok(TokenResult.Found {
+                        value: cel_str(q, 0u64, 0u64),
+                        scope: cel_str(q, 0u64, 1u64),
+                        emitido_em: cel_i64(q, 0u64, 2u64),
+                        expires_at: exp,
+                        session_id: cel_str(q, 0u64, 4u64),
+                        issuer: cel_str(q, 0u64, 5u64),
+                    })
+                }
+            }
+        } catch { e => Result<TokenResult, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+pub fn delete_token(mut st: Store, name: str) -> TokenDeleteResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    delete_token_with_hook(mut st, name, { _p: u32 => () }, false)?
+}
+
+priv fn delete_token_with_hook(
+    mut st: Store, name: str, hook: (u32) -> (), falhar_manutencao: bool,
+) -> TokenDeleteResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if name.len() == 0u64 { fail StoreError.InvalidInput }
+    let existia: bool = com_tx(mut st, hook, { mut db: bsqlite.Database =>
+        let r: Result<bool, bsqlite.Error> = try {
+            let p0: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(name)]
+            let q: bsqlite.RowSet = db.query_params("SELECT count(*) FROM tokens WHERE nome = ?", p0.view_of())?
+            let ex: bool = cel_i64(q, 0u64, 0u64) > 0i64
+            if ex {
+                let p1: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(name)]
+                let _ = db.exec_params("DELETE FROM tokens WHERE nome=?", p1.view_of())?
+                let _ = db.exec("INSERT OR IGNORE INTO manutencao(nome) VALUES('tokens')")?
+            }
+            Result<bool, bsqlite.Error>.Ok(ex)
+        } catch { e => Result<bool, bsqlite.Error>.Err(e) }
+        r
+    })?
+    if !existia {
+        return TokenDeleteResult { apagado: false, limpeza_pendente: false }
+    }
+    if falhar_manutencao {
+        return TokenDeleteResult { apagado: true, limpeza_pendente: true }
+    }
+    let mr: Result<(), StoreError> = try { concluir_manutencao(mut st)?; Result<(), StoreError>.Ok(()) } catch { e => Result<(), StoreError>.Err(e) }
+    match mr {
+        .Ok(_) => TokenDeleteResult { apagado: true, limpeza_pendente: false },
+        .Err(_) => TokenDeleteResult { apagado: true, limpeza_pendente: true },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// limpeza de 30 dias. Fatos `bridge.*` (linha de base e episodios de alerta) sao
+// estado da ponte, nao historico: nunca saem.
+// ---------------------------------------------------------------------------
+
+pub fn cleanup(mut st: Store, now: i64) -> CleanupResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    cleanup_with_hook(mut st, now, { _p: u32 => () })?
+}
+
+// ---------------------------------------------------------------------------
+// leitura paginada para relatorios (só leitura, sem SQL fora do store)
+// ---------------------------------------------------------------------------
+
+pub fn totals(mut st: Store) -> Totals needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<Totals, bsqlite.Error> = try {
+            let qf: bsqlite.RowSet = db.query("SELECT count(*) FROM facts")?
+            let qo: bsqlite.RowSet = db.query("SELECT count(*) FROM outbox WHERE estado='pendente'")?
+            Result<Totals, bsqlite.Error>.Ok(Totals { facts: cel_i64(qf, 0u64, 0u64), queued: cel_i64(qo, 0u64, 0u64) })
+        } catch { e => Result<Totals, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+pub fn list_facts_since(mut st: Store, since_ms: i64, after_rowid: i64, limit: u64) -> FactPage needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if since_ms < 0i64 || after_rowid < 0i64 || limit == 0u64 || limit > 1000u64 { fail StoreError.InvalidInput }
+    com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<FactPage, bsqlite.Error> = try {
+            let p: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(since_ms),
+                bsqlite.OwnedVal.Int(after_rowid),
+                bsqlite.OwnedVal.Int(limit.to_i64()),
+            ]
+            let q: bsqlite.RowSet = db.query_params("SELECT rowid, id, tipo, criado_em FROM facts WHERE criado_em >= ? AND rowid > ? ORDER BY rowid LIMIT ?", p.view_of())?
+            let itens: Vec<FactListing> = Vec.with_capacity(q.len())
+            let last_rowid: i64 = after_rowid
+            let i: u64 = 0u64
+            while i < q.len() {
+                let rid: i64 = cel_i64(q, i, 0u64)
+                let fid: str = cel_str(q, i, 1u64)
+                let tipo: str = cel_str(q, i, 2u64)
+                let criado: i64 = cel_i64(q, i, 3u64)
+                let pf: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(fid.clone())]
+                let qo: bsqlite.RowSet = db.query_params("SELECT canal, estado, payload FROM outbox WHERE fato_id = ? ORDER BY canal", pf.view_of())?
+                let canais: Vec<str> = Vec.new()
+                let payload: Option<str> = Option.None
+                let j: u64 = 0u64
+                while j < qo.len() {
+                    let canal: str = cel_str(qo, j, 0u64)
+                    let estado: str = cel_str(qo, j, 1u64)
+                    let pl: str = cel_str(qo, j, 2u64)
+                    if estado == "pendente" { canais.push(canal) }
+                    match payload.clone() {
+                        .None => if pl.len() > 0u64 { payload = Option.Some(pl) },
+                        .Some(_) => (),
+                    }
+                    j += 1u64
+                }
+                itens.push(FactListing { id: fid, tipo: tipo, criado_em: criado, payload: payload, canais: canais })
+                last_rowid = rid
+                i += 1u64
+            }
+            let proximo: Option<i64> = if itens.len() == limit { Option.Some(last_rowid) } else { Option.None }
+            Result<FactPage, bsqlite.Error>.Ok(FactPage { itens: itens, proximo: proximo })
+        } catch { e => Result<FactPage, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+priv fn cleanup_with_hook(mut st: Store, now: i64, hook: (u32) -> ()) -> CleanupResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let corte: i64 = now - DIAS_30_MS
+    com_tx(mut st, hook, { mut db: bsqlite.Database =>
+        let r: Result<CleanupResult, bsqlite.Error> = try {
+            let p1: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(corte)]
+            let n_avisos: i64 = db.exec_params("DELETE FROM outbox WHERE estado='entregue' AND entregue_em IS NOT NULL AND entregue_em < ?", p1.view_of())?
+            let p2: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(corte)]
+            let n_fatos: i64 = db.exec_params("DELETE FROM facts WHERE criado_em < ? AND substr(id,1,7) <> 'bridge.' AND id NOT IN (SELECT fato_id FROM outbox) AND id NOT IN (SELECT fato_id FROM requests WHERE fato_id IS NOT NULL)", p2.view_of())?
+            let p3: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(corte)]
+            let _ = db.exec_params("DELETE FROM refs WHERE pedido_id IN (SELECT id FROM requests WHERE estado IN ('confirmado','ja_decidido','expirado','cancelado','falhou') AND encerrado_em IS NOT NULL AND encerrado_em < ?)", p3.view_of())?
+            let p4: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(corte)]
+            let _ = db.exec_params("DELETE FROM answers WHERE pedido_id IN (SELECT id FROM requests WHERE estado IN ('confirmado','ja_decidido','expirado','cancelado','falhou') AND encerrado_em IS NOT NULL AND encerrado_em < ?)", p4.view_of())?
+            let p5: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(corte)]
+            let n_ped: i64 = db.exec_params("DELETE FROM requests WHERE estado IN ('confirmado','ja_decidido','expirado','cancelado','falhou') AND encerrado_em IS NOT NULL AND encerrado_em < ?", p5.view_of())?
+            Result<CleanupResult, bsqlite.Error>.Ok(CleanupResult { facts: n_fatos, notices: n_avisos, requests: n_ped })
+        } catch { e => Result<CleanupResult, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+// ---------------------------------------------------------------------------
+// inbox HTTP (cursor/ancora persistidos), refs validados e TOTP (uso unico/bloqueio)
+// ---------------------------------------------------------------------------
+
+// ref curto e estavel por pedido/canal: r_ + 8 hex de sha256("ref:<canal>:<pedido>").
+pub fn ref_for(channel: str, request_id: str) -> str {
+    let s: str = "ref:${channel}:${request_id}"
+    let h: str = hash_hex(s)
+    let r: str = "r_"
+    r.push(h[0u64..8u64].clone())
+    r
+}
+
+pub fn lookup_ref_info(mut st: Store, channel: str, code: str, now: i64) -> RefLookupInfo needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !canal_formato_ok(channel) || code.len() == 0u64 { fail StoreError.InvalidInput }
+    let h: str = hash_hex(code)
+    com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<RefLookupInfo, bsqlite.Error> = try {
+            let p0: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.text(h)]
+            let q: bsqlite.RowSet = db.query_params("SELECT pedido_id, valida_ate, usado_em FROM refs WHERE canal = ? AND hash = ?", p0.view_of())?
+            if q.len() == 0u64 {
+                Result<RefLookupInfo, bsqlite.Error>.Ok(RefLookupInfo.NotFound)
+            } else {
+                let ped: str = cel_str(q, 0u64, 0u64)
+                if !cel_null(q, 0u64, 2u64) {
+                    Result<RefLookupInfo, bsqlite.Error>.Ok(RefLookupInfo.Used { request_id: ped })
+                } else {
+                    let ate: i64 = cel_i64(q, 0u64, 1u64)
+                    if now >= ate {
+                        Result<RefLookupInfo, bsqlite.Error>.Ok(RefLookupInfo.Expired { request_id: ped })
+                    } else {
+                        Result<RefLookupInfo, bsqlite.Error>.Ok(RefLookupInfo.Found { request_id: ped })
+                    }
+                }
+            }
+        } catch { e => Result<RefLookupInfo, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+// Proximo resultado de resposta ja registrada (identidade do answer_id): duplicata
+// devolve o mesmo desfecho sem tocar em TOTP/ref.
+pub fn lookup_duplicate_answer(mut st: Store, channel: str, answer_id: str) -> Option<ClaimResult> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !canal_formato_ok(channel) || answer_id.len() == 0u64 { fail StoreError.InvalidInput }
+    com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<Option<ClaimResult>, bsqlite.Error> = duplicado_se_existe(mut db, channel, answer_id)
+        r
+    })?
+}
+
+// Estado do inbox por canal. None = nunca inicializado (primeira leitura comeca do fim).
+pub fn inbox_get(mut st: Store, canal: str) -> Option<InboxState> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !canal_formato_ok(canal) { fail StoreError.InvalidInput }
+    let cans: Vec<str> = [canal.clone()]
+    exigir_canais(mut st, cans)?
+    com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<Option<InboxState>, bsqlite.Error> = try {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(canal)]
+            let q: bsqlite.RowSet = db.query_params("SELECT curso, ultimo_indice, ancora, atualizado_em FROM inbox_state WHERE canal=?", p.view_of())?
+            if q.len() == 0u64 {
+                Result<Option<InboxState>, bsqlite.Error>.Ok(Option.None)
+            } else {
+                Result<Option<InboxState>, bsqlite.Error>.Ok(Option.Some(InboxState {
+                    curso: cel_i64(q, 0u64, 0u64),
+                    ultimo_indice: cel_i64(q, 0u64, 1u64),
+                    ancora: cel_str(q, 0u64, 2u64),
+                    atualizado_em: cel_i64(q, 0u64, 3u64),
+                }))
+            }
+        } catch { e => Result<Option<InboxState>, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+fn ancora_valida(s: str) -> bool {
+    if s.len == 0u64 || s.len > 256u64 { return false }
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] < 32u8 || b[i] == 127u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn inbox_set(mut st: Store, canal: str, curso: i64, ultimo_indice: i64, ancora: str, now: i64) -> () needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !canal_formato_ok(canal) || curso < 0i64 || ultimo_indice < -1i64 || ultimo_indice >= curso || now < 0i64 { fail StoreError.InvalidInput }
+    if ultimo_indice < 0i64 {
+        if ancora.len() != 0u64 { fail StoreError.InvalidInput }
+    } else {
+        if !ancora_valida(ancora.clone()) { fail StoreError.InvalidInput }
+    }
+    let cans: Vec<str> = [canal.clone()]
+    exigir_canais(mut st, cans)?
+    com_tx(mut st, { _p: u32 => () }, { mut db: bsqlite.Database =>
+        let r: Result<(), bsqlite.Error> = try {
+            let p: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(canal),
+                bsqlite.OwnedVal.Int(curso),
+                bsqlite.OwnedVal.Int(ultimo_indice),
+                bsqlite.OwnedVal.text(ancora),
+                bsqlite.OwnedVal.Int(now),
+            ]
+            let _ = db.exec_params("INSERT OR REPLACE INTO inbox_state(canal, curso, ultimo_indice, ancora, atualizado_em) VALUES(?, ?, ?, ?, ?)", p.view_of())?
+            Result<(), bsqlite.Error>.Ok(())
+        } catch { e => Result<(), bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+// So consulta o inbox se ha pedido aberto/reivindicado com ref ainda valida e o
+// aviso desse pedido ja foi entregue ao canal (outbox 'entregue').
+pub fn has_delivered_open_request(mut st: Store, channel: str, now: i64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !canal_formato_ok(channel) { fail StoreError.InvalidInput }
+    let cans: Vec<str> = [channel.clone()]
+    exigir_canais(mut st, cans)?
+    com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<bool, bsqlite.Error> = try {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.Int(now)]
+            let q: bsqlite.RowSet = db.query_params("SELECT count(*) FROM requests r JOIN refs f ON f.pedido_id = r.id AND f.canal = ? JOIN outbox o ON o.canal = ? AND o.fato_id = r.fato_id WHERE r.estado IN ('aberto','reivindicado') AND f.usado_em IS NULL AND f.valida_ate > ? AND o.estado = 'entregue'", p.view_of())?
+            Result<bool, bsqlite.Error>.Ok(cel_i64(q, 0u64, 0u64) > 0i64)
+        } catch { e => Result<bool, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+// ---------------------------------------------------------------------------
+// TOTP: estado persistido por canal (ultimo passo aceito, falhas, bloqueio)
+// ---------------------------------------------------------------------------
+
+fn totp_state_db(mut db: bsqlite.Database, channel: str) -> TotpStoreState needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(channel)]
+    let q: bsqlite.RowSet = db.query_params("SELECT ultimo_passo, falhas, primeira_falha_em, bloqueado_ate FROM totp_state WHERE canal=?", p.view_of())?
+    if q.len() == 0u64 { return TotpStoreState { ultimo_passo: -1i64, falhas: 0i64, primeira_falha_em: 0i64, bloqueado_ate: 0i64 } }
+    TotpStoreState {
+        ultimo_passo: cel_i64(q, 0u64, 0u64),
+        falhas: cel_i64(q, 0u64, 1u64),
+        primeira_falha_em: cel_i64(q, 0u64, 2u64),
+        bloqueado_ate: cel_i64(q, 0u64, 3u64),
+    }
+}
+
+fn totp_fail_db(
+    mut db: bsqlite.Database, channel: str, now: i64, max_failures: i64, fail_window_ms: i64, lock_ms: i64,
+) -> TotpFailOutcome needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st: TotpStoreState = totp_state_db(mut db, channel)?
+    if st.bloqueado_ate > now {
+        return TotpFailOutcome.Locked { bloqueado_ate: st.bloqueado_ate }
+    }
+    let mut_falhas: i64 = st.falhas
+    let mut_primeira: i64 = st.primeira_falha_em
+    let mut_bloq: i64 = st.bloqueado_ate
+    if mut_bloq != 0i64 && mut_bloq <= now {
+        mut_bloq = 0i64
+        mut_falhas = 0i64
+        mut_primeira = 0i64
+    }
+    if mut_primeira == 0i64 || now - mut_primeira > fail_window_ms {
+        mut_falhas = 0i64
+        mut_primeira = now
+    }
+    mut_falhas += 1i64
+    if mut_falhas >= max_failures {
+        mut_bloq = now + lock_ms
+    }
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(channel),
+        bsqlite.OwnedVal.Int(st.ultimo_passo),
+        bsqlite.OwnedVal.Int(mut_falhas),
+        bsqlite.OwnedVal.Int(mut_primeira),
+        bsqlite.OwnedVal.Int(mut_bloq),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let _ = db.exec_params("INSERT OR REPLACE INTO totp_state(canal, ultimo_passo, falhas, primeira_falha_em, bloqueado_ate, atualizado_em) VALUES(?, ?, ?, ?, ?, ?)", p.view_of())?
+    let bloqueado: bool = mut_bloq > now
+    TotpFailOutcome.Counted { falhas: mut_falhas, bloqueado: bloqueado, bloqueado_ate: mut_bloq }
+}
+
+pub fn totp_get(mut st: Store, canal: str) -> TotpStoreState needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !canal_formato_ok(canal) { fail StoreError.InvalidInput }
+    let cans: Vec<str> = [canal.clone()]
+    exigir_canais(mut st, cans)?
+    com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<TotpStoreState, bsqlite.Error> = try {
+            Result<TotpStoreState, bsqlite.Error>.Ok(totp_state_db(mut db, canal)?)
+        } catch { e => Result<TotpStoreState, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+pub fn totp_fail(mut st: Store, canal: str, now: i64, max_failures: i64, fail_window_ms: i64, lock_ms: i64) -> TotpFailOutcome needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !canal_formato_ok(canal) || max_failures < 1i64 || fail_window_ms < 0i64 || lock_ms < 0i64 || now < 0i64 { fail StoreError.InvalidInput }
+    let cans: Vec<str> = [canal.clone()]
+    exigir_canais(mut st, cans)?
+    com_tx(mut st, { _p: u32 => () }, { mut db: bsqlite.Database =>
+        let r: Result<TotpFailOutcome, bsqlite.Error> = try {
+            Result<TotpFailOutcome, bsqlite.Error>.Ok(totp_fail_db(mut db, canal, now, max_failures, fail_window_ms, lock_ms)?)
+        } catch { e => Result<TotpFailOutcome, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+// Claim de ref com validacao opcional de `ref` esperada e consumo atomico de TOTP:
+// - duplicate answer_id vem antes de tudo (idempotencia);
+// - ref desconhecida/usada/expirada/mismatch nao consome TOTP;
+// - TOTP bloqueado/repetido conta falha (repetido) e nao reivindica;
+// - o passo TOTP so e consumido (e falhas zeradas) quando o claim vence; disputa
+//   perdida (AlreadyDecided/Expired) usa a ref, mas nao gasta o codigo TOTP.
+priv fn claim_by_ref_gated_db(
+    mut db: bsqlite.Database, channel: str, expected_ref: Option<str>, code: str, decision: str, answer_id: str, now: i64,
+    totp_step: Option<i64>, max_failures: i64, fail_window_ms: i64, lock_ms: i64,
+) -> ClaimResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let dup: Option<ClaimResult> = duplicado_se_existe(mut db, channel, answer_id)?
+    match dup {
+        Option.Some(v) => return v,
+        Option.None => (),
+    }
+    let atv: i64 = ativo_no_db(mut db, channel)?
+    if atv < 0i64 { return ClaimResult.UnknownChannel }
+    if atv == 0i64 { return ClaimResult.ChannelInactive }
+    let h: str = hash_hex(code)
+    let p0: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.text(h)]
+    let q: bsqlite.RowSet = db.query_params("SELECT pedido_id, valida_ate, usado_em FROM refs WHERE canal=? AND hash=?", p0.view_of())?
+    if q.len() == 0u64 { return ClaimResult.RefNotFound }
+    if !cel_null(q, 0u64, 2u64) { return ClaimResult.RefUsed }
+    let ped: str = cel_str(q, 0u64, 0u64)
+    let ate: i64 = cel_i64(q, 0u64, 1u64)
+    if now >= ate { return ClaimResult.RefExpired }
+    match expected_ref {
+        Option.Some(rf) => if rf != ref_for(channel, ped.clone()) {
+            return ClaimResult.RefMismatch
+        },
+        Option.None => (),
+    }
+    let mut_consumir: Option<i64> = Option.None
+    match totp_step {
+        Option.Some(step) => {
+            let ts: TotpStoreState = totp_state_db(mut db, channel)?
+            if ts.bloqueado_ate > now { return ClaimResult.TotpLocked }
+            if step <= ts.ultimo_passo {
+                let fo: TotpFailOutcome = totp_fail_db(mut db, channel, now, max_failures, fail_window_ms, lock_ms)?
+                match fo {
+                    TotpFailOutcome.Locked { .. } => return ClaimResult.TotpLocked,
+                    TotpFailOutcome.Counted { bloqueado, .. } => {
+                        if bloqueado { return ClaimResult.TotpLocked }
+                        return ClaimResult.TotpReused
+                    },
+                }
+            }
+            mut_consumir = Option.Some(step)
+        },
+        Option.None => (),
+    }
+    let p1: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(channel), bsqlite.OwnedVal.text(h)]
+    let ch: i64 = db.exec_params("UPDATE refs SET usado_em=? WHERE canal=? AND hash=? AND usado_em IS NULL", p1.view_of())?
+    if ch != 1i64 { fail bsqlite.Error.Corrupt }
+    let claim: ClaimResult = claim_pedido_no_db(mut db, ped, channel, decision, answer_id, now)?
+    match claim {
+        ClaimResult.Won { .. } => match mut_consumir {
+            Option.Some(step) => {
+                let p: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(channel),
+                    bsqlite.OwnedVal.Int(step),
+                    bsqlite.OwnedVal.Int(0i64),
+                    bsqlite.OwnedVal.Int(0i64),
+                    bsqlite.OwnedVal.Int(0i64),
+                    bsqlite.OwnedVal.Int(now),
+                ]
+                let _ = db.exec_params("INSERT OR REPLACE INTO totp_state(canal, ultimo_passo, falhas, primeira_falha_em, bloqueado_ate, atualizado_em) VALUES(?, ?, ?, ?, ?, ?)", p.view_of())?
+            },
+            Option.None => (),
+        },
+        _ => (),
+    }
+    claim
+}
+
+pub fn claim_by_ref_gated(
+    mut st: Store, channel: str, expected_ref: Option<str>, code: str, decision: str, answer_id: str, now: i64,
+    totp_step: Option<i64>, max_failures: i64, fail_window_ms: i64, lock_ms: i64,
+) -> ClaimResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !canal_formato_ok(channel) || code.len() == 0u64 || decision.len() == 0u64 || answer_id.len() == 0u64 { fail StoreError.InvalidInput }
+    match totp_step {
+        Option.Some(_) => if max_failures < 1i64 || fail_window_ms < 0i64 || lock_ms < 0i64 { fail StoreError.InvalidInput },
+        Option.None => (),
+    }
+    com_tx(mut st, { _p: u32 => () }, { mut db: bsqlite.Database =>
+        let r: Result<ClaimResult, bsqlite.Error> = try {
+            Result<ClaimResult, bsqlite.Error>.Ok(claim_by_ref_gated_db(mut db, channel, expected_ref.clone(), code, decision, answer_id, now, totp_step, max_failures, fail_window_ms, lock_ms)?)
+        } catch { e => Result<ClaimResult, bsqlite.Error>.Err(e) }
+        r
+    })?
+}

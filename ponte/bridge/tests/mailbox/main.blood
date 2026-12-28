@@ -1,0 +1,780 @@
+namespace mailbox_prova
+
+@derive(std.Eq, std.Show)
+pub struct HConfig {
+    pub tools_dir: str,
+    pub python: str,
+    pub python_version: str,
+    pub notify: str,
+    pub max_output_bytes: u64,
+    pub poll_ms: u64,
+    pub cleanup_days: Option<u64>,
+    pub env: Vec<str>,
+}
+
+fn out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+fn arg_val(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag { return Option.Some(args[i + 1u64].clone()) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn arg_u64(args: Vec<str>, flag: str, def: u64) -> u64 {
+    match arg_val(args, flag) {
+        Option.Some(v) => std.num.parse_u64(v) ?? def,
+        Option.None => def,
+    }
+}
+
+fn arg_has(args: Vec<str>, flag: str) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == flag { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn parse_hcfg(args: Vec<str>) -> HConfig needs { std.sys.Env } {
+    let cleanup: Option<u64> = if arg_has(args.clone(), "--cleanup-days") {
+        Option.Some(arg_u64(args.clone(), "--cleanup-days", 30u64))
+    } else {
+        Option.None
+    };
+    HConfig {
+        tools_dir: arg_val(args.clone(), "--tools") ?? "",
+        python: arg_val(args.clone(), "--python") ?? "/usr/bin/python3",
+        python_version: arg_val(args.clone(), "--pyversion") ?? "unknown",
+        notify: arg_val(args.clone(), "--notify") ?? "off",
+        max_output_bytes: arg_u64(args.clone(), "--max-output", 200_000u64),
+        poll_ms: arg_u64(args.clone(), "--poll-ms", 500u64),
+        cleanup_days: cleanup,
+        env: child_env(),
+    }
+}
+
+fn char_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _c in s.chars() { n += 1u64 }
+    n
+}
+
+fn starts_dash_after_space(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8 {
+            i += 1u64
+        } else {
+            return c == 45u8
+        }
+    }
+    false
+}
+
+fn is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8
+}
+
+fn trimmed_empty(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        if !is_ws(b[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn printable_ascii_utf8(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c < 32u8 || c == 127u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn is_alnum_u8(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+}
+
+fn match_identifier(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 || char_count(s) > 200u64 { return false }
+    if !is_alnum_u8(b[0]) { return false }
+    let i: u64 = 1u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        let ok: bool = is_alnum_u8(c) || c == 58u8 || c == 37u8 || c == 46u8 || c == 95u8 || c == 45u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn match_request_id(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 || char_count(s) > 800u64 { return false }
+    if !is_alnum_u8(b[0]) { return false }
+    let i: u64 = 1u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        let ok: bool = is_alnum_u8(c) || c == 58u8 || c == 37u8 || c == 95u8 || c == 46u8 || c == 126u8 || c == 45u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn match_git_ref(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 || char_count(s) > 100u64 { return false }
+    if !((b[0] >= 65u8 && b[0] <= 90u8) || (b[0] >= 97u8 && b[0] <= 122u8) || (b[0] >= 48u8 && b[0] <= 57u8)) { return false }
+    let i: u64 = 1u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 95u8 || c == 47u8 || c == 45u8
+        if !ok { return false }
+        i += 1u64
+    }
+    if s.contains("..") || s.contains("//") { return false }
+    if s.ends_with("/") || s.ends_with(".") || s.ends_with(".lock") { return false }
+    true
+}
+
+fn absolute_path_ok(s: str) -> bool {
+    if s.len() == 0u64 || char_count(s) > 500u64 { return false }
+    let b: [u8] = s
+    if b[0] != 47u8 { return false }
+    printable_ascii_utf8(s)
+}
+
+fn project_ok(s: str) -> bool {
+    match_identifier(s) || absolute_path_ok(s)
+}
+
+fn parse_answer_ok(rest: Vec<str>) -> Option<str> {
+    let user_approved: bool = rest.len() > 0u64 && rest[rest.len() - 1u64] == "--user-approved"
+    let n: u64 = if user_approved { rest.len() - 1u64 } else { rest.len() }
+    if n != 2u64 {
+        return Option.Some("USAGE: usage: hellt3a.py issue-token | renew | pending | answer <request-id> <response> [--user-approved]")
+    }
+    let rid: str = rest[0].clone()
+    let response: str = rest[1].clone()
+    if !match_request_id(rid) {
+        return Option.Some("INVALID_REQUEST_ID: not a valid request id")
+    }
+    if response == "approve" || response == "deny" {
+        if !user_approved {
+            return Option.Some("USER_APPROVAL_REQUIRED: ${response} needs --user-approved, which records that the human made this decision")
+        }
+        return Option.None
+    }
+    if user_approved {
+        return Option.Some("USAGE: --user-approved only goes with approve or deny")
+    }
+    let rb: [u8] = response
+    let i: u64 = 0u64
+    while i < rb.len() {
+        if rb[i] == 0u8 { return Option.Some("INVALID_ANSWER: the answer text is empty or invalid") }
+        i += 1u64
+    }
+    if trimmed_empty(response) {
+        return Option.Some("INVALID_ANSWER: the answer text is empty or invalid")
+    }
+    if char_count(response) > 4000u64 {
+        return Option.Some("INVALID_ANSWER: the answer text is over 4000 characters")
+    }
+    if starts_dash_after_space(response) {
+        return Option.Some("INVALID_ANSWER: the answer text must not start with a dash")
+    }
+    Option.None
+}
+
+fn title_ok(s: str) -> bool {
+    !trimmed_empty(s) && printable_ascii_utf8(s) && char_count(s) <= 200u64 && !s.starts_with("-")
+}
+
+fn message_err(s: str) -> Option<str> {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 0u8 { return Option.Some("message is empty or invalid") }
+        i += 1u64
+    }
+    if trimmed_empty(s) { return Option.Some("message is empty or invalid") }
+    if char_count(s) > 20000u64 { return Option.Some("message is over 20000 characters") }
+    Option.None
+}
+
+fn opt_take(args: Vec<str>, at: u64, name: str) -> Result<(str, u64), str> {
+    if at >= args.len() { return Result.Err("${name} needs a value") }
+    Result.Ok((args[at].clone(), at + 1u64))
+}
+
+fn parse_options_start(tail: Vec<str>) -> Option<str> {
+    let i: u64 = 0u64
+    let has_title: bool = false
+    let has_worktree: bool = false
+    let has_branch: bool = false
+    let has_wait: bool = false
+    while i < tail.len() {
+        let name: str = tail[i].clone()
+        let is_titled: bool = name == "--title"
+        let is_worktree: bool = name == "--worktree"
+        let is_branch: bool = name == "--branch"
+        let is_wait: bool = name == "--wait"
+        if !(is_titled || is_worktree || is_branch || is_wait) {
+            return Option.Some("argument not allowed")
+        }
+        if is_titled {
+            if has_title { return Option.Some("--title given twice") }
+            let r = opt_take(tail.clone(), i + 1u64, "--title")
+            match r {
+                .Err(e) => return Option.Some(e),
+                .Ok(pair) => {
+                    if !title_ok(pair.0) { return Option.Some("invalid title") }
+                    has_title = true
+                    i = pair.1
+                },
+            }
+        } else if is_worktree {
+            if has_worktree { return Option.Some("--worktree given twice") }
+            let r = opt_take(tail.clone(), i + 1u64, "--worktree")
+            match r {
+                .Err(e) => return Option.Some(e),
+                .Ok(pair) => {
+                    if !match_git_ref(pair.0) { return Option.Some("invalid git ref") }
+                    has_worktree = true
+                    i = pair.1
+                },
+            }
+        } else if is_branch {
+            if has_branch { return Option.Some("--branch given twice") }
+            let r = opt_take(tail.clone(), i + 1u64, "--branch")
+            match r {
+                .Err(e) => return Option.Some(e),
+                .Ok(pair) => {
+                    if !match_git_ref(pair.0) { return Option.Some("invalid git ref") }
+                    has_branch = true
+                    i = pair.1
+                },
+            }
+        } else {
+            if has_wait { return Option.Some("--wait given twice") }
+            has_wait = true
+            i += 1u64
+        }
+    }
+    if has_branch && !has_worktree { return Option.Some("--branch needs --worktree") }
+    Option.None
+}
+
+fn parse_options_send(tail: Vec<str>) -> Option<str> {
+    let i: u64 = 0u64
+    let seen: bool = false
+    while i < tail.len() {
+        let name: str = tail[i].clone()
+        if name != "--wait" { return Option.Some("argument not allowed") }
+        if seen { return Option.Some("--wait given twice") }
+        seen = true
+        i += 1u64
+    }
+    Option.None
+}
+
+fn parse_options_add_project(tail: Vec<str>) -> Option<str> {
+    let i: u64 = 0u64
+    let seen: bool = false
+    while i < tail.len() {
+        let name: str = tail[i].clone()
+        if name != "--title" { return Option.Some("argument not allowed") }
+        if seen { return Option.Some("--title given twice") }
+        let r = opt_take(tail.clone(), i + 1u64, "--title")
+        match r {
+            .Err(e) => return Option.Some(e),
+            .Ok(pair) => {
+                if !title_ok(pair.0) { return Option.Some("invalid title") }
+                seen = true
+                i = pair.1
+            },
+        }
+    }
+    Option.None
+}
+
+fn build_call_err(args: Vec<str>) -> Option<str> {
+    let usage: str = "usage: hellt3w.py start|send|show|list|add-project ..."
+    if args.len() == 0u64 { return Option.Some(usage) }
+    let command: str = args[0].clone()
+    let rest: Vec<str> = Vec.new()
+    let k: u64 = 1u64
+    while k < args.len() {
+        rest.push(args[k].clone())
+        k += 1u64
+    }
+    if command == "start" {
+        if rest.len() < 2u64 { return Option.Some("start needs a project and a message") }
+        if !project_ok(rest[0]) { return Option.Some("project must be an id or an absolute path") }
+        let me = message_err(rest[1])
+        match me {
+            Option.Some(e) => return Option.Some(e),
+            Option.None => (),
+        }
+        let tail: Vec<str> = Vec.new()
+        let j: u64 = 2u64
+        while j < rest.len() { tail.push(rest[j].clone()); j += 1u64 }
+        return parse_options_start(tail)
+    }
+    if command == "send" {
+        if rest.len() < 2u64 { return Option.Some("send needs a thread id and a message") }
+        if !match_identifier(rest[0]) { return Option.Some("invalid thread id") }
+        match message_err(rest[1]) {
+            Option.Some(e) => return Option.Some(e),
+            Option.None => (),
+        }
+        let tail: Vec<str> = Vec.new()
+        let j: u64 = 2u64
+        while j < rest.len() { tail.push(rest[j].clone()); j += 1u64 }
+        return parse_options_send(tail)
+    }
+    if command == "show" {
+        if rest.len() != 1u64 { return Option.Some("show needs exactly a thread id") }
+        if !match_identifier(rest[0]) { return Option.Some("invalid thread id") }
+        return Option.None
+    }
+    if command == "list" {
+        if rest.len() != 1u64 { return Option.Some("list needs exactly a project") }
+        if !project_ok(rest[0]) { return Option.Some("project must be an id or an absolute path") }
+        return Option.None
+    }
+    if command == "add-project" {
+        if rest.len() == 0u64 || !absolute_path_ok(rest[0]) {
+            return Option.Some("add-project needs an absolute path")
+        }
+        let tail: Vec<str> = Vec.new()
+        let j: u64 = 1u64
+        while j < rest.len() { tail.push(rest[j].clone()); j += 1u64 }
+        return parse_options_add_project(tail)
+    }
+    Option.Some(usage)
+}
+
+fn classify_argv(argv: Vec<str>) -> mailbox.Classification {
+    if argv.len() == 1u64 && argv[0] == "bridge-ping" {
+        return mailbox.Classification.Quick { forced_timeout_ms: Option.None }
+    }
+    if argv[0] != "python3" || argv.len() < 3u64 {
+        return mailbox.Classification.Refused { reason: "command not on the allowlist".clone() }
+    }
+    let tool: str = argv[1].clone()
+    let command: str = argv[2].clone()
+    let rest: Vec<str> = Vec.new()
+    let i: u64 = 3u64
+    while i < argv.len() {
+        rest.push(argv[i].clone())
+        i += 1u64
+    }
+    if tool == "hellt3r.py" {
+        let ok: bool = rest.len() == 0u64 && (command == "schema" || command == "health" || command == "status")
+        if ok {
+            return mailbox.Classification.Quick { forced_timeout_ms: Option.None }
+        }
+        return mailbox.Classification.Refused { reason: "hellt3r.py arguments not allowed".clone() }
+    }
+    if tool == "hellt3a.py" {
+        if command == "answer" {
+            match parse_answer_ok(rest) {
+                Option.Some(reason) => return mailbox.Classification.Refused { reason: reason },
+                Option.None => return mailbox.Classification.Quick { forced_timeout_ms: Option.None },
+            }
+        }
+        let is_ok: bool = rest.len() == 0u64 && (command == "issue-token" || command == "pending" || command == "renew")
+        if is_ok {
+            let forced: Option<u64> = if command == "issue-token" || command == "renew" {
+                Option.Some(600_000u64)
+            } else {
+                Option.None
+            };
+            return mailbox.Classification.Quick { forced_timeout_ms: forced }
+        }
+        return mailbox.Classification.Refused { reason: "hellt3a.py arguments not allowed".clone() }
+    }
+    if tool == "hellt3w.py" {
+        let callargs: Vec<str> = Vec.new()
+        let j: u64 = 2u64
+        while j < argv.len() { callargs.push(argv[j].clone()); j += 1u64 }
+        match build_call_err(callargs) {
+            Option.Some(reason) => return mailbox.Classification.Refused { reason: reason },
+            Option.None => {
+                let mut_wait: bool = false
+                let k: u64 = 5u64
+                while k < argv.len() {
+                    if argv[k] == "--wait" { mut_wait = true }
+                    k += 1u64
+                }
+                if mut_wait {
+                    return mailbox.Classification.Waiting { forced_timeout_ms: Option.None }
+                }
+                return mailbox.Classification.Quick { forced_timeout_ms: Option.None }
+            },
+        }
+    }
+    mailbox.Classification.Refused { reason: "command not on the allowlist".clone() }
+}
+
+fn child_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = Vec.new()
+    let vars: Vec<(str, str)> = std.sys.Env.vars()
+    for pair in vars {
+        let k: str = pair.0
+        let v: str = pair.1
+        let keep: bool = k == "HOME" || k == "PATH" || k == "USER" || k == "LOGNAME" || k == "SHELL" || k == "TMPDIR" || k == "LANG" || k == "LC_ALL" || k.starts_with("HELLT3_")
+        if keep {
+            env.push("${k}=${v}")
+        }
+    }
+    env
+}
+
+fn bool_txt(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+pub layer Handler(cfg: HConfig): mailbox.CommandHandler
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.ProcSys } {
+    fn classify(argv: Vec<str>) -> mailbox.Classification {
+        classify_argv(argv)
+    }
+    fn run(id: str, argv: Vec<str>, timeout_ms: u64) -> mailbox.CommandResult {
+        let _ = id
+        if argv.len() == 1u64 && argv[0] == "bridge-ping" {
+            let tools_exists: bool = try { std.sys.Fs.exists(cfg.tools_dir)? } catch { e => false };
+            let ping: str = "{\"pong\": true, \"python\": \"${cfg.python_version}\", \"tools_folder_exists\": ${bool_txt(tools_exists)}, \"notify\": \"${cfg.notify}\"}"
+            return mailbox.CommandResult.Ran {
+                ok: true,
+                exit_code: Option.Some(0i64),
+                stdout: ping,
+                stderr: "",
+                truncated: false,
+                error: Option.None,
+            }
+        }
+        let tool_name: str = argv[1].clone()
+        let tool_path: str = "${cfg.tools_dir}/${tool_name}"
+        let args: Vec<str> = Vec.new()
+        args.push("-I".clone())
+        args.push(tool_path)
+        let i: u64 = 2u64
+        while i < argv.len() {
+            args.push(argv[i].clone())
+            i += 1u64
+        }
+        let spec: runner.RunSpec = runner.RunSpec {
+            program: cfg.python.clone(),
+            args: args,
+            env: cfg.env.clone(),
+            cwd: cfg.tools_dir.clone(),
+            stdin: Option.None,
+            timeout_ms: timeout_ms,
+            max_output_bytes: cfg.max_output_bytes,
+            kill_grace_ms: 3_000u64,
+        }
+        let r: runner.RunResult = provide { std.sys.ProcSys } {
+            runner.run(spec)
+        }
+        match r.failure {
+            Option.Some(f) => match f {
+                runner.RunFailure.Spawn { .. } => mailbox.CommandResult.Failed { error: "could not run the tool (OSError)".clone() },
+                _ => mailbox.CommandResult.Ran {
+                    ok: r.ok,
+                    exit_code: r.exit_code,
+                    stdout: r.stdout.clone(),
+                    stderr: r.stderr.clone(),
+                    truncated: r.truncated,
+                    error: runner.error_message(r.clone()),
+                },
+            },
+            Option.None => mailbox.CommandResult.Ran {
+                ok: r.ok,
+                exit_code: r.exit_code,
+                stdout: r.stdout.clone(),
+                stderr: r.stderr.clone(),
+                truncated: r.truncated,
+                error: Option.None,
+            },
+        }
+    }
+}
+
+fn prepare_mb(args: Vec<str>, hcfg: HConfig) -> Mailbox_or_err needs { std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let root: str = arg_val(args.clone(), "--data") ?? ""
+    let opts: mailbox.MailboxOptions = mailbox.MailboxOptions {
+        poll_ms: hcfg.poll_ms,
+        cleanup_age_days: hcfg.cleanup_days,
+    }
+    let mb_res: Result<mailbox.Mailbox, mailbox.MailboxError> = try {
+        Result.Ok(mailbox.prepare(root, opts)?)
+    } catch {
+        e => Result.Err(e)
+    };
+    match move mb_res {
+        .Ok(mb) => Mailbox_or_err.Ok(mb),
+        .Err(e) => Mailbox_or_err.Err(e),
+    }
+}
+
+enum Mailbox_or_err {
+    Ok(mailbox.Mailbox),
+    Err(mailbox.MailboxError),
+}
+
+fn lane_txt(l: mailbox.Lane) -> str {
+    match l { mailbox.Lane.Quick => "quick", mailbox.Lane.Waiting => "waiting" }
+}
+
+fn escaped_json(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    std.json.push_str(mut b, s)
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+fn accepted_json(job: mailbox.Accepted) -> str {
+    let va: str = ""
+    let i: u64 = 0u64
+    while i < job.argv.len() {
+        if i > 0u64 { va.push(",") }
+        va.push(escaped_json(job.argv[i].clone()))
+        i += 1u64
+    }
+    "{\"accepted\":true,\"id\":${escaped_json(job.id)},\"lane\":\"${lane_txt(job.lane)}\",\"timeout_ms\":${job.timeout_ms},\"argv\":[${va}]}"
+}
+
+fn run_parse_envelope(args: Vec<str>, hcfg: HConfig) -> u8 needs { mailbox.CommandHandler, std.sys.Fs, std.sys.Stdio } {
+    let file: str = arg_val(args.clone(), "--file") ?? ""
+    let stem: str = arg_val(args.clone(), "--stem") ?? "x"
+    let raw_res: Result<Vec<u8>, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.read(file)?)
+    } catch {
+        e => Result.Err(e)
+    };
+    let raw: Vec<u8> = match move raw_res {
+        .Ok(v) => v,
+        .Err(_) => { let _ = out("{\"ok\":false,\"reason\":\"read error\"}\n") ?? (); return 1u8 },
+    };
+    let bytes: [u8] = raw
+    let pr: Result<mailbox.Accepted, mailbox.RequestError> = mailbox.parse_request_bytes(bytes, stem.clone())
+    match pr {
+        .Ok(job) => { let _ = out("${accepted_json(job)}\n") ?? (); 0u8 },
+        .Err(e) => { let _ = out("{\"ok\":false,\"reason\":${escaped_json(e.reason)}}\n") ?? (); 0u8 },
+    }
+}
+
+fn run_accept_one(args: Vec<str>, hcfg: HConfig) -> u8 needs { mailbox.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let name: str = arg_val(args.clone(), "--name") ?? ""
+    let mb_res = prepare_mb(args, hcfg)
+    match mb_res {
+        Mailbox_or_err.Ok(mb) => {
+            match mailbox.accept_path(mb, name) {
+                Option.Some(job) => { let _ = out("${accepted_json(job)}\n") ?? (); 0u8 },
+                Option.None => { let _ = out("{\"accepted\":false}\n") ?? (); 0u8 },
+            }
+        },
+        Mailbox_or_err.Err(e) => { let _ = out("{\"ok\":false,\"reason\":${escaped_json(e.detail)}}\n") ?? (); 1u8 },
+    }
+}
+
+fn run_run_one(args: Vec<str>, hcfg: HConfig) -> u8 needs { mailbox.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let name: str = arg_val(args.clone(), "--name") ?? ""
+    let mb_res = prepare_mb(args, hcfg)
+    match mb_res {
+        Mailbox_or_err.Ok(mb) => {
+            match mailbox.accept_path(mb, name) {
+                Option.Some(job) => {
+                    let _ = mailbox.execute_job(mb, job)
+                    let _ = out("{\"executed\":true}\n") ?? ()
+                },
+                Option.None => { let _ = out("{\"executed\":false}\n") ?? () },
+            }
+            0u8
+        },
+        Mailbox_or_err.Err(e) => { let _ = out("{\"ok\":false,\"reason\":${escaped_json(e.detail)}}\n") ?? (); 1u8 },
+    }
+}
+
+fn run_accept_all(args: Vec<str>, hcfg: HConfig) -> u8 needs { mailbox.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let mb_res = prepare_mb(args, hcfg)
+    match mb_res {
+        Mailbox_or_err.Ok(mb) => {
+            let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+                Result.Ok(std.sys.Fs.list(mb.inbox)?)
+            } catch {
+                e => Result.Err(e)
+            };
+            let seen: u64 = 0u64
+            let accepted: u64 = 0u64
+            match move entries_res {
+                .Ok(entries) => {
+                    for entry in entries {
+                        let name: str = entry.name.clone()
+                        if name.ends_with(".json") {
+                            seen += 1u64
+                            match mailbox.accept_path(mb, name) {
+                                Option.Some(_) => accepted += 1u64,
+                                Option.None => (),
+                            }
+                        }
+                    }
+                },
+                .Err(_) => (),
+            }
+            let _ = out("{\"seen\":${seen},\"accepted\":${accepted}}\n") ?? ()
+            0u8
+        },
+        Mailbox_or_err.Err(e) => { let _ = out("{\"ok\":false,\"reason\":${escaped_json(e.detail)}}\n") ?? (); 1u8 },
+    }
+}
+
+fn run_recover(args: Vec<str>, hcfg: HConfig) -> u8 needs { mailbox.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let mb_res = prepare_mb(args, hcfg)
+    match mb_res {
+        Mailbox_or_err.Ok(mb) => {
+            mailbox.recover(mb)
+            let _ = out("{\"recovered\":true}\n") ?? ()
+            0u8
+        },
+        Mailbox_or_err.Err(e) => { let _ = out("{\"ok\":false,\"reason\":${escaped_json(e.detail)}}\n") ?? (); 1u8 },
+    }
+}
+
+fn xorshift(mut_state: u64) -> (u64, u64) {
+    let x: u64 = if mut_state == 0u64 { 0x9e3779b97f4a7c15u64 } else { mut_state }
+    let x1: u64 = x ^ (x << 13u64)
+    let x2: u64 = x1 ^ (x1 >> 7u64)
+    let x3: u64 = x2 ^ (x2 << 17u64)
+    (x3, x3)
+}
+
+fn run_fuzz_parse(args: Vec<str>) -> u8 needs { mailbox.CommandHandler, std.sys.Stdio } {
+    let n: u64 = arg_u64(args.clone(), "--n", 2000u64)
+    let seed0: u64 = arg_u64(args.clone(), "--seed", 1u64)
+    let checksum: u64 = 0u64
+    let state: u64 = seed0
+    let i: u64 = 0u64
+    while i < n {
+        let step: (u64, u64) = xorshift(state)
+        state = step.0
+        let r: u64 = step.1
+        // gera corpos malformados variados: JSON profundo, números enormes, UTF-8 inválido, NUL, texto aleatório
+        let raw: Vec<u8> = Vec.new()
+        let mode: u64 = r % 8u64
+        if mode == 0u64 {
+            let depth: u64 = 100u64 + (r % 5000u64)
+            let k: u64 = 0u64
+            while k < depth { raw.push(91u8); k += 1u64 }
+            k = 0u64
+            while k < depth { raw.push(93u8); k += 1u64 }
+        } else if mode == 1u64 {
+            let text: str = "{\"argv\":[\"bridge-ping\"],\"timeout\":1e999999}"
+            let b: [u8] = text
+            for c in b { raw.push(c) }
+        } else if mode == 2u64 {
+            let text: str = "{\"argv\":[\"bridge-ping\"],\"timeout\":999999999999999999999999999999999999999999999999999999999999999999999999999999999999}"
+            let b: [u8] = text
+            for c in b { raw.push(c) }
+        } else if mode == 3u64 {
+            raw.push(123u8); raw.push(34u8); raw.push(255u8); raw.push(254u8); raw.push(34u8); raw.push(58u8); raw.push(34u8); raw.push(0u8); raw.push(34u8); raw.push(125u8)
+        } else if mode == 4u64 {
+            let text: str = "{\"argv\":[\"bridge-ping\"],\"timeout\":0}"
+            let b: [u8] = text
+            for c in b { raw.push(c) }
+        } else if mode == 5u64 {
+            let text: str = "[1,2,3,\"x\\u0000y\",null,true,false]"
+            let b: [u8] = text
+            for c in b { raw.push(c) }
+        } else if mode == 6u64 {
+            let text: str = "{\"id\":\"m${i}\",\"argv\":[\"python3\",\"hellt3w.py\",\"start\",\"p\",\"m\",\"--title\",\"t\"],\"timeout\":1}"
+            let b: [u8] = text
+            for c in b { raw.push(c) }
+        } else {
+            let count: u64 = r % 64u64
+            let k: u64 = 0u64
+            while k < count {
+                raw.push((r >> (k % 8u64)).to_u8())
+                k += 1u64
+            }
+        }
+        let stem: str = if (r % 5u64) == 0u64 { "../x" } else { "fuzz${i}" }
+        let rb: [u8] = raw
+        let _res: Result<mailbox.Accepted, mailbox.RequestError> = mailbox.parse_request_bytes(rb, stem)
+        checksum += 1u64
+        i += 1u64
+    }
+    let _ = out("{\"tested\":${checksum}}\n") ?? ()
+    0u8
+}
+
+fn run_daemon(args: Vec<str>, hcfg: HConfig) -> u8 needs { mailbox.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let root: str = arg_val(args.clone(), "--data") ?? ""
+    let mopts: mailbox.MailboxOptions = mailbox.MailboxOptions {
+        poll_ms: hcfg.poll_ms,
+        cleanup_age_days: hcfg.cleanup_days,
+    }
+    mailbox.run_daemon(root, mopts)
+}
+
+pub fn main() -> u8
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        std.sys.Signals, std.os.Libc,
+    } {
+    let args: Vec<str> = std.os.args()
+    if args.len() == 0u64 {
+        let _ = std.sys.Stdio.write_out("usage: <mode> [flags]\n") ?? ()
+        return 2u8
+    }
+    let cmd: str = args[0].clone()
+    let hcfg: HConfig = parse_hcfg(args.clone())
+    provide { std.Unsafe } { provide { std.sys.ProcSys, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.tasks.PoolTasks, Handler(hcfg.clone()) } {
+        match runner.adopt_process_tree() {
+            .Ok(_) => (),
+            .Err(why) => {
+                let _ = std.sys.Stdio.write_out("ERROR kind=process_group detail=${why}\n") ?? ()
+                return 1u8
+            },
+        }
+        if cmd == "parse-envelope" {
+            return run_parse_envelope(args, hcfg)
+        }
+        if cmd == "accept-one" {
+            return run_accept_one(args, hcfg)
+        }
+        if cmd == "run-one" {
+            return run_run_one(args, hcfg)
+        }
+        if cmd == "accept-all" {
+            return run_accept_all(args, hcfg)
+        }
+        if cmd == "recover" {
+            return run_recover(args, hcfg)
+        }
+        if cmd == "fuzz-parse" {
+            return run_fuzz_parse(args)
+        }
+        if cmd == "daemon" {
+            return run_daemon(args, hcfg)
+        }
+        let _ = std.sys.Stdio.write_out("unknown mode ${cmd}\n") ?? ()
+        2u8
+    } }
+}

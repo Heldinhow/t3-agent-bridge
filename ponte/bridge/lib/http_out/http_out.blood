@@ -1,0 +1,624 @@
+// Saida HTTP por POST JSON usando o curl do sistema, sem shell, sem redirecionamento
+// e sem proxy. O segredo nunca vai para argv nem para arquivo: os cabecalhos vao
+// pelo stdin em `--config -` e o corpo vai para um arquivo 0600/DACL privada dentro
+// de uma pasta temporaria privada, apagada sempre no final.
+namespace http_out
+
+pub const DEFAULT_CONNECT_TIMEOUT_S: u64 = 10u64
+pub const DEFAULT_MAX_TIME_S: u64 = 30u64
+pub const DEFAULT_MAX_BODY: u64 = 1_048_576u64
+pub const USER_AGENT: str = "ponte-blood"
+
+@derive(std.Eq, std.Show)
+pub struct Options {
+    // Vazio em producao: caminho do curl do sistema e pasta temporaria do sistema.
+    // Somente construtor/opcoes de teste preenchem os dois.
+    pub curl_path: str = ""
+    pub tmp_base: str = ""
+    pub connect_timeout_s: u64 = 10u64
+    pub max_time_s: u64 = 30u64
+    pub max_body: u64 = 1_048_576u64
+}
+
+pub fn production_options(max_body: u64) -> Options {
+    Options {
+        curl_path: "",
+        tmp_base: "",
+        connect_timeout_s: DEFAULT_CONNECT_TIMEOUT_S,
+        max_time_s: DEFAULT_MAX_TIME_S,
+        max_body: max_body,
+    }
+}
+
+pub fn test_options(curl_path: str, tmp_base: str, connect_timeout_s: u64, max_time_s: u64, max_body: u64) -> Options {
+    Options {
+        curl_path: curl_path.clone(),
+        tmp_base: tmp_base.clone(),
+        connect_timeout_s: connect_timeout_s,
+        max_time_s: max_time_s,
+        max_body: max_body,
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Request {
+    pub url: str,
+    pub body: str,
+    pub headers: Vec<Header>,
+}
+
+@derive(std.Eq, std.Show)
+pub enum SendResult {
+    Status { code: u16 },
+    Failed { reason: str },
+}
+
+@derive(std.Eq, std.Show)
+pub struct GetRequest {
+    pub url: str,
+    pub headers: Vec<Header>,
+}
+
+@derive(std.Eq, std.Show)
+pub enum GetResult {
+    Status { code: u16, body: str },
+    Failed { reason: str },
+}
+
+pub fn default_curl_path() -> str {
+    if std.os.target_os() == 2u8 {
+        "C:/Windows/System32/curl.exe"
+    } else {
+        "/usr/bin/curl"
+    }
+}
+
+pub fn null_output_path() -> str {
+    if std.os.target_os() == 2u8 { "NUL" } else { "/dev/null" }
+}
+
+fn slice_str(s: str, from: u64, to: u64) -> str {
+    if from >= to || to > s.len { return "".clone() }
+    let b: [u8] = s
+    std.text.from_utf8_slice(b[from..to]) ?? "".clone()
+}
+
+fn find_byte(s: str, target: u8, from: u64) -> Option<u64> {
+    let b: [u8] = s
+    let i: u64 = from
+    while i < b.len() {
+        if b[i] == target { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn port_ok(s: str) -> bool {
+    if s.len == 0u64 || s.len > 5u64 { return false }
+    let b: [u8] = s
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c < 48u8 || c > 57u8 { return false }
+        v = v * 10u64 + (c - 48u8).to_u64()
+        i += 1u64
+    }
+    v >= 1u64 && v <= 65535u64
+}
+
+fn host_char_ok(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        || c == 45u8 || c == 46u8 || c == 95u8
+}
+
+// Hostname ASCII com rotulos nao vazios (1..63), sem hifen nas pontas.
+fn host_ok(host: str) -> bool {
+    if host.len == 0u64 || host.len > 253u64 { return false }
+    let b: [u8] = host
+    if b[0] == 46u8 || b[b.len - 1u64] == 46u8 { return false }
+    let label_len: u64 = 0u64
+    let prev_hyphen: bool = true
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c == 46u8 {
+            if label_len == 0u64 || label_len > 63u64 || prev_hyphen { return false }
+            label_len = 0u64
+            prev_hyphen = true
+        } else {
+            if !host_char_ok(c) { return false }
+            if label_len == 0u64 && c == 45u8 { return false }
+            label_len += 1u64
+            if label_len > 63u64 { return false }
+            prev_hyphen = c == 45u8
+        }
+        i += 1u64
+    }
+    if label_len == 0u64 || label_len > 63u64 || prev_hyphen { return false }
+    true
+}
+
+// URL aceita: https:// com host valido ou http://127.0.0.1[:porta] / http://[::1][:porta].
+// Sem userinfo (@ no host), sem controles/espacos, sem fragmento (#).
+pub fn validate_url(url: str) -> bool {
+    if url.len == 0u64 || url.len > 4096u64 { return false }
+    let b: [u8] = url
+    let i0: u64 = 0u64
+    while i0 < b.len {
+        let c: u8 = b[i0]
+        if c <= 32u8 || c == 127u8 || c == 35u8 { return false }
+        i0 += 1u64
+    }
+    let is_https: bool = std.text.starts_with(url, "https://")
+    let is_http: bool = std.text.starts_with(url, "http://")
+    if !is_https && !is_http { return false }
+    let start: u64 = if is_https { 8u64 } else { 7u64 }
+    let rest: str = slice_str(url, start, url.len)
+    let mut_end: u64 = rest.len
+    match find_byte(rest, 47u8, 0u64) { Option.Some(i) => if i < mut_end { mut_end = i }, Option.None => () }
+    match find_byte(rest, 63u8, 0u64) { Option.Some(i) => if i < mut_end { mut_end = i }, Option.None => () }
+    let authority: str = slice_str(rest, 0u64, mut_end)
+    if authority.len == 0u64 { return false }
+    if find_byte(authority, 64u8, 0u64) is Option.Some(_) { return false }
+    if rest.len > mut_end {
+        let first: u8 = rest.byte(mut_end)
+        if first != 47u8 && first != 63u8 { return false }
+    }
+    if authority.byte(0u64) == 91u8 {
+        // IPv6 literal: so [::1] e somente em http local.
+        let close: Option<u64> = find_byte(authority, 93u8, 0u64)
+        let cp: u64 = match close {
+            Option.Some(i) => i,
+            Option.None => return false,
+        }
+        if is_https { return false }
+        let host: str = slice_str(authority, 0u64, cp + 1u64)
+        if host != "[::1]" { return false }
+        if cp + 1u64 == authority.len { return true }
+        if authority.byte(cp + 1u64) != 58u8 { return false }
+        let ps: str = slice_str(authority, cp + 2u64, authority.len)
+        return port_ok(ps)
+    }
+    let colon: Option<u64> = find_byte(authority, 58u8, 0u64)
+    let host: str = match colon {
+        Option.Some(cp) => {
+            let ps: str = slice_str(authority, cp + 1u64, authority.len)
+            if !port_ok(ps) { return false }
+            if find_byte(authority, 58u8, cp + 1u64) is Option.Some(_) { return false }
+            slice_str(authority, 0u64, cp)
+        },
+        Option.None => authority.clone(),
+    }
+    if !host_ok(host) { return false }
+    if is_http { return host == "127.0.0.1" }
+    true
+}
+
+fn header_name_ok(s: str) -> bool {
+    if s.len == 0u64 || s.len > 128u64 { return false }
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c < 33u8 || c > 126u8 || c == 58u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn header_value_ok(s: str) -> bool {
+    if s.len > 8192u64 { return false }
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c < 32u8 || c == 127u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn escape_curl_value(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len + 8u64)
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if c == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? "".clone()
+}
+
+// Texto lido pelo curl em `--config -`. Sempre inclui Content-Type JSON e
+// recusa CR/LF/NUL (qualquer controle) em nome ou valor de cabecalho.
+pub fn curl_config_text(headers: Vec<Header>) -> Option<str> {
+    let out: str = "header = \"Content-Type: application/json\"\n"
+    let i: u64 = 0u64
+    while i < headers.len() {
+        let h: Header = headers[i].clone()
+        if !header_name_ok(h.name) || !header_value_ok(h.value) { return Option.None }
+        out.push("header = \"")
+        out.push(h.name)
+        out.push(": ")
+        out.push(escape_curl_value(h.value))
+        out.push("\"\n")
+        i += 1u64
+    }
+    Option.Some(out)
+}
+
+fn join_path(dir: str, leaf: str) -> str {
+    if std.text.ends_with(dir, "/") || std.text.ends_with(dir, "\\") {
+        "${dir}${leaf}"
+    } else if std.os.target_os() == 2u8 {
+        "${dir}\\${leaf}"
+    } else {
+        "${dir}/${leaf}"
+    }
+}
+
+fn random_hex16() -> Option<str> needs { std.sys.Random } {
+    let r: Result<Vec<u8>, std.os.Errno> = try {
+        Result<Vec<u8>, std.os.Errno>.Ok(std.sys.Random.bytes(16u64)?)
+    } catch {
+        e => Result<Vec<u8>, std.os.Errno>.Err(e),
+    }
+    match r {
+        Result.Ok(v) => Option.Some(std.enc.hex_str(v.view_of())),
+        Result.Err(_) => Option.None,
+    }
+}
+
+fn minimal_env(dir: str) -> Vec<str> {
+    let env: Vec<str> = Vec.new()
+    if std.os.target_os() == 2u8 {
+        env.push("SystemRoot=C:\\Windows")
+        env.push("windir=C:\\Windows")
+        env.push("SystemDrive=C:")
+        env.push("PATH=C:\\Windows\\System32;C:\\Windows")
+        env.push("HOME=${dir}")
+        env.push("USERPROFILE=${dir}")
+        env.push("TEMP=${dir}")
+        env.push("TMP=${dir}")
+    } else {
+        env.push("HOME=${dir}")
+        env.push("TMPDIR=${dir}")
+        env.push("PATH=/usr/bin:/bin")
+        env.push("LANG=C")
+    }
+    env
+}
+
+fn trim_ascii_ws(s: str) -> str {
+    let b: [u8] = s
+    let start: u64 = 0u64
+    let end: u64 = b.len
+    while start < end && (b[start] == 32u8 || b[start] == 9u8 || b[start] == 10u8 || b[start] == 13u8) { start += 1u64 }
+    while end > start && (b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8 || b[end - 1u64] == 10u8 || b[end - 1u64] == 13u8) { end -= 1u64 }
+    slice_str(s, start, end)
+}
+
+fn parse_status(s: str) -> Option<u16> {
+    let t: str = trim_ascii_ws(s)
+    if t.len != 3u64 { return Option.None }
+    let b: [u8] = t
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c < 48u8 || c > 57u8 { return Option.None }
+        v = v * 10u64 + (c - 48u8).to_u64()
+        i += 1u64
+    }
+    if v < 100u64 || v > 999u64 { return Option.None }
+    Option.Some(v.to_u16())
+}
+
+fn reason_for_code(code: i64) -> str {
+    if code < 0i64 {
+        "curl_exit_signal_${0i64 - code}"
+    } else {
+        "curl_exit_${code}"
+    }
+}
+
+fn map_run(res: runner.RunResult) -> SendResult {
+    match res.failure {
+        Option.Some(f) => match f {
+            runner.RunFailure.Spawn { .. } => SendResult.Failed { reason: "spawn".clone() },
+            runner.RunFailure.Timeout { .. } => SendResult.Failed { reason: "timeout".clone() },
+            runner.RunFailure.Cancelled => SendResult.Failed { reason: "cancelled".clone() },
+        },
+        Option.None => match res.exit_code {
+            Option.Some(code) => {
+                if code == 0i64 {
+                    match parse_status(res.stdout) {
+                        Option.Some(c) => SendResult.Status { code: c },
+                        Option.None => SendResult.Failed { reason: "no_status".clone() },
+                    }
+                } else if code == 28i64 {
+                    SendResult.Failed { reason: "timeout".clone() }
+                } else {
+                    SendResult.Failed { reason: reason_for_code(code) }
+                }
+            },
+            Option.None => SendResult.Failed { reason: "no_status".clone() },
+        },
+    }
+}
+
+fn cleanup_dir(dir: str) needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.remove_tree(dir)?;
+        Result<(), std.sys.IoError>.Ok(())
+    } catch {
+        e => Result<(), std.sys.IoError>.Err(e),
+    }
+    match r {
+        Result.Ok(_) => (),
+        Result.Err(_) => (),
+    }
+}
+
+// Resolve a pasta temporaria do sistema para quem chama fora de tarefa paralela (o servico
+// std.sys.Env nao e Shareable e nao cruza para workers).
+pub fn with_system_tmp(opts: Options) -> Options needs { std.sys.Env } {
+    let out: Options = opts.clone()
+    if out.tmp_base.len == 0u64 { out.tmp_base = std.sys.temp_dir() }
+    out
+}
+
+// Cria uma pasta base privada (0700/POSIX ou DACL protegida no Windows) para as pastas
+// por envio. Chamado fora das tarefas paralelas (precisa de std.Unsafe).
+pub fn prepare_private_base(tmp_base: str) -> Result<str, str>
+    needs {
+        std.sys.Env, std.sys.Random, std.sys.Fs, std.os.Libc,
+        cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+    } {
+    let parent: str = if tmp_base.len == 0u64 { std.sys.temp_dir() } else { tmp_base.clone() }
+    let id: str = match random_hex16() {
+        Option.Some(v) => v,
+        Option.None => return Result.Err("temp_error".clone()),
+    }
+    let dir: str = join_path(parent, "ponte-http-base-${id}")
+    let prep: Result<str, cfg.secure_fs.SecureError> = try {
+        Result<str, cfg.secure_fs.SecureError>.Ok(cfg.secure_fs.prepare_root(dir.clone())?)
+    } catch {
+        e => Result<str, cfg.secure_fs.SecureError>.Err(e),
+    }
+    match prep {
+        Result.Ok(v) => Result.Ok(v),
+        Result.Err(_) => Result.Err("temp_error".clone()),
+    }
+}
+
+pub fn send(req: Request, opts: Options) -> SendResult
+    needs {
+        std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Fs, std.sys.Random
+    } {
+    if !validate_url(req.url) {
+        return SendResult.Failed { reason: "bad_url".clone() }
+    }
+    if req.body.len > opts.max_body {
+        return SendResult.Failed { reason: "body_too_large".clone() }
+    }
+    let cfg_text: str = match curl_config_text(req.headers.clone()) {
+        Option.Some(t) => t,
+        Option.None => return SendResult.Failed { reason: "bad_header".clone() },
+    }
+    let curl_prog: str = if opts.curl_path.len == 0u64 { default_curl_path() } else { opts.curl_path.clone() }
+    if opts.tmp_base.len == 0u64 {
+        return SendResult.Failed { reason: "temp_error".clone() }
+    }
+    let id: str = match random_hex16() {
+        Option.Some(v) => v,
+        Option.None => return SendResult.Failed { reason: "temp_error".clone() },
+    }
+    let dir: str = join_path(opts.tmp_base.clone(), "ponte-http-${id}")
+    let mk: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.create_dir_mode(dir.clone(), 448u32)?;
+        Result<(), std.sys.IoError>.Ok(())
+    } catch {
+        e => Result<(), std.sys.IoError>.Err(e),
+    }
+    match mk {
+        Result.Ok(_) => (),
+        Result.Err(_) => return SendResult.Failed { reason: "temp_error".clone() },
+    }
+    let body_path: str = join_path(dir.clone(), "body")
+    let body_bytes: [u8] = req.body
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result<std.os.Fd, std.sys.IoError>.Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(body_path.clone()), .CreateNew, 384u32)?)
+    } catch {
+        e => Result<std.os.Fd, std.sys.IoError>.Err(e),
+    }
+    let fd: std.os.Fd = match fd_res {
+        Result.Ok(v) => v,
+        Result.Err(_) => {
+            cleanup_dir(dir.clone())
+            return SendResult.Failed { reason: "temp_error".clone() }
+        },
+    }
+    let wr: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, body_bytes)?;
+        Result<(), std.sys.IoError>.Ok(())
+    } catch {
+        e => Result<(), std.sys.IoError>.Err(e),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match wr {
+        Result.Ok(_) => (),
+        Result.Err(_) => {
+            cleanup_dir(dir.clone())
+            return SendResult.Failed { reason: "temp_error".clone() }
+        },
+    }
+    let connect_s: u64 = if opts.connect_timeout_s < 1u64 { 1u64 } else { opts.connect_timeout_s }
+    let max_s: u64 = if opts.max_time_s < 1u64 { 1u64 } else { opts.max_time_s }
+    let args: Vec<str> = Vec.new()
+    args.push("-q")
+    args.push("--config")
+    args.push("-")
+    args.push("--request")
+    args.push("POST")
+    args.push("--data-binary")
+    args.push("@${body_path}")
+    args.push("--proto")
+    args.push("=https,http")
+    args.push("--noproxy")
+    args.push("*")
+    args.push("--silent")
+    args.push("--write-out")
+    args.push("%{http_code}")
+    args.push("--output")
+    args.push(null_output_path())
+    args.push("--connect-timeout")
+    args.push("${connect_s}")
+    args.push("--max-time")
+    args.push("${max_s}")
+    args.push("--user-agent")
+    args.push(USER_AGENT.clone())
+    args.push(req.url.clone())
+    let stdin_bytes: Vec<u8> = std.bytes.of_str(cfg_text)
+    let timeout_ms: u64 = std.u64.saturating_mul(std.u64.saturating_add(max_s, 5u64), 1000u64)
+    let spec: runner.RunSpec = runner.RunSpec {
+        program: curl_prog,
+        args: args,
+        env: minimal_env(dir.clone()),
+        cwd: dir.clone(),
+        stdin: Option.Some(stdin_bytes),
+        timeout_ms: timeout_ms,
+        max_output_bytes: 4096u64,
+        kill_grace_ms: 1000u64,
+    }
+    let res: runner.RunResult = runner.run(spec)
+    cleanup_dir(dir)
+    map_run(res)
+}
+
+// GET sem corpo e com resposta limitada a `opts.max_body` bytes. O corpo e o
+// codigo HTTP vem pelo stdout do curl (`--write-out "\n%{http_code}"`), com
+// limite de saida = max_body + 16: excedente e descartado pelo runner sem
+// crescer a memoria. Sem redirecionamento, sem proxy; cabecalhos (Bearer) so
+// pelo stdin do `--config -`, nunca em argv.
+pub fn get(req: GetRequest, opts: Options) -> GetResult
+    needs {
+        std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Fs, std.sys.Random
+    } {
+    if !validate_url(req.url) {
+        return GetResult.Failed { reason: "bad_url".clone() }
+    }
+    let cfg_text: str = match curl_config_text(req.headers.clone()) {
+        Option.Some(t) => t,
+        Option.None => return GetResult.Failed { reason: "bad_header".clone() },
+    }
+    let curl_prog: str = if opts.curl_path.len == 0u64 { default_curl_path() } else { opts.curl_path.clone() }
+    if opts.tmp_base.len == 0u64 {
+        return GetResult.Failed { reason: "temp_error".clone() }
+    }
+    let id: str = match random_hex16() {
+        Option.Some(v) => v,
+        Option.None => return GetResult.Failed { reason: "temp_error".clone() },
+    }
+    let dir: str = join_path(opts.tmp_base.clone(), "ponte-http-get-${id}")
+    let mk: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.create_dir_mode(dir.clone(), 448u32)?;
+        Result<(), std.sys.IoError>.Ok(())
+    } catch {
+        e => Result<(), std.sys.IoError>.Err(e),
+    }
+    match mk {
+        Result.Ok(_) => (),
+        Result.Err(_) => return GetResult.Failed { reason: "temp_error".clone() },
+    }
+    let connect_s: u64 = if opts.connect_timeout_s < 1u64 { 1u64 } else { opts.connect_timeout_s }
+    let max_s: u64 = if opts.max_time_s < 1u64 { 1u64 } else { opts.max_time_s }
+    let args: Vec<str> = Vec.new()
+    args.push("-q")
+    args.push("--config")
+    args.push("-")
+    args.push("--request")
+    args.push("GET")
+    args.push("--proto")
+    args.push("=https,http")
+    args.push("--noproxy")
+    args.push("*")
+    args.push("--silent")
+    args.push("--write-out")
+    args.push("\n%{http_code}")
+    args.push("--connect-timeout")
+    args.push("${connect_s}")
+    args.push("--max-time")
+    args.push("${max_s}")
+    args.push("--user-agent")
+    args.push(USER_AGENT.clone())
+    args.push(req.url.clone())
+    let stdin_bytes: Vec<u8> = std.bytes.of_str(cfg_text)
+    let timeout_ms: u64 = std.u64.saturating_mul(std.u64.saturating_add(max_s, 5u64), 1000u64)
+    let out_limit: u64 = std.u64.saturating_add(opts.max_body, 16u64)
+    let spec: runner.RunSpec = runner.RunSpec {
+        program: curl_prog,
+        args: args,
+        env: minimal_env(dir.clone()),
+        cwd: dir.clone(),
+        stdin: Option.Some(stdin_bytes),
+        timeout_ms: timeout_ms,
+        max_output_bytes: out_limit,
+        kill_grace_ms: 1000u64,
+    }
+    let res: runner.RunResult = runner.run(spec)
+    cleanup_dir(dir)
+    match res.failure {
+        Option.Some(f) => match f {
+            runner.RunFailure.Spawn { .. } => GetResult.Failed { reason: "spawn".clone() },
+            runner.RunFailure.Timeout { .. } => GetResult.Failed { reason: "timeout".clone() },
+            runner.RunFailure.Cancelled => GetResult.Failed { reason: "cancelled".clone() },
+        },
+        Option.None => {
+            if res.truncated {
+                return GetResult.Failed { reason: "too_large".clone() }
+            }
+            match res.exit_code {
+                Option.Some(code) => {
+                    if code != 0i64 {
+                        if code == 28i64 { return GetResult.Failed { reason: "timeout".clone() } }
+                        return GetResult.Failed { reason: reason_for_code(code) }
+                    }
+                    let raw: str = res.stdout
+                    let rb: [u8] = raw
+                    if rb.len < 4u64 { return GetResult.Failed { reason: "no_status".clone() } }
+                    let code_str: str = slice_str(raw, rb.len - 3u64, rb.len)
+                    let st: Option<u16> = parse_status(code_str)
+                    let status: u16 = match st {
+                        Option.Some(v) => v,
+                        Option.None => return GetResult.Failed { reason: "no_status".clone() },
+                    }
+                    // O curl acrescenta "\n" antes do codigo; o corpo e o prefixo.
+                    let body_end: u64 = if rb.len >= 4u64 && rb[rb.len - 4u64] == 10u8 { rb.len - 4u64 } else { return GetResult.Failed { reason: "no_status".clone() } }
+                    if body_end > opts.max_body {
+                        return GetResult.Failed { reason: "too_large".clone() }
+                    }
+                    let body: str = slice_str(raw, 0u64, body_end)
+                    GetResult.Status { code: status, body: body }
+                },
+                Option.None => GetResult.Failed { reason: "no_status".clone() },
+            }
+        },
+    }
+}

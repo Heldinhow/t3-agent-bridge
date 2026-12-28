@@ -1,0 +1,265 @@
+// Status das threads pelo MCP do T3 Code. Nao le o banco do T3, nao abre
+// WebSocket proprio e nao grava nada: so usa mcp.list_threads e mcp.read_thread
+// com o mcp.TokenSource injetado pelo chamador. Erros nunca carregam token.
+namespace status
+
+pub const SOURCE: str = "mcp"
+pub const MAX_THREADS: u64 = 30u64
+pub const SCHEMA_REMOVED_MESSAGE: str = "o comando schema foi removido: o banco do T3 deixou de ser lido; use status ou health (MCP)"
+
+@derive(std.Eq)
+pub struct StatusError {
+    pub kind: str,
+    pub detail: str,
+}
+
+fn err_from(e: mcp.McpError) -> StatusError {
+    StatusError { kind: mcp.ErrorKind.name(e.kind), detail: e.detail.clone() }
+}
+
+// Codigo de saida no espirito de hellt3r.py: 3 para token ausente/recusado,
+// 4 para falha de MCP/conexao/protocolo.
+pub fn exit_code(e: StatusError) -> i64 {
+    if e.kind == "no_token" || e.kind == "token_refused" || e.kind == "insufficient_scope" {
+        3i64
+    } else {
+        4i64
+    }
+}
+
+// JSON de erro publico e sem segredo. O detalhe vem sempre de palavra fixa do mcp.
+impl std.Show for StatusError {
+    fn show(x: Self, mut s: str) {
+        s.push("StatusError { kind: \"")
+        s.push(x.kind)
+        s.push("\", detail: \"")
+        s.push(x.detail)
+        s.push("\" }")
+    }
+}
+
+pub fn StatusError.json(e: StatusError) -> str {
+    let root = std.json.object()
+    root.push("ok", std.json.Value.Bool { value: false })
+    root.push("source", std.json.Value.Str { value: SOURCE.clone() })
+    root.push("error", std.json.Value.Str { value: e.kind.clone() })
+    root.push("detail", std.json.Value.Str { value: e.detail.clone() })
+    root.finish().encode()
+}
+
+// O comando antigo `schema` nao existe mais. A API nao expoe schema algum: esta
+// funcao existe so para a resposta explicita de remocao, com o motivo.
+pub fn schema_removed_reason() -> str {
+    SCHEMA_REMOVED_MESSAGE.clone()
+}
+
+pub fn schema_removed_json() -> str {
+    let root = std.json.object()
+    root.push("ok", std.json.Value.Bool { value: false })
+    root.push("source", std.json.Value.Str { value: SOURCE.clone() })
+    root.push("error", std.json.Value.Str { value: "schema_removed".clone() })
+    root.push("removed", std.json.Value.Bool { value: true })
+    root.push("message", std.json.Value.Str { value: SCHEMA_REMOVED_MESSAGE.clone() })
+    root.finish().encode()
+}
+
+fn now_iso_utc() -> str needs { std.sys.Clock } {
+    let t: std.time.Timestamp = std.sys.Clock.wall()
+    let dt: std.time.DateTime = std.time.utc(t)
+    let s: str = std.time.format_civil(dt, "%Y-%m-%dT%H:%M:%S")
+    s.push("Z")
+    s
+}
+
+fn empty_summary() -> mcp.ThreadSummary {
+    mcp.ThreadSummary {
+        thread_id: "".clone(),
+        title: "".clone(),
+        status: "".clone(),
+        latest_run_id: Option.None,
+        waiting_for_input: false,
+        is_subagent: false,
+        updated_at: "".clone(),
+        archived_at: Option.None,
+    }
+}
+
+// Monta o JSON de status com o que o MCP oferece:
+// - threads: ate 30 threads nao arquivadas, ocultando subagente sem pendencia;
+//   thread com waiting_for_input entra mesmo alem de 30 e mesmo sendo subagente.
+// - counts.visible_threads: nao arquivadas e nao subagente.
+// - counts.threads_waiting_input: nao arquivadas com waitingForInput verdadeiro
+//   (inclui subagentes). O MCP nao separa aprovacao de pergunta, entao
+//   counts.threads_waiting_approval sai null (nao inventado).
+// - campos por thread que o MCP nao expoe saem null: project_title, branch,
+//   pending_approval_count, pending_user_input_count, latest_user_message_at,
+//   provider. latest_run_id, status/session_status, waiting_for_input,
+//   is_subagent, updated_at vem da listagem; last_error vem de read_thread e o
+//   campo e omitido quando a leitura da thread falha.
+pub fn status_json(base: str, opts: mcp.ClientOptions, stop: std.tasks.CancelToken) -> Result<str, StatusError>
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let list_res: Result<mcp.ThreadList, mcp.McpError> = mcp.list_threads(base.clone(), opts, stop)
+    let list: mcp.ThreadList = match list_res {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(err_from(e)),
+    }
+    let visible: u64 = 0u64
+    let waiting: u64 = 0u64
+    let selected: Vec<mcp.ThreadSummary> = Vec.new()
+    let shown_regular: u64 = 0u64
+    let n: u64 = list.threads.len()
+    let i: u64 = 0u64
+    while i < n {
+        let t: mcp.ThreadSummary = list.threads.get(i) ?? empty_summary()
+        i += 1u64
+        if t.thread_id.len == 0u64 { continue }
+        let archived: bool = t.archived_at is Option.Some { .. }
+        if archived { continue }
+        if !t.is_subagent { visible += 1u64 }
+        if t.waiting_for_input { waiting += 1u64 }
+        if t.is_subagent && !t.waiting_for_input { continue }
+        if t.waiting_for_input {
+            selected.push(t)
+        } else if shown_regular < MAX_THREADS {
+            shown_regular += 1u64
+            selected.push(t)
+        }
+    }
+    let threads_val: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let j: u64 = 0u64
+    let m: u64 = selected.len()
+    while j < m {
+        let t: mcp.ThreadSummary = selected.get(j) ?? empty_summary()
+        j += 1u64
+        let obj = std.json.object()
+        obj.push("thread_id", std.json.Value.Str { value: t.thread_id.clone() })
+        obj.push("title", std.json.Value.Str { value: t.title.clone() })
+        obj.push("status", std.json.Value.Str { value: t.status.clone() })
+        obj.push("session_status", std.json.Value.Str { value: t.status.clone() })
+        match t.latest_run_id {
+            Option.Some(v) => obj.push("latest_run_id", std.json.Value.Str { value: v }),
+            Option.None => obj.push("latest_run_id", std.json.Value.Null),
+        }
+        obj.push("waiting_for_input", std.json.Value.Bool { value: t.waiting_for_input })
+        obj.push("is_subagent", std.json.Value.Bool { value: t.is_subagent })
+        obj.push("updated_at", std.json.Value.Str { value: t.updated_at.clone() })
+        // Campos que o MCP nao expoe neste modulo: null, sem inventar valores.
+        obj.push("project_title", std.json.Value.Null)
+        obj.push("branch", std.json.Value.Null)
+        obj.push("pending_approval_count", std.json.Value.Null)
+        obj.push("pending_user_input_count", std.json.Value.Null)
+        obj.push("latest_user_message_at", std.json.Value.Null)
+        obj.push("provider", std.json.Value.Null)
+        let read_res: Result<mcp.ThreadInfo, mcp.McpError> = mcp.read_thread(base.clone(), t.thread_id.clone(), opts, stop)
+        match read_res {
+            .Ok(info) => match info.last_error {
+                Option.Some(v) => obj.push("last_error", std.json.Value.Str { value: v }),
+                Option.None => obj.push("last_error", std.json.Value.Null),
+            },
+            .Err(_) => (),
+        }
+        threads_val.push(obj.finish())
+    }
+    let counts = std.json.object()
+    counts.push("visible_threads", std.json.Value.from_u64(visible))
+    counts.push("threads_waiting_approval", std.json.Value.Null)
+    counts.push("threads_waiting_input", std.json.Value.from_u64(waiting))
+    let root = std.json.object()
+    root.push("source", std.json.Value.Str { value: SOURCE.clone() })
+    root.push("complete", std.json.Value.Bool { value: list.complete })
+    root.push("total", std.json.Value.from_u64(list.total))
+    root.push("pages", std.json.Value.from_u64(list.pages))
+    root.push("counts", counts.finish())
+    root.push("threads", std.json.Value.List { items: move threads_val })
+    Result.Ok(root.finish().encode())
+}
+
+// Saude pelo MCP: faz uma listagem real com o token do chamador. Nao le banco.
+pub fn health_json(base: str, opts: mcp.ClientOptions, stop: std.tasks.CancelToken) -> Result<str, StatusError>
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let start_ns: u64 = std.sys.Clock.now()
+    let list_res: Result<mcp.ThreadList, mcp.McpError> = mcp.list_threads(base, opts, stop)
+    let end_ns: u64 = std.sys.Clock.now()
+    let elapsed_ms: u64 = if end_ns >= start_ns { (end_ns - start_ns) / 1_000_000u64 } else { 0u64 }
+    match list_res {
+        .Ok(list) => {
+            let root = std.json.object()
+            root.push("ok", std.json.Value.Bool { value: true })
+            root.push("source", std.json.Value.Str { value: SOURCE.clone() })
+            root.push("threads", std.json.Value.from_u64(list.threads.len()))
+            root.push("total", std.json.Value.from_u64(list.total))
+            root.push("pages", std.json.Value.from_u64(list.pages))
+            root.push("complete", std.json.Value.Bool { value: list.complete })
+            root.push("elapsed_ms", std.json.Value.from_u64(elapsed_ms))
+            root.push("checked_at", std.json.Value.Str { value: now_iso_utc() })
+            Result.Ok(root.finish().encode())
+        },
+        .Err(e) => Result.Err(err_from(e)),
+    }
+}
+
+// Classificacao pura do padrao antigo da mailbox: ["python3","hellt3r.py", <cmd>].
+pub fn classify_argv(argv: Vec<str>) -> mailbox.Classification {
+    if argv.len() == 3u64 && argv[0] == "python3" && argv[1] == "hellt3r.py" {
+        let cmd: str = argv[2].clone()
+        if cmd == "schema" || cmd == "health" || cmd == "status" {
+            return mailbox.Classification.Quick { forced_timeout_ms: Option.None }
+        }
+    }
+    mailbox.Classification.Refused { reason: "command not on the allowlist".clone() }
+}
+
+// Traduz o comando antigo (schema|health|status) para o resultado da mailbox.
+// schema: removido com motivo, exit 2 e sem tocar o MCP.
+// status/health: sucesso em stdout JSON com exit 0; falha em stdout JSON de erro
+// com ok=false e exit 3 (token) ou 4 (MCP/conexao).
+pub fn run_command(subcommand: str, base: str, opts: mcp.ClientOptions, stop: std.tasks.CancelToken) -> mailbox.CommandResult
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if subcommand == "schema" {
+        return mailbox.CommandResult.Ran {
+            ok: false,
+            exit_code: Option.Some(2i64),
+            stdout: schema_removed_json(),
+            stderr: "".clone(),
+            truncated: false,
+            error: Option.Some("schema_removed: ${SCHEMA_REMOVED_MESSAGE}"),
+        }
+    }
+    let is_status: bool = subcommand == "status"
+    let is_health: bool = subcommand == "health"
+    if !is_status && !is_health {
+        return mailbox.CommandResult.Failed { error: "unknown reader command".clone() }
+    }
+    let res: Result<str, StatusError> = if is_status {
+        status_json(base, opts, stop)
+    } else {
+        health_json(base, opts, stop)
+    }
+    match res {
+        .Ok(text) => mailbox.CommandResult.Ran {
+            ok: true,
+            exit_code: Option.Some(0i64),
+            stdout: text,
+            stderr: "".clone(),
+            truncated: false,
+            error: Option.None,
+        },
+        .Err(e) => mailbox.CommandResult.Ran {
+            ok: false,
+            exit_code: Option.Some(exit_code(e.clone())),
+            stdout: StatusError.json(e.clone()),
+            stderr: "".clone(),
+            truncated: false,
+            error: Option.Some("${e.kind}: ${e.detail}"),
+        },
+    }
+}
+
+// Executa o argv completo antigo. Classificacao invalida vira Failed com motivo.
+pub fn run_argv(argv: Vec<str>, base: str, opts: mcp.ClientOptions, stop: std.tasks.CancelToken) -> mailbox.CommandResult
+    needs { mcp.TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    match classify_argv(argv.clone()) {
+        mailbox.Classification.Refused { reason } => mailbox.CommandResult.Failed { error: reason },
+        _ => run_command(argv[2].clone(), base, opts, stop),
+    }
+}

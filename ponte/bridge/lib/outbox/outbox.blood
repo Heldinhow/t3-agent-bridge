@@ -1,0 +1,766 @@
+// Filas de saida por canal (webhook): uma fila FIFO e um laco proprio por canal.
+// O banco e um unico Store compartilhado; o mutex so fica preso em operacoes
+// locais do store, nunca durante a rede. Formatos nomeados canonical/muse/max,
+// autenticacao bearer/standard-webhooks e pausa por canal.
+namespace outbox
+
+@derive(std.Eq, std.Show)
+pub struct ChannelSend {
+    pub id: str,
+    pub url: str,
+    pub auth: str,
+    pub format: str,
+    // Raiz da configuracao; o segredo fica em <root>/secrets/<id>.output.
+    pub root: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct OutboxOptions {
+    pub poll_ms: u64 = 100u64,
+    pub backoff_base_ms: u64 = 1_000u64,
+    pub backoff_max_ms: u64 = 60_000u64,
+    pub max_body: u64 = 1_048_576u64,
+    pub connect_timeout_s: u64 = 10u64,
+    pub max_time_s: u64 = 30u64,
+    // Vazios em producao; so opcoes de teste preenchem.
+    pub curl_path: str = "",
+    pub tmp_base: str = "",
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Classification {
+    Success,
+    Retry,
+    Pause,
+}
+
+@derive(std.Eq, std.Show)
+pub enum FormatOutcome {
+    Ok { body: str, event_id: str },
+    Err { reason: str },
+}
+
+pub enum SecretMaterial {
+    Bearer { token: str },
+    StandardWebhooks { key: Vec<u8> },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SecretError {
+    Empty,
+    TooLarge,
+    Invalid,
+    Missing,
+    Unsafe,
+    AuthInvalid,
+}
+
+pub fn secret_error_name(e: SecretError) -> str {
+    match e {
+        SecretError.Empty => "secret_empty".clone(),
+        SecretError.TooLarge => "secret_too_large".clone(),
+        SecretError.Invalid => "secret_invalid".clone(),
+        SecretError.Missing => "secret_missing".clone(),
+        SecretError.Unsafe => "secret_unsafe".clone(),
+        SecretError.AuthInvalid => "secret_auth_invalid".clone(),
+    }
+}
+
+pub enum SecretSlot {
+    Ready { material: SecretMaterial },
+    Failed { reason: str },
+}
+
+pub struct ChannelJob {
+    pub ch: ChannelSend,
+    pub secret: SecretSlot,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ChannelStats {
+    pub id: str,
+    pub delivered: u64,
+    pub failed: u64,
+    pub paused: bool,
+    pub last_reason: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct OutboxStats {
+    pub channels: Vec<ChannelStats>,
+}
+
+// ---------------------------------------------------------------------------
+// Especificacoes a partir da configuracao
+// ---------------------------------------------------------------------------
+
+pub fn config_channels(config: cfg.config.Config, root: str) -> Vec<ChannelSend> {
+    let out: Vec<ChannelSend> = Vec.new()
+    let i: u64 = 0u64
+    while i < config.channels.len() {
+        let ch: cfg.config.Channel = config.channels.get(i) ?? cfg.config.Channel {
+            id: "".clone(), enabled: false, level: "important".clone(), authenticator: true,
+            output: Option.None, input: Option.None,
+        }
+        if ch.enabled {
+            match ch.output {
+                Option.Some(o) => {
+                    if o.adapter == "webhook" {
+                        out.push(ChannelSend {
+                            id: ch.id.clone(),
+                            url: o.url.clone(),
+                            auth: o.auth.clone(),
+                            format: o.format.clone(),
+                            root: root.clone(),
+                        })
+                    }
+                },
+                Option.None => (),
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn options_for_config(config: cfg.config.Config) -> OutboxOptions {
+    let o: OutboxOptions = OutboxOptions {}
+    o.max_body = config.limits.webhook_body_bytes
+    o
+}
+
+pub fn new_stats(channels: Vec<ChannelSend>) -> OutboxStats {
+    let out: Vec<ChannelStats> = Vec.new()
+    let i: u64 = 0u64
+    while i < channels.len() {
+        let ch: ChannelSend = channels.get(i) ?? ChannelSend {
+            id: "".clone(), url: "".clone(), auth: "".clone(), format: "".clone(), root: "".clone(),
+        }
+        out.push(ChannelStats {
+            id: ch.id.clone(), delivered: 0u64, failed: 0u64, paused: false, last_reason: "".clone(),
+        })
+        i += 1u64
+    }
+    OutboxStats { channels: out }
+}
+
+// ---------------------------------------------------------------------------
+// Funcoes puras: backoff, classificacao HTTP, formatos e assinatura
+// ---------------------------------------------------------------------------
+
+// Espera crescente: base * 2^tentativas, limitada ao teto. tentativas = falhas ja sofridas.
+pub fn backoff_delay_ms(attempts: i64, base_ms: u64, max_ms: u64) -> u64 {
+    let cap: u64 = if max_ms < 1u64 { 1u64 } else { max_ms }
+    let base: u64 = if base_ms < 1u64 { 1u64 } else { base_ms }
+    if base >= cap { return cap }
+    let n: u64 = if attempts < 0i64 { 0u64 } else { attempts.to_u64() }
+    let d: u64 = base
+    let i: u64 = 0u64
+    while i < n && i < 63u64 {
+        if d >= cap { return cap }
+        if d > cap / 2u64 { return cap }
+        d = d * 2u64
+        i += 1u64
+    }
+    if d > cap { cap } else { d }
+}
+
+pub fn classify_response(auth: str, result: http_out.SendResult) -> Classification {
+    match result {
+        http_out.SendResult.Failed { reason } => {
+            if reason == "bad_url" || reason == "body_too_large" || reason == "bad_header" {
+                Classification.Pause
+            } else {
+                Classification.Retry
+            }
+        },
+        http_out.SendResult.Status { code } => {
+            let expected: u16 = if auth == "standard-webhooks" {
+                202u16
+            } else if auth == "bearer" {
+                200u16
+            } else {
+                0u16
+            }
+            if expected == 0u16 { return Classification.Pause }
+            if code == expected { return Classification.Success }
+            // 2xx diferente do esperado = configuracao errada: pausa (documentado).
+            if code >= 200u16 && code <= 299u16 { return Classification.Pause }
+            if code == 408u16 || code == 429u16 { return Classification.Retry }
+            if code >= 500u16 && code <= 599u16 { return Classification.Retry }
+            if code >= 400u16 && code <= 499u16 { return Classification.Pause }
+            Classification.Pause
+        },
+    }
+}
+
+fn result_reason(auth: str, result: http_out.SendResult) -> str {
+    match result {
+        http_out.SendResult.Failed { reason } => reason.clone(),
+        http_out.SendResult.Status { code } => {
+            let expected: u16 = if auth == "standard-webhooks" { 202u16 } else if auth == "bearer" { 200u16 } else { 0u16 }
+            if code == expected { "ok".clone() } else { "http_${code}" }
+        },
+    }
+}
+
+pub fn webhook_id_for(event_id: str) -> str {
+    "evt_${event_id}"
+}
+
+pub fn sign_standard(key: [u8], webhook_id: str, timestamp: u64, body: str) -> str {
+    let msg: str = "${webhook_id}.${timestamp}.${body}"
+    let mb: [u8] = msg
+    let mac: [u8; 32] = std.crypto.hmac_sha256(key, mb)
+    let b64: str = std.enc.base64_str(mac, std.enc.Base64.Standard)
+    "v1,${b64}"
+}
+
+fn slice_str(s: str, from: u64, to: u64) -> str {
+    if from >= to || to > s.len { return "".clone() }
+    let b: [u8] = s
+    std.text.from_utf8_slice(b[from..to]) ?? "".clone()
+}
+
+fn trim_eol(s: str) -> str {
+    let b: [u8] = s
+    let start: u64 = 0u64
+    let end: u64 = b.len
+    while start < end && (b[start] == 10u8 || b[start] == 13u8) { start += 1u64 }
+    while end > start && (b[end - 1u64] == 10u8 || b[end - 1u64] == 13u8) { end -= 1u64 }
+    slice_str(s, start, end)
+}
+
+fn bearer_char_ok(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        || c == 46u8 || c == 95u8 || c == 126u8 || c == 43u8 || c == 47u8 || c == 61u8 || c == 45u8
+}
+
+pub fn validate_secret(auth: str, raw: str) -> Result<SecretMaterial, SecretError> {
+    let trimmed: str = trim_eol(raw)
+    if trimmed.len == 0u64 { return Result.Err(SecretError.Empty) }
+    if trimmed.len > 16384u64 { return Result.Err(SecretError.TooLarge) }
+    if auth == "bearer" {
+        let b: [u8] = trimmed
+        let i: u64 = 0u64
+        while i < b.len {
+            if !bearer_char_ok(b[i]) { return Result.Err(SecretError.Invalid) }
+            i += 1u64
+        }
+        Result<SecretMaterial, SecretError>.Ok(SecretMaterial.Bearer { token: trimmed })
+    } else if auth == "standard-webhooks" {
+        if !std.text.starts_with(trimmed, "whsec_") { return Result.Err(SecretError.Invalid) }
+        let sub: str = slice_str(trimmed, 6u64, trimmed.len)
+        if sub.len == 0u64 { return Result.Err(SecretError.Invalid) }
+        let sb: [u8] = sub
+        let dec: Result<Vec<u8>, std.Malformed> = try {
+            Result<Vec<u8>, std.Malformed>.Ok(std.enc.base64_decode_vec(sb, std.enc.Base64.Standard)?)
+        } catch {
+            e => Result<Vec<u8>, std.Malformed>.Err(e),
+        }
+        match dec {
+            Result.Ok(key) => {
+                if key.len() == 0u64 { return Result.Err(SecretError.Invalid) }
+                Result<SecretMaterial, SecretError>.Ok(SecretMaterial.StandardWebhooks { key: key })
+            },
+            Result.Err(_) => Result.Err(SecretError.Invalid),
+        }
+    } else {
+        Result.Err(SecretError.AuthInvalid)
+    }
+}
+
+// Le <root>/secrets/<id>.output com secure_fs (0600/DACL, dono, sem symlink e pasta privada).
+// Retorna codigos fixos, nunca o valor do segredo.
+pub fn read_channel_secret(root: str, id: str, auth: str) -> Result<SecretMaterial, SecretError>
+    needs { std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let rel: str = "secrets/${id}.output"
+    let rr: Result<str, cfg.secure_fs.SecureError> = try {
+        Result<str, cfg.secure_fs.SecureError>.Ok(cfg.secure_fs.read_secret(root.clone(), rel, 16384u64)?)
+    } catch {
+        e => Result<str, cfg.secure_fs.SecureError>.Err(e),
+    }
+    let raw: str = match rr {
+        Result.Ok(s) => s,
+        Result.Err(e) => {
+            if e.code == "too_large" { return Result.Err(SecretError.TooLarge) }
+            else if e.code == "invalid_utf8" { return Result.Err(SecretError.Invalid) }
+            else if e.code == "missing" { return Result.Err(SecretError.Missing) }
+            else { return Result.Err(SecretError.Unsafe) }
+        },
+    }
+    match validate_secret(auth.clone(), raw) {
+        Result.Ok(m) => Result.Ok(m),
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+fn json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0u64
+            while i < n {
+                if keys.get(i) == key { return Option.Some(values.get(i).clone()) }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+fn json_parse(s: str) -> Option<std.json.Value> {
+    let r: Result<std.json.Value, std.json.Bad> = try {
+        Result<std.json.Value, std.json.Bad>.Ok(std.json.Value.parse(s)?)
+    } catch {
+        e => Result<std.json.Value, std.json.Bad>.Err(e),
+    }
+    match r {
+        Result.Ok(v) => Option.Some(v),
+        Result.Err(_) => Option.None,
+    }
+}
+
+fn json_str_field(v: std.json.Value, key: str) -> Option<str> {
+    match json_get(v, key) {
+        Option.Some(x) => match x {
+            std.json.Value.Str { value } => Option.Some(value.clone()),
+            _ => Option.None,
+        },
+        Option.None => Option.None,
+    }
+}
+
+fn canonical_title(root: std.json.Value) -> Option<str> {
+    match json_get(root, "thread") {
+        Option.Some(th) => match json_get(th, "title") {
+            Option.Some(x) => match x {
+                std.json.Value.Str { value } => Option.Some(value.clone()),
+                _ => Option.None,
+            },
+            Option.None => Option.None,
+        },
+        Option.None => Option.None,
+    }
+}
+
+fn canonical_req_kind(root: std.json.Value) -> Option<str> {
+    match json_get(root, "request") {
+        Option.Some(rq) => json_str_field(rq, "kind"),
+        Option.None => Option.None,
+    }
+}
+
+fn canonical_req_field(root: std.json.Value, key: str) -> Option<str> {
+    match json_get(root, "request") {
+        Option.Some(rq) => json_str_field(rq, key),
+        Option.None => Option.None,
+    }
+}
+
+fn event_id_ok(s: str) -> bool {
+    if s.len == 0u64 || s.len > 128u64 { return false }
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c < 33u8 || c > 126u8 || c == 34u8 || c == 92u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn title_value(title: Option<str>) -> std.json.Value {
+    match title {
+        Option.Some(t) => std.json.Value.Str { value: t.clone() },
+        Option.None => std.json.Value.Null,
+    }
+}
+
+// Formatos nomeados:
+// - canonical: devolve o payload gravado byte a byte.
+// - muse: {"type":"event","text":...,"event":"run"|"request","state":...,"title":...};
+//   request.opened vira question (kind question) ou approval; request.resolved vira resolved;
+//   bridge.alert vira event run/state alert (extensao documentada).
+// - max: sete campos do webhook de automacao (type,title,content,numbers,tags,media_url,timestamp).
+pub fn format_payload(format: str, canonical: str) -> FormatOutcome {
+    if !(format == "canonical" || format == "muse" || format == "max") {
+        return FormatOutcome.Err { reason: "unknown_format".clone() }
+    }
+    let root: std.json.Value = match json_parse(canonical.clone()) {
+        Option.Some(v) => v,
+        Option.None => return FormatOutcome.Err { reason: "bad_payload".clone() },
+    }
+    let event_id: str = match json_str_field(root.clone(), "id") {
+        Option.Some(v) => v,
+        Option.None => return FormatOutcome.Err { reason: "bad_payload".clone() },
+    }
+    if !event_id_ok(event_id.clone()) {
+        return FormatOutcome.Err { reason: "bad_payload".clone() }
+    }
+    let typ: str = match json_str_field(root.clone(), "type") {
+        Option.Some(v) => v,
+        Option.None => return FormatOutcome.Err { reason: "bad_payload".clone() },
+    }
+    if format == "canonical" {
+        return FormatOutcome.Ok { body: canonical.clone(), event_id: event_id.clone() }
+    }
+    let text: str = match json_str_field(root.clone(), "text") {
+        Option.Some(v) => v,
+        Option.None => return FormatOutcome.Err { reason: "bad_payload".clone() },
+    }
+    let title: Option<str> = canonical_title(root.clone())
+    if format == "muse" {
+        let event_kind: str = ""
+        let state: str = ""
+        if typ == "run.completed" {
+            event_kind = "run".clone(); state = "completed".clone()
+        } else if typ == "run.failed" {
+            event_kind = "run".clone(); state = "failed".clone()
+        } else if typ == "run.cancelled" {
+            event_kind = "run".clone(); state = "cancelled".clone()
+        } else if typ == "request.opened" {
+            event_kind = "request".clone()
+            let k: str = match canonical_req_kind(root.clone()) {
+                Option.Some(v) => v,
+                Option.None => "".clone(),
+            }
+            if k == "question" { state = "question".clone() } else { state = "approval".clone() }
+        } else if typ == "request.resolved" {
+            event_kind = "request".clone(); state = "resolved".clone()
+        } else if typ == "bridge.alert" {
+            event_kind = "run".clone(); state = "alert".clone()
+        } else {
+            return FormatOutcome.Err { reason: "bad_payload".clone() }
+        }
+        let obj = std.json.object()
+        obj.push("type", std.json.Value.Str { value: "event".clone() })
+        obj.push("text", std.json.Value.Str { value: text.clone() })
+        obj.push("event", std.json.Value.Str { value: event_kind.clone() })
+        obj.push("state", std.json.Value.Str { value: state.clone() })
+        obj.push("title", title_value(title.clone()))
+        return FormatOutcome.Ok { body: obj.finish().encode(), event_id: event_id.clone() }
+    }
+    let occurred: str = match json_str_field(root.clone(), "occurred_at") {
+        Option.Some(v) => v,
+        Option.None => return FormatOutcome.Err { reason: "bad_payload".clone() },
+    }
+    let obj = std.json.object()
+    obj.push("type", std.json.Value.Str { value: typ.clone() })
+    obj.push("title", title_value(title.clone()))
+    obj.push("content", std.json.Value.Str { value: text.clone() })
+    let nums: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    obj.push("numbers", std.json.Value.List { items: move nums })
+    let tags: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    // Layout max (7 campos): ref/code do pedido viajam em tags ("ref:..." / "code:...")
+    // para o leitor do payload sem criar campos fora do contrato do webhook.
+    match canonical_req_field(root.clone(), "ref") {
+        Option.Some(v) => std.buf.push(mut tags, std.json.Value.Str { value: "ref:${v}" }),
+        Option.None => (),
+    }
+    match canonical_req_field(root.clone(), "code") {
+        Option.Some(v) => std.buf.push(mut tags, std.json.Value.Str { value: "code:${v}" }),
+        Option.None => (),
+    }
+    obj.push("tags", std.json.Value.List { items: move tags })
+    obj.push("media_url", std.json.Value.Null)
+    obj.push("timestamp", std.json.Value.Str { value: occurred.clone() })
+    FormatOutcome.Ok { body: obj.finish().encode(), event_id: event_id.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Store sob mutex (somente operacoes locais)
+// ---------------------------------------------------------------------------
+
+fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+fn now_secs() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
+}
+
+fn store_err(e: store.StoreError) -> str {
+    match e {
+        store.StoreError.Corrupt => "store_corrupt", store.StoreError.SchemaTooNew => "store_schema",
+        store.StoreError.Missing => "store_missing", store.StoreError.AlreadyExists => "store_exists",
+        store.StoreError.InvalidInput => "store_invalid", store.StoreError.Busy => "store_busy",
+        store.StoreError.Full => "store_full", store.StoreError.Io => "store_io",
+    }.clone()
+}
+
+fn db_next(db: view std.sync.Shared<std.sync.Mutex<store.Store>>, channel: str, now: i64)
+    -> Result<store.FifoDelivery, store.StoreError> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    std.sync.Shared.with_mutex<store.Store, Result<store.FifoDelivery, store.StoreError>>(db, |mut st: store.Store| -> Result<store.FifoDelivery, store.StoreError> {
+        let r: Result<store.FifoDelivery, store.StoreError> = try {
+            Result<store.FifoDelivery, store.StoreError>.Ok(store.next_delivery_fifo(mut st, channel.clone(), now)?)
+        } catch {
+            e => Result<store.FifoDelivery, store.StoreError>.Err(e),
+        }
+        r
+    })
+}
+
+fn db_mark_delivered(db: view std.sync.Shared<std.sync.Mutex<store.Store>>, channel: str, fact_id: str, now: i64)
+    -> Result<store.MarkResult, store.StoreError> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    std.sync.Shared.with_mutex<store.Store, Result<store.MarkResult, store.StoreError>>(db, |mut st: store.Store| -> Result<store.MarkResult, store.StoreError> {
+        let r: Result<store.MarkResult, store.StoreError> = try {
+            Result<store.MarkResult, store.StoreError>.Ok(store.mark_delivered(mut st, channel.clone(), fact_id.clone(), now)?)
+        } catch {
+            e => Result<store.MarkResult, store.StoreError>.Err(e),
+        }
+        r
+    })
+}
+
+fn db_mark_failed(db: view std.sync.Shared<std.sync.Mutex<store.Store>>, channel: str, fact_id: str, next_attempt: i64)
+    -> Result<store.MarkResult, store.StoreError> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    std.sync.Shared.with_mutex<store.Store, Result<store.MarkResult, store.StoreError>>(db, |mut st: store.Store| -> Result<store.MarkResult, store.StoreError> {
+        let r: Result<store.MarkResult, store.StoreError> = try {
+            Result<store.MarkResult, store.StoreError>.Ok(store.mark_failed(mut st, channel.clone(), fact_id.clone(), next_attempt)?)
+        } catch {
+            e => Result<store.MarkResult, store.StoreError>.Err(e),
+        }
+        r
+    })
+}
+
+fn db_pause(db: view std.sync.Shared<std.sync.Mutex<store.Store>>, channel: str, now: i64)
+    -> Result<(), store.StoreError> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    std.sync.Shared.with_mutex<store.Store, Result<(), store.StoreError>>(db, |mut st: store.Store| -> Result<(), store.StoreError> {
+        let r: Result<(), store.StoreError> = try {
+            store.pause_channel(mut st, channel.clone(), now)?;
+            Result<(), store.StoreError>.Ok(())
+        } catch {
+            e => Result<(), store.StoreError>.Err(e),
+        }
+        r
+    })
+}
+
+fn stats_set(stats: view std.sync.Shared<std.sync.Mutex<OutboxStats>>, id: str, delivered_inc: u64, failed_inc: u64, set_paused: bool, reason: str)
+    needs { std.tasks.Tasks } {
+    std.sync.Shared.with_mutex<OutboxStats, ()>(stats, |mut s: OutboxStats| -> () {
+        let i: u64 = 0u64
+        while i < s.channels.len() {
+            if s.channels[i].id == id {
+                s.channels[i].delivered += delivered_inc
+                s.channels[i].failed += failed_inc
+                if set_paused { s.channels[i].paused = true }
+                if reason.len > 0u64 { s.channels[i].last_reason = reason.clone() }
+                break
+            }
+            i += 1u64
+        }
+    })
+}
+
+fn sat_add_ms(now: i64, delay_ms: u64) -> i64 {
+    let max_safe: i64 = 9_000_000_000_000_000_000i64
+    let delay: i64 = if delay_ms > 9_000_000_000_000_000_000u64 { max_safe } else { delay_ms.to_i64() }
+    if delay >= max_safe || now > max_safe - delay { max_safe } else { now + delay }
+}
+
+// ---------------------------------------------------------------------------
+// Laco de um canal
+// ---------------------------------------------------------------------------
+
+fn worker(
+    db: view std.sync.Shared<std.sync.Mutex<store.Store>>,
+    stats: view std.sync.Shared<std.sync.Mutex<OutboxStats>>,
+    ch: ChannelSend,
+    secret_slot: SecretSlot,
+    opts: OutboxOptions,
+    stop: std.tasks.CancelToken,
+) -> () needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.tasks.Tasks
+} {
+    let secret: SecretMaterial = match secret_slot {
+        SecretSlot.Ready { material } => material,
+        SecretSlot.Failed { reason } => {
+            let _ = db_pause(db, ch.id.clone(), now_ms())
+            stats_set(stats, ch.id.clone(), 0u64, 0u64, true, reason.clone())
+            return ()
+        },
+    }
+    let poll_ms: u64 = if opts.poll_ms < 1u64 { 1u64 } else { opts.poll_ms }
+    let poll_ns: u64 = std.u64.saturating_mul(poll_ms, 1_000_000u64)
+    let running: bool = true
+    while running && !stop.is_cancelled() {
+        let now: i64 = now_ms()
+        let nxt: Result<store.FifoDelivery, store.StoreError> = db_next(db, ch.id.clone(), now)
+        match nxt {
+            Result.Err(e) => {
+                stats_set(stats, ch.id.clone(), 0u64, 1u64, false, store_err(e))
+                if stop.wait_timeout(poll_ns) { break }
+            },
+            Result.Ok(delivery) => match delivery {
+                store.FifoDelivery.Empty => {
+                    if stop.wait_timeout(poll_ns) { break }
+                },
+                store.FifoDelivery.Waiting { due_ms } => {
+                    let wait_ms: u64 = if due_ms > now { (due_ms - now).to_u64() } else { 0u64 }
+                    let wait_ns: u64 = std.u64.saturating_mul(wait_ms, 1_000_000u64)
+                    if wait_ns > 0u64 {
+                        if stop.wait_timeout(wait_ns) { break }
+                    }
+                },
+                store.FifoDelivery.Paused => {
+                    stats_set(stats, ch.id.clone(), 0u64, 0u64, true, "paused".clone())
+                    return ()
+                },
+                store.FifoDelivery.Inactive => {
+                    stats_set(stats, ch.id.clone(), 0u64, 0u64, false, "inactive".clone())
+                    return ()
+                },
+                store.FifoDelivery.UnknownChannel => {
+                    stats_set(stats, ch.id.clone(), 0u64, 0u64, false, "unknown_channel".clone())
+                    return ()
+                },
+                store.FifoDelivery.Item { fact_id, payload, attempts } => {
+                    let fmt: FormatOutcome = format_payload(ch.format.clone(), payload.clone())
+                    let body: str = ""
+                    let event_id: str = ""
+                    let fmt_ok: bool = match fmt {
+                        FormatOutcome.Ok { body: b, event_id: e } => {
+                            body = b
+                            event_id = e
+                            true
+                        },
+                        FormatOutcome.Err { reason } => {
+                            let _ = db_pause(db, ch.id.clone(), now_ms())
+                            stats_set(stats, ch.id.clone(), 0u64, 0u64, true, reason.clone())
+                            false
+                        },
+                    }
+                    if !fmt_ok { return () }
+                    let headers: Vec<http_out.Header> = Vec.new()
+                    match secret.clone() {
+                        SecretMaterial.Bearer { token } => {
+                            headers.push(http_out.Header { name: "Authorization".clone(), value: "Bearer ${token}" })
+                        },
+                        SecretMaterial.StandardWebhooks { key } => {
+                            let wid: str = webhook_id_for(event_id.clone())
+                            let ts: u64 = now_secs()
+                            let sig: str = sign_standard(key.view_of(), wid.clone(), ts, body.clone())
+                            headers.push(http_out.Header { name: "webhook-id".clone(), value: wid })
+                            headers.push(http_out.Header { name: "webhook-timestamp".clone(), value: "${ts}" })
+                            headers.push(http_out.Header { name: "webhook-signature".clone(), value: sig })
+                        },
+                    }
+                    let hreq: http_out.Request = http_out.Request {
+                        url: ch.url.clone(),
+                        body: body.clone(),
+                        headers: headers,
+                    }
+                    let hopts: http_out.Options = http_out.Options {
+                        curl_path: opts.curl_path.clone(),
+                        tmp_base: opts.tmp_base.clone(),
+                        connect_timeout_s: opts.connect_timeout_s,
+                        max_time_s: opts.max_time_s,
+                        max_body: opts.max_body,
+                    }
+                    let hres: http_out.SendResult = http_out.send(hreq, hopts)
+                    let reason_txt: str = result_reason(ch.auth.clone(), hres.clone())
+                    let cls: Classification = classify_response(ch.auth.clone(), hres.clone())
+                    match cls {
+                        Classification.Success => {
+                            let mr: Result<store.MarkResult, store.StoreError> = db_mark_delivered(db, ch.id.clone(), fact_id.clone(), now_ms())
+                            match mr {
+                                Result.Ok(m) => match m {
+                                    store.MarkResult.Marked => stats_set(stats, ch.id.clone(), 1u64, 0u64, false, "ok".clone()),
+                                    store.MarkResult.AlreadyDelivered => stats_set(stats, ch.id.clone(), 1u64, 0u64, false, "ok".clone()),
+                                    store.MarkResult.NotFound => stats_set(stats, ch.id.clone(), 0u64, 1u64, false, "mark_missing".clone()),
+                                },
+                                Result.Err(e) => {
+                                    stats_set(stats, ch.id.clone(), 0u64, 1u64, false, store_err(e))
+                                    if stop.wait_timeout(poll_ns) { break }
+                                },
+                            }
+                        },
+                        Classification.Retry => {
+                            let delay: u64 = backoff_delay_ms(attempts, opts.backoff_base_ms, opts.backoff_max_ms)
+                            let next_at: i64 = sat_add_ms(now_ms(), delay)
+                            let mf: Result<store.MarkResult, store.StoreError> = db_mark_failed(db, ch.id.clone(), fact_id.clone(), next_at)
+                            match mf {
+                                Result.Ok(_) => stats_set(stats, ch.id.clone(), 0u64, 1u64, false, reason_txt.clone()),
+                                Result.Err(e) => stats_set(stats, ch.id.clone(), 0u64, 1u64, false, store_err(e)),
+                            }
+                        },
+                        Classification.Pause => {
+                            let _ = db_pause(db, ch.id.clone(), now_ms())
+                            stats_set(stats, ch.id.clone(), 0u64, 0u64, true, reason_txt.clone())
+                            return ()
+                        },
+                    }
+                },
+            },
+        }
+    }
+}
+
+pub fn run_outbox_stats(
+    move db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    channels: Vec<ChannelSend>,
+    opts: OutboxOptions,
+    stop: std.tasks.CancelToken,
+    move stats: std.sync.Shared<std.sync.Mutex<OutboxStats>>,
+) -> () needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Env,
+    std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks
+} {
+    let opts_ready: OutboxOptions = opts.clone()
+    let base_res: Result<str, str> = http_out.prepare_private_base(opts.tmp_base.clone())
+    let base: str = match base_res {
+        Result.Ok(v) => v,
+        Result.Err(_) => "".clone(),
+    }
+    opts_ready.tmp_base = base.clone()
+    let jobs: Vec<ChannelJob> = Vec.new()
+    let li: u64 = 0u64
+    while li < channels.len() {
+        let ch: ChannelSend = channels.get(li) ?? ChannelSend {
+            id: "".clone(), url: "".clone(), auth: "".clone(), format: "".clone(), root: "".clone(),
+        }
+        let secret: SecretSlot = match read_channel_secret(ch.root.clone(), ch.id.clone(), ch.auth.clone()) {
+            Result.Ok(material) => SecretSlot.Ready { material: material },
+            Result.Err(err) => SecretSlot.Failed { reason: secret_error_name(err) },
+        }
+        jobs.push(ChannelJob { ch: ch, secret: secret })
+        li += 1u64
+    }
+    let n: u64 = jobs.len()
+    std.tasks.parallel_for(n, |idx: u64| {
+        match jobs.get_cloned(idx) {
+            Option.Some(job) => worker(db, stats, job.ch, job.secret, opts_ready.clone(), stop),
+            Option.None => (),
+        }
+    })
+    // Todos os canais podem ter saído (pausados/segredo invalido); o outbox so termina
+    // quando o token de parada cancela.
+    while !stop.is_cancelled() {
+        if stop.wait_timeout(50_000_000u64) { break }
+    }
+    if base.len > 0u64 {
+        let _ = std.sys.Fs.remove_tree(base) ?? ()
+    }
+    std.sync.Shared.release_mutex_with<store.Store>(move db) { move v => store.close_store(move v) }
+    std.sync.Shared.release_mutex<OutboxStats>(move stats)
+}
+
+pub fn run_outbox(
+    move db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    channels: Vec<ChannelSend>,
+    opts: OutboxOptions,
+    stop: std.tasks.CancelToken,
+) -> () needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Env,
+    std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks
+} {
+    let stats: std.sync.Shared<std.sync.Mutex<OutboxStats>> = std.sync.Shared.new_mutex<OutboxStats>(new_stats(channels.clone()))
+    let stats_run: std.sync.Shared<std.sync.Mutex<OutboxStats>> = stats.share()
+    run_outbox_stats(move db, channels, opts, stop, move stats_run)
+    std.sync.Shared.release_mutex<OutboxStats>(move stats)
+}

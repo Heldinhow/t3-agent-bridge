@@ -1,0 +1,320 @@
+// Backend POSIX do runner (macOS e Linux): grupo de processos próprio,
+// SIGTERM -> espera kill_grace_ms -> SIGKILL, como o caminho original do macOS.
+// Fronteira: só este arquivo chama std.sys.ProcSys.kill e formata caminho POSIX.
+namespace runner.posix
+
+const SIGTERM: i32 = 15i32
+const SIGKILL: i32 = 9i32
+// Espera máxima após SIGTERM quando a ponte está encerrando.
+const CANCEL_GRACE_MS: u64 = 2_000u64
+
+fn kill_group(pid: u32, sig: i32) needs { std.sys.ProcSys } {
+    if pid == 0u32 { return }
+    let p: i64 = pid.to_i64()
+    if p > 2147483647i64 { return }
+    let neg: i32 = 0i32 - p.to_i32()
+    provide { std.sys.ProcSys } {
+        let _ = std.sys.ProcSys.kill(neg, sig)
+    }
+}
+
+fn absolute_program(s: str) -> bool {
+    if s.len() == 0u64 || runner.shared.has_nul(s) { return false }
+    let b: [u8] = s
+    b[0] == 47u8
+}
+
+pub fn run(spec: runner.RunSpec) -> runner.RunResult needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys } {
+    if std.os.target() is .Windows {
+        // Só macOS/Linux usam este backend; no Windows quem roda é runner.win.
+        runner.shared.failure_result(runner.RunFailure.Spawn { reason: "posix backend is unavailable on Windows" })
+    } else {
+        if !absolute_program(spec.program) {
+            return runner.shared.failure_result(runner.RunFailure.Spawn { reason: "program must be an absolute path".clone() })
+        }
+        if runner.shared.has_nul(spec.cwd) {
+            return runner.shared.failure_result(runner.RunFailure.Spawn { reason: "cwd contains NUL".clone() })
+        }
+        let cmd: std.sys.Command = std.sys.command(spec.program)
+        for a in spec.args {
+            std.sys.arg(mut cmd, a.clone())
+        }
+        cmd.env = Option.Some(spec.env.clone())
+        if spec.cwd.len() > 0u64 {
+            std.sys.in_dir(mut cmd, spec.cwd)
+        }
+        let stdin_bytes: Option<Vec<u8>> = spec.stdin.clone()
+        let has_stdin: bool = stdin_bytes is Option.Some { .. }
+        let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+            stdin: if has_stdin { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null },
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+            Result.Ok(std.sys.spawn_io(cmd, opts)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        let child: std.sys.IoChild = match move spawned {
+            .Ok(c) => c,
+            .Err(e) => {
+                let why: str = std.text.show(e.kind)
+                return runner.shared.failure_result(runner.RunFailure.Spawn { reason: why })
+            },
+        }
+        let pid: u32 = child.pid()
+        let timeout_ms: u64 = spec.timeout_ms
+        let limit: u64 = spec.max_output_bytes
+        let grace_ms: u64 = spec.kill_grace_ms
+        let start: u64 = std.sys.Clock.now()
+        let timeout_ns: u64 = std.u64.saturating_mul(timeout_ms, 1_000_000u64)
+        let deadline: u64 = runner.shared.sat_add_u64(start, timeout_ns)
+        let phase: u8 = 0u8       // 0 rodando, 1 TERM enviado, 2 KILL enviado, 3 líder terminou
+        let phase_deadline: u64 = 0u64
+        let timed_out: bool = false
+        let cancelled: bool = false
+        let leader_exit: Option<std.sys.Exit> = Option.None
+        let out_eof: bool = false
+        let err_eof: bool = false
+        let total_out: u64 = 0u64
+        let total_err: u64 = 0u64
+        let kept_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if limit < 65536u64 { limit } else { 65536u64 })
+        let kept_err: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if limit < 65536u64 { limit } else { 65536u64 })
+        let out_scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+        let err_scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+        let stdin_pos: u64 = 0u64
+        let stdin_closed: bool = false
+        let stdin_total: u64 = 0u64
+        match stdin_bytes {
+            Option.Some(v) => stdin_total = v.len(),
+            Option.None => (),
+        }
+        loop {
+            let now: u64 = std.sys.Clock.now()
+            let progress: bool = false
+            if phase == 0u8 && std.tasks.scope_cancelled() {
+                // Pede para sair primeiro: o programa pode estar no meio de uma gravação.
+                cancelled = true
+                kill_group(pid, SIGTERM)
+                phase = 1u8
+                let grace: u64 = if grace_ms < CANCEL_GRACE_MS { grace_ms } else { CANCEL_GRACE_MS }
+                phase_deadline = runner.shared.sat_add_u64(now, grace * 1_000_000u64)
+            }
+            if phase == 0u8 && now >= deadline {
+                timed_out = true
+                kill_group(pid, SIGTERM)
+                phase = 1u8
+                phase_deadline = runner.shared.sat_add_u64(now, grace_ms * 1_000_000u64)
+            }
+            if phase == 1u8 && now >= phase_deadline {
+                kill_group(pid, SIGKILL)
+                phase = 2u8
+                phase_deadline = runner.shared.sat_add_u64(now, 500_000_000u64)
+            }
+            if phase == 2u8 && now >= phase_deadline {
+                break
+            }
+            // Neto fora do grupo (setsid) pode segurar os canos: não prende a resposta.
+            if phase == 3u8 && now >= phase_deadline {
+                break
+            }
+            // entrada padrão: só enquanto o processo ainda não foi sinalizado
+            if phase == 0u8 && !stdin_closed && (stdin_total > 0u64 || has_stdin) {
+                match stdin_bytes {
+                    Option.Some(v) => {
+                        if stdin_pos < stdin_total {
+                            let chunk: [u8] = v[stdin_pos..stdin_total]
+                            let wr: Result<u64, std.sys.IoError> = try {
+                                Result.Ok(child.write_some(chunk)?)
+                            } catch {
+                                e => Result.Err(e)
+                            };
+                            match move wr {
+                                .Ok(step) => {
+                                    if step > 0u64 {
+                                        stdin_pos += step
+                                        progress = true
+                                    }
+                                    if stdin_pos >= stdin_total {
+                                        child.close_stdin()
+                                        stdin_closed = true
+                                    }
+                                },
+                                .Err(e) => {
+                                    if e.kind is std.sys.IoKind.WouldBlock {
+                                        ()
+                                    } else {
+                                        child.close_stdin()
+                                        stdin_closed = true
+                                    }
+                                },
+                            }
+                        } else if !stdin_closed {
+                            child.close_stdin()
+                            stdin_closed = true
+                        }
+                    },
+                    Option.None => {
+                        child.close_stdin()
+                        stdin_closed = true
+                    },
+                }
+            }
+            // drena stdout e stderr sem esperar, sem guardar além do limite
+            if !out_eof {
+                out_scratch.clear()
+                let rd: Result<u64, std.sys.IoError> = try {
+                    Result.Ok(child.read_stdout_within(mut out_scratch, 0u64)?)
+                } catch {
+                    e => Result.Err(e)
+                };
+                match move rd {
+                    .Ok(n) => {
+                        if n == 0u64 {
+                            out_eof = true
+                        } else {
+                            total_out = runner.shared.sat_add_u64(total_out, n)
+                            runner.shared.append_kept(mut kept_out, out_scratch.view_of(), limit)
+                            progress = true
+                        }
+                    },
+                    .Err(e) => {
+                        if e.kind is std.sys.IoKind.TimedOut {
+                            ()
+                        } else if std.tasks.scope_cancelled() {
+                            ()
+                        } else {
+                            ()
+                        }
+                    },
+                }
+            }
+            if !err_eof {
+                err_scratch.clear()
+                let rd: Result<u64, std.sys.IoError> = try {
+                    Result.Ok(child.read_stderr_within(mut err_scratch, 0u64)?)
+                } catch {
+                    e => Result.Err(e)
+                };
+                match move rd {
+                    .Ok(n) => {
+                        if n == 0u64 {
+                            err_eof = true
+                        } else {
+                            total_err = runner.shared.sat_add_u64(total_err, n)
+                            runner.shared.append_kept(mut kept_err, err_scratch.view_of(), limit)
+                            progress = true
+                        }
+                    },
+                    .Err(e) => {
+                        if e.kind is std.sys.IoKind.TimedOut {
+                            ()
+                        } else if std.tasks.scope_cancelled() {
+                            ()
+                        } else {
+                            ()
+                        }
+                    },
+                }
+            }
+            if leader_exit is Option.None && phase != 3u8 {
+                let st: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                    Result.Ok(child.try_wait()?)
+                } catch {
+                    e => Result.Err(e)
+                };
+                match move st {
+                    .Ok(v) => match v {
+                        Option.Some(ex) => {
+                            leader_exit = Option.Some(ex)
+                            progress = true
+                            if phase == 0u8 || phase == 1u8 {
+                                // o líder saiu; limpa netos que segurem os canos, como a ponte atual
+                                kill_group(pid, SIGKILL)
+                                phase = 3u8
+                                phase_deadline = runner.shared.sat_add_u64(now, grace_ms * 1_000_000u64)
+                            } else if phase == 2u8 {
+                                phase = 3u8
+                                phase_deadline = runner.shared.sat_add_u64(now, 1_000_000_000u64)
+                            }
+                        },
+                        Option.None => (),
+                    },
+                    .Err(e) => (),
+                }
+            }
+            // No cancelamento as leituras falham e a saída é descartada: não espera o fim dela.
+            if leader_exit is Option.Some { .. } && phase == 3u8 && (cancelled || (out_eof && err_eof)) {
+                break
+            }
+            if phase == 1u8 || phase == 2u8 {
+                if leader_exit is Option.Some { .. } && out_eof && err_eof && phase != 2u8 {
+                    break
+                }
+            }
+            if !progress {
+                std.time.sleep(std.time.millis(5))
+            }
+        }
+        // garante que nenhum processo do grupo fique vivo
+        kill_group(pid, SIGKILL)
+        if leader_exit is Option.None && phase < 3u8 {
+            // espera curta pelo líder depois do KILL para obter o código
+            let wait_until: u64 = runner.shared.sat_add_u64(std.sys.Clock.now(), 1_000_000_000u64)
+            while std.sys.Clock.now() < wait_until {
+                let st: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                    Result.Ok(child.try_wait()?)
+                } catch {
+                    e => Result.Err(e)
+                };
+                match move st {
+                    .Ok(v) => match v {
+                        Option.Some(ex) => { leader_exit = Option.Some(ex); break },
+                        Option.None => (),
+                    },
+                    .Err(e) => (),
+                }
+                std.time.sleep(std.time.millis(5))
+            }
+        }
+        // consome o IoChild (linear): em cancelamento encerra sem drenar; senão fecha e colhe status
+        if cancelled {
+            child.abort()
+        } else {
+            let closed: Result<std.sys.Output, std.sys.IoError> = try {
+                Result.Ok(child.close()?)
+            } catch {
+                e => Result.Err(e)
+            };
+            match move closed {
+                .Ok(o) => {
+                    if leader_exit is Option.None {
+                        leader_exit = Option.Some(o.status)
+                    }
+                },
+                .Err(_) => (),
+            }
+        }
+        let code: Option<i64> = match leader_exit {
+            Option.Some(ex) => runner.shared.exit_to_code(ex),
+            Option.None => Option.None,
+        }
+        let failure: Option<runner.RunFailure> = if timed_out {
+            Option.Some(runner.RunFailure.Timeout { timeout_ms: timeout_ms })
+        } else if cancelled {
+            Option.Some(runner.RunFailure.Cancelled)
+        } else {
+            Option.None
+        }
+        runner.RunResult {
+            ok: !timed_out && !cancelled,
+            exit_code: code,
+            stdout: std.text.from_utf8_lossy(kept_out.view_of()),
+            stderr: std.text.from_utf8_lossy(kept_err.view_of()),
+            truncated: total_out > limit || total_err > limit,
+            failure: failure,
+        }
+    }
+    }

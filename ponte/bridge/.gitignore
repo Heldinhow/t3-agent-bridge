@@ -1,0 +1,27 @@
+# binários
+/app/ponte
+/tests/store/teste
+/tests/cfg/cfgprovar
+/tests/token/prova
+/tests/app/app_teste
+/tests/mailbox/mailbox_prova
+/tests/runner/runner_prova
+/tests/mcp/mcp_prova
+/tests/events/events_prova
+/tests/status/status_prova
+/tests/status/cli_runner
+/tests/t3cli/t3cli_prova
+
+# bancos, temporários e saídas das provas
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+saida.txt
+prova-run/
+work/
+falhas/
+*.log
+
+# binários do Windows
+*.exe
+*.pdb

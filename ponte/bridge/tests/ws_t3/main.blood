@@ -1,0 +1,557 @@
+namespace ws_t3_prova
+
+fn out_line(s: str) needs { std.sys.Stdio } {
+    let line: str = "${s}\n"
+    let _ = std.sys.Stdio.write_out(line) ?? ()
+}
+
+fn clean(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c < 0x20u8 || c == 0x7fu8 {
+            out.push_byte(63u8)
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    let r: Option<str> = try { Option.Some(out.into_str()?) } catch { std.Malformed { .. } => Option.None }
+    match r { .Some(v) => v, .None => "?".clone() }
+}
+
+fn jq(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len + 2u64)
+    out.push_byte(34u8)
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c == 34u8 { out.push_byte(92u8); out.push_byte(34u8) }
+        else if c == 92u8 { out.push_byte(92u8); out.push_byte(92u8) }
+        else if c == 10u8 { out.push_byte(92u8); out.push_byte(110u8) }
+        else if c == 13u8 { out.push_byte(92u8); out.push_byte(114u8) }
+        else if c == 9u8 { out.push_byte(92u8); out.push_byte(116u8) }
+        else if c < 0x20u8 {
+            out.push_byte(92u8); out.push_byte(117u8); out.push_byte(48u8); out.push_byte(48u8)
+            out.push_byte(std.enc.hex_digit_lower(c.to_u64() >> 4u64))
+            out.push_byte(std.enc.hex_digit_lower(c.to_u64() & 15u64))
+        } else { out.push_byte(c) }
+        i += 1u64
+    }
+    out.push_byte(34u8)
+    let r: Option<str> = try { Option.Some(out.into_str()?) } catch { std.Malformed { .. } => Option.None }
+    match r { .Some(v) => v, .None => "\"\"".clone() }
+}
+
+fn str_arg(args: Vec<str>, flag: str, fallback: str) -> str {
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i + 1u64 < n {
+        if args[i] == flag { return args[i + 1u64].clone() }
+        i += 1u64
+    }
+    fallback.clone()
+}
+
+fn has_flag(args: Vec<str>, flag: str) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == flag { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn all_after(args: Vec<str>, flag: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            out.push(args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+layer TokenFile(path: str): mcp.TokenSource needs { std.sys.Fs } {
+    fn token() -> Option<mcp.Token> {
+        let text_opt: Option<str> = try {
+            Option.Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+            std.Malformed { .. } => Option.None,
+        }
+        match text_opt {
+            .Some(t) => {
+                let s: str = t.trim()
+                if s.len == 0u64 { Option.None } else { Option.Some(mcp.Token.from_str(s)) }
+            },
+            .None => Option.None,
+        }
+    }
+}
+
+fn question_chains() -> Vec<ws_t3.Choice> {
+    let out: Vec<ws_t3.Choice> = Vec.new()
+    out.push(ws_t3.Choice { answer: "red".clone(), decision: "".clone(), label: "Vermelho".clone(), description: "cor quente".clone(), warning: "".clone() })
+    out.push(ws_t3.Choice { answer: "blue".clone(), decision: "".clone(), label: "Azul".clone(), description: "cor fria".clone(), warning: "".clone() })
+    out
+}
+
+fn make_item(multi: bool, allow_custom: bool, with_options: bool, qcount: u64) -> ws_t3.TurnItem {
+    let qs: Vec<ws_t3.Question> = Vec.new()
+    let opts: Vec<ws_t3.QuestionOption> = Vec.new()
+    if with_options {
+        opts.push(ws_t3.QuestionOption { label: "Vermelho".clone(), description: "cor quente".clone(), value: Option.Some("red".clone()) })
+        opts.push(ws_t3.QuestionOption { label: "Azul".clone(), description: "cor fria".clone(), value: Option.Some("blue".clone()) })
+        opts.push(ws_t3.QuestionOption { label: "Com valor nulo".clone(), description: "sem value".clone(), value: Option.None })
+    }
+    let i: u64 = 0u64
+    while i < qcount {
+        qs.push(ws_t3.Question {
+            id: "q1".clone(),
+            header: "Cor".clone(),
+            question: "Qual cor?".clone(),
+            options: opts.clone(),
+            multi_select: multi,
+            allow_custom_answer: allow_custom,
+            initial_answer: "".clone(),
+            required: Option.None,
+        })
+        i += 1u64
+    }
+    ws_t3.TurnItem {
+        item_type: "user_input_request".clone(),
+        request_id: "req1".clone(),
+        status: "waiting".clone(),
+        prompt: "".clone(),
+        title: "".clone(),
+        options: Vec.new(),
+        has_options: false,
+        questions: qs,
+    }
+}
+
+fn unit_parse(label: str, rid: str, resp: str, ua: bool) needs { std.sys.Stdio } {
+    match ws_t3.parse_answer(rid, resp, ua) {
+        .Ok(p) => {
+            let d: u64 = if p.is_decision { 1u64 } else { 0u64 }
+            out_line("UNIT parse ${label} ok=1 decision=${d} dec=${clean(p.decision)}")
+        },
+        .Err(e) => out_line("UNIT parse ${label} ok=0 code=${e.code}"),
+    }
+}
+
+fn unit_build(label: str, item: ws_t3.TurnItem, text: str) needs { std.sys.Stdio } {
+    match ws_t3.build_question_answer(item, text) {
+        .Ok(a) => {
+            let kind: str = if a.is_list { "list".clone() } else { "scalar".clone() }
+            out_line("UNIT build ${label} ok=1 kind=${kind} qid=${clean(a.question_id)} values=${clean(ws_t3.question_answer_json(a))}")
+        },
+        .Err(e) => out_line("UNIT build ${label} ok=0 code=${e.code}"),
+    }
+}
+
+fn cmd_unit(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let _ = args
+    unit_parse("approve_ok", "runtime-request:req_1", "approve", true)
+    unit_parse("approve_no_flag", "req_1", "approve", false)
+    unit_parse("deny_ok", "req_1", "deny", true)
+    unit_parse("bad_id_empty", "", "aprove", false)
+    unit_parse("bad_id_dash", "-req", "texto", false)
+    unit_parse("bad_id_space", "req 1", "texto", false)
+    unit_parse("id_long_800", std.text.repeat("a", 800u64), "texto", false)
+    unit_parse("id_long_801", std.text.repeat("a", 801u64), "texto", false)
+    unit_parse("text_ok", "req_1", "  opcao escolhida  ", false)
+    unit_parse("text_empty", "req_1", "   ", false)
+    let nul_s: str = "a"
+    std.text.push_scalar(mut nul_s, 0u32)
+    nul_s.push("b")
+    unit_parse("text_nul", "req_1", nul_s, false)
+    unit_parse("text_dash", "req_1", "  -abc", false)
+    unit_parse("text_long", "req_1", std.text.repeat("x", 4001u64), false)
+    unit_parse("text_4000", "req_1", std.text.repeat("x", 4000u64), false)
+    unit_parse("flag_with_text", "req_1", "texto", true)
+    unit_parse("approve_with_space", "req_1", "approve ", false)
+    match ws_t3.approval_decision("approve".clone()) {
+        .Ok(d) => out_line("UNIT dec approve=${clean(d)}"),
+        .Err(e) => out_line("UNIT dec approve=ERR:${e.code}"),
+    }
+    match ws_t3.approval_decision("deny".clone()) {
+        .Ok(d) => out_line("UNIT dec deny=${clean(d)}"),
+        .Err(e) => out_line("UNIT dec deny=ERR:${e.code}"),
+    }
+    match ws_t3.approval_decision("acceptAlways".clone()) {
+        .Ok(d) => out_line("UNIT dec always=OK:${clean(d)}"),
+        .Err(e) => out_line("UNIT dec always=ERR:${e.code}"),
+    }
+    unit_build("option_value", make_item(false, false, true, 1u64), "red")
+    unit_build("option_label", make_item(false, false, true, 1u64), "Azul")
+    unit_build("option_none_value", make_item(false, false, true, 1u64), "Com valor nulo")
+    unit_build("custom_refused", make_item(false, false, true, 1u64), "verde")
+    unit_build("custom_allowed", make_item(false, true, true, 1u64), "verde")
+    unit_build("multi_option", make_item(true, false, true, 1u64), "red")
+    unit_build("multi_custom_refused", make_item(true, false, true, 1u64), "verde")
+    unit_build("literal_approve_text", make_item(false, true, true, 1u64), "approve")
+    unit_build("multi_question", make_item(false, true, true, 2u64), "red")
+    unit_build("empty_text", make_item(false, true, true, 1u64), "  ")
+    unit_build("dash_text", make_item(false, true, true, 1u64), "-x")
+    unit_build("long_text", make_item(false, true, true, 1u64), std.text.repeat("y", 4001u64))
+    // choices de aprovacao: so accept/decline ofertados; sem options oferece os dois
+    let opts: Vec<ws_t3.TurnOption> = Vec.new()
+    opts.push(ws_t3.TurnOption { decision: "accept".clone(), label: "Permitir".clone(), warning: "cuidado".clone(), scope: "".clone() })
+    opts.push(ws_t3.TurnOption { decision: "acceptForSession".clone(), label: "Sessao".clone(), warning: "".clone(), scope: "".clone() })
+    opts.push(ws_t3.TurnOption { decision: "decline".clone(), label: "Negar".clone(), warning: "".clone(), scope: "".clone() })
+    let cs: Vec<ws_t3.Choice> = ws_t3.approval_choices(opts)
+    let c_empty: ws_t3.Choice = ws_t3.Choice { answer: "".clone(), decision: "".clone(), label: "".clone(), description: "".clone(), warning: "".clone() }
+    let c0: ws_t3.Choice = cs.get(0u64) ?? c_empty.clone()
+    let c1: ws_t3.Choice = cs.get(1u64) ?? c_empty.clone()
+    out_line("UNIT choices count=${cs.len()} first=${clean(c0.answer)} second=${clean(c1.answer)}")
+    let empty_opts: Vec<ws_t3.TurnOption> = Vec.new()
+    let cs2: Vec<ws_t3.Choice> = ws_t3.approval_choices(empty_opts)
+    out_line("UNIT choices_default count=${cs2.len()}")
+    let item = ws_t3.TurnItem { item_type: "approval_request".clone(), request_id: "r".clone(), status: "waiting".clone(), prompt: "rodar".clone(), title: "".clone(), options: opts.clone(), has_options: true, questions: Vec.new() }
+    let ok_a: u64 = if ws_t3.decision_offered(item.clone(), "accept".clone()) { 1u64 } else { 0u64 }
+    let ok_s: u64 = if ws_t3.decision_offered(item.clone(), "acceptForSession".clone()) { 1u64 } else { 0u64 }
+    out_line("UNIT offered accept=${ok_a} session=${ok_s}")
+    let kq: u64 = if ws_t3.projection_kind_is_question("user_input".clone()) { 1u64 } else { 0u64 }
+    let ka: u64 = if ws_t3.projection_kind_is_question("command".clone()) { 1u64 } else { 0u64 }
+    out_line("UNIT kind question=${kq} approval=${ka}")
+    out_line("UNIT_FIM")
+    0u8
+}
+
+fn pend_json(p: ws_t3.PendingRequest) -> str {
+    let s: str = "{\"request_id\":"
+    s.push(jq(p.request_id))
+    s.push(",\"thread_id\":")
+    s.push(jq(p.thread_id))
+    s.push(",\"thread_title\":")
+    s.push(jq(p.thread_title))
+    s.push(",\"kind\":")
+    s.push(jq(p.kind))
+    s.push(",\"provider_kind\":")
+    s.push(jq(p.provider_kind))
+    s.push(",\"summary\":")
+    s.push(jq(p.summary))
+    s.push(",\"answerable\":")
+    s.push(if p.answerable { "true" } else { "false" })
+    s.push(",\"unanswerable_reason\":")
+    s.push(jq(p.unanswerable_reason))
+    s.push(",\"choices\":[")
+    let i: u64 = 0u64
+    while i < p.choices.len() {
+        let c: ws_t3.Choice = p.choices.get(i) ?? ws_t3.Choice { answer: "".clone(), decision: "".clone(), label: "".clone(), description: "".clone(), warning: "".clone() }
+        if i > 0u64 { s.push(",") }
+        s.push("{\"answer\":")
+        s.push(jq(c.answer))
+        s.push(",\"decision\":")
+        s.push(jq(c.decision))
+        s.push(",\"label\":")
+        s.push(jq(c.label))
+        s.push(",\"description\":")
+        s.push(jq(c.description))
+        s.push(",\"warning\":")
+        s.push(jq(c.warning))
+        s.push("}")
+        i += 1u64
+    }
+    s.push("],\"questions\":[")
+    i = 0u64
+    while i < p.questions.len() {
+        let q: ws_t3.Question = p.questions.get(i) ?? ws_t3.Question { id: "".clone(), header: "".clone(), question: "".clone(), options: Vec.new(), multi_select: false, allow_custom_answer: false, initial_answer: "".clone(), required: Option.None }
+        if i > 0u64 { s.push(",") }
+        s.push("{\"id\":")
+        s.push(jq(q.id))
+        s.push(",\"question\":")
+        s.push(jq(q.question))
+        s.push(",\"multi_select\":")
+        s.push(if q.multi_select { "true" } else { "false" })
+        s.push(",\"allow_custom_answer\":")
+        s.push(if q.allow_custom_answer { "true" } else { "false" })
+        s.push("}")
+        i += 1u64
+    }
+    s.push("]}")
+    s
+}
+
+fn cmd_pending(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let base: str = str_arg(args.clone(), "--base", "")
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let stop: std.tasks.CancelToken = src.token()
+    let r: Result<Vec<ws_t3.PendingRequest>, ws_t3.WsError> = ws_t3.pending(base, ws_t3.WsOptions {}, stop)
+    let _ = std.tasks.CancelSource.close(move src)
+    match r {
+        .Err(e) => { out_line("ERR code=${e.code} detail=${clean(e.detail)}"); 2u8 },
+        .Ok(list) => {
+            out_line("PENDING count=${list.len()}")
+            let i: u64 = 0u64
+            while i < list.len() {
+                let p: ws_t3.PendingRequest = list.get(i) ?? ws_t3.PendingRequest { request_id: "".clone(), thread_id: "".clone(), thread_title: "".clone(), kind: "".clone(), provider_kind: "".clone(), summary: "".clone(), choices: Vec.new(), questions: Vec.new(), answerable: false, unanswerable_reason: "".clone() }
+                out_line("PEND ${pend_json(p)}")
+                i += 1u64
+            }
+            0u8
+        },
+    }
+}
+
+fn proj_json(p: ws_t3.ThreadProjection) -> str {
+    let s: str = "{\"thread_id\":"
+    s.push(jq(p.thread_id))
+    s.push(",\"title\":")
+    s.push(jq(p.title))
+    s.push(",\"status\":")
+    s.push(jq(p.status))
+    s.push(",\"runtime_requests\":[")
+    let i: u64 = 0u64
+    while i < p.runtime_requests.len() {
+        let r: ws_t3.RuntimeRequest = p.runtime_requests.get(i) ?? ws_t3.RuntimeRequest { id: "".clone(), kind: "".clone(), status: "".clone(), decision: Option.None, capability_type: "".clone(), capability_reason: "".clone(), resolved_at: Option.None, answers: Vec.new() }
+        if i > 0u64 { s.push(",") }
+        s.push("{\"id\":")
+        s.push(jq(r.id))
+        s.push(",\"kind\":")
+        s.push(jq(r.kind))
+        s.push(",\"status\":")
+        s.push(jq(r.status))
+        s.push(",\"decision\":")
+        match r.decision.clone() { .Some(d) => { s.push(jq(d)) }, .None => { s.push("null") } }
+        s.push(",\"capability_type\":")
+        s.push(jq(r.capability_type))
+        s.push(",\"capability_reason\":")
+        s.push(jq(r.capability_reason))
+        s.push(",\"answers\":[")
+        let j: u64 = 0u64
+        while j < r.answers.len() {
+            let a: ws_t3.AnswerEntry = r.answers.get(j) ?? ws_t3.AnswerEntry { question_id: "".clone(), values: Vec.new(), is_list: false }
+            if j > 0u64 { s.push(",") }
+            s.push("{\"question_id\":")
+            s.push(jq(a.question_id))
+            s.push(",\"is_list\":")
+            s.push(if a.is_list { "true" } else { "false" })
+            s.push(",\"values\":[")
+            let k: u64 = 0u64
+            while k < a.values.len() {
+                if k > 0u64 { s.push(",") }
+                s.push(jq(a.values.get(k) ?? "".clone()))
+                k += 1u64
+            }
+            s.push("]}")
+            j += 1u64
+        }
+        s.push("]}")
+        i += 1u64
+    }
+    s.push("],\"turn_items\":[")
+    i = 0u64
+    while i < p.turn_items.len() {
+        let it: ws_t3.TurnItem = p.turn_items.get(i) ?? ws_t3.TurnItem { item_type: "".clone(), request_id: "".clone(), status: "".clone(), prompt: "".clone(), title: "".clone(), options: Vec.new(), has_options: false, questions: Vec.new() }
+        if i > 0u64 { s.push(",") }
+        s.push("{\"type\":")
+        s.push(jq(it.item_type))
+        s.push(",\"request_id\":")
+        s.push(jq(it.request_id))
+        s.push(",\"status\":")
+        s.push(jq(it.status))
+        s.push(",\"prompt\":")
+        s.push(jq(it.prompt))
+        s.push(",\"title\":")
+        s.push(jq(it.title))
+        s.push(",\"has_options\":")
+        s.push(if it.has_options { "true" } else { "false" })
+        s.push(",\"options\":[")
+        let j: u64 = 0u64
+        while j < it.options.len() {
+            let o: ws_t3.TurnOption = it.options.get(j) ?? ws_t3.TurnOption { decision: "".clone(), label: "".clone(), warning: "".clone(), scope: "".clone() }
+            if j > 0u64 { s.push(",") }
+            s.push("{\"decision\":")
+            s.push(jq(o.decision))
+            s.push(",\"label\":")
+            s.push(jq(o.label))
+            s.push(",\"warning\":")
+            s.push(jq(o.warning))
+            s.push("}")
+            j += 1u64
+        }
+        s.push("],\"questions\":[")
+        j = 0u64
+        while j < it.questions.len() {
+            let q: ws_t3.Question = it.questions.get(j) ?? ws_t3.Question { id: "".clone(), header: "".clone(), question: "".clone(), options: Vec.new(), multi_select: false, allow_custom_answer: false, initial_answer: "".clone(), required: Option.None }
+            if j > 0u64 { s.push(",") }
+            s.push("{\"id\":")
+            s.push(jq(q.id))
+            s.push(",\"question\":")
+            s.push(jq(q.question))
+            s.push(",\"multi_select\":")
+            s.push(if q.multi_select { "true" } else { "false" })
+            s.push(",\"allow_custom_answer\":")
+            s.push(if q.allow_custom_answer { "true" } else { "false" })
+            s.push(",\"options\":[")
+            let k: u64 = 0u64
+            while k < q.options.len() {
+                let o: ws_t3.QuestionOption = q.options.get(k) ?? ws_t3.QuestionOption { label: "".clone(), description: "".clone(), value: Option.None }
+                if k > 0u64 { s.push(",") }
+                s.push("{\"label\":")
+                s.push(jq(o.label))
+                s.push(",\"description\":")
+                s.push(jq(o.description))
+                s.push(",\"value\":")
+                match o.value { .Some(v) => { s.push(jq(v)) }, .None => { s.push("null") } }
+                s.push("}")
+                k += 1u64
+            }
+            s.push("]}")
+            j += 1u64
+        }
+        s.push("]}")
+        i += 1u64
+    }
+    s.push("]}")
+    s
+}
+
+fn cmd_projection(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let base: str = str_arg(args.clone(), "--base", "")
+    let tid: str = str_arg(args.clone(), "--thread-id", "")
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let stop: std.tasks.CancelToken = src.token()
+    let r: Result<ws_t3.ThreadProjection, ws_t3.WsError> = ws_t3.projection(base, tid, ws_t3.WsOptions {}, stop)
+    let _ = std.tasks.CancelSource.close(move src)
+    match r {
+        .Err(e) => { out_line("ERR code=${e.code} detail=${clean(e.detail)}"); 2u8 },
+        .Ok(p) => { out_line("PROJECTION ${proj_json(p)}"); 0u8 },
+    }
+}
+
+fn show_resp(label: str, r: Result<ws_t3.RespondResult, ws_t3.WsError>) -> u8 needs { std.sys.Stdio } {
+    match r {
+        .Err(e) => { out_line("ERR code=${e.code} detail=${clean(e.detail)}"); 2u8 },
+        .Ok(x) => {
+            match x {
+                ws_t3.RespondResult.Success { sequence } => out_line("RESP class=success sequence=${sequence}"),
+                ws_t3.RespondResult.FailureResolved => out_line("RESP class=failure_resolved"),
+                ws_t3.RespondResult.FailureNotFound => out_line("RESP class=failure_not_found"),
+                ws_t3.RespondResult.FailureCancelled => out_line("RESP class=failure_cancelled"),
+                ws_t3.RespondResult.FailureExpired => out_line("RESP class=failure_expired"),
+                ws_t3.RespondResult.FailurePreviouslyRejected { detail } => out_line("RESP class=failure_previously_rejected detail=${clean(detail)}"),
+                ws_t3.RespondResult.FailureNotResumable { reason } => out_line("RESP class=failure_not_resumable reason=${clean(reason)}"),
+                ws_t3.RespondResult.FailureOther { detail } => out_line("RESP class=failure_other detail=${clean(detail)}"),
+                ws_t3.RespondResult.Transport { reason } => out_line("RESP class=transport reason=${clean(reason)}"),
+            }
+            0u8
+        },
+    }
+}
+
+fn cmd_respond_approval(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let base: str = str_arg(args.clone(), "--base", "")
+    let tid: str = str_arg(args.clone(), "--thread-id", "")
+    let rid: str = str_arg(args.clone(), "--request-id", "")
+    let dec: str = str_arg(args.clone(), "--decision", "")
+    let cid: str = str_arg(args.clone(), "--command-id", "")
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let stop: std.tasks.CancelToken = src.token()
+    let r: Result<ws_t3.RespondResult, ws_t3.WsError> = ws_t3.respond_approval(base, tid, rid, dec, cid, ws_t3.WsOptions {}, stop)
+    let _ = std.tasks.CancelSource.close(move src)
+    show_resp("approval".clone(), r)
+}
+
+fn cmd_respond_question(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let base: str = str_arg(args.clone(), "--base", "")
+    let tid: str = str_arg(args.clone(), "--thread-id", "")
+    let rid: str = str_arg(args.clone(), "--request-id", "")
+    let qid: str = str_arg(args.clone(), "--question-id", "")
+    let cid: str = str_arg(args.clone(), "--command-id", "")
+    let vals: Vec<str> = all_after(args.clone(), "--value")
+    let a: ws_t3.QuestionAnswer = ws_t3.QuestionAnswer { question_id: qid, values: vals.clone(), is_list: vals.len() > 1u64 }
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let stop: std.tasks.CancelToken = src.token()
+    let r: Result<ws_t3.RespondResult, ws_t3.WsError> = ws_t3.respond_question(base, tid, rid, a, cid, ws_t3.WsOptions {}, stop)
+    let _ = std.tasks.CancelSource.close(move src)
+    show_resp("question".clone(), r)
+}
+
+fn cmd_respond_question_text(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let base: str = str_arg(args.clone(), "--base", "")
+    let tid: str = str_arg(args.clone(), "--thread-id", "")
+    let rid: str = str_arg(args.clone(), "--request-id", "")
+    let text: str = str_arg(args.clone(), "--text", "")
+    let cid: str = str_arg(args.clone(), "--command-id", "")
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let stop: std.tasks.CancelToken = src.token()
+    let pr: Result<ws_t3.ThreadProjection, ws_t3.WsError> = ws_t3.projection(base.clone(), tid.clone(), ws_t3.WsOptions {}, stop)
+    match pr {
+        .Err(e) => { let _ = std.tasks.CancelSource.close(move src); out_line("ERR code=${e.code} detail=${clean(e.detail)}"); return 2u8 },
+        .Ok(p) => {
+            let found: Option<ws_t3.TurnItem> = Option.None
+            let i: u64 = 0u64
+            while i < p.turn_items.len() {
+                let it: ws_t3.TurnItem = p.turn_items.get(i) ?? ws_t3.TurnItem { item_type: "".clone(), request_id: "".clone(), status: "".clone(), prompt: "".clone(), title: "".clone(), options: Vec.new(), has_options: false, questions: Vec.new() }
+                if it.item_type == "user_input_request" && it.request_id == rid { found = Option.Some(it) }
+                i += 1u64
+            }
+            let item: ws_t3.TurnItem = match found {
+                .Some(x) => x,
+                .None => { let _ = std.tasks.CancelSource.close(move src); out_line("ERR code=DETAILS_UNAVAILABLE detail=sem item"); return 2u8 },
+            }
+            let ans: ws_t3.QuestionAnswer = match ws_t3.build_question_answer(item, text) {
+                .Ok(a) => a,
+                .Err(e) => { let _ = std.tasks.CancelSource.close(move src); out_line("ERR code=${e.code} detail=${clean(e.detail)}"); return 2u8 },
+            }
+            let r: Result<ws_t3.RespondResult, ws_t3.WsError> = ws_t3.respond_question(base, tid, rid, ans, cid, ws_t3.WsOptions {}, stop)
+            let _ = std.tasks.CancelSource.close(move src)
+            show_resp("question_text".clone(), r)
+        },
+    }
+}
+
+fn dispatch(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    if args.len() == 0u64 {
+        out_line("ERROR usage=no_command")
+        return 2u8
+    }
+    let cmd: str = args[0].clone()
+    let rest: Vec<str> = Vec.new()
+    let i: u64 = 1u64
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i += 1u64
+    }
+    if cmd == "unit" { return cmd_unit(rest) }
+    if cmd == "pending" { return cmd_pending(rest) }
+    if cmd == "projection" { return cmd_projection(rest) }
+    if cmd == "respond-approval" { return cmd_respond_approval(rest) }
+    if cmd == "respond-question" { return cmd_respond_question(rest) }
+    if cmd == "respond-question-text" { return cmd_respond_question_text(rest) }
+    out_line("ERROR usage=unknown_command cmd=${clean(cmd)}")
+    2u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args0: Vec<str> = std.os.args()
+    let token_path: str = str_arg(args0, "--token-file", "")
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            http.LiteralLookup,
+            std.tasks.PoolTasks,
+            TokenFile(token_path),
+        } {
+            let args: Vec<str> = std.os.args()
+            dispatch(args)
+        }
+    }
+}

@@ -1,0 +1,251 @@
+namespace events_prova
+
+fn show_title(label: str, raw: str) needs { std.sys.Stdio } {
+    match events.clean_title(raw) {
+        .Some(v) => out_line("TITLE ${label} [${clean(v)}]"),
+        .None => out_line("TITLE ${label} NONE"),
+    }
+}
+
+fn cat3(a: str, c: u32, z: str) -> str {
+    let s: str = a.clone()
+    std.text.push_scalar(mut s, c)
+    s.push(z.clone())
+    s
+}
+
+fn level_name(l: events.Level) -> str {
+    match l {
+        events.Level.All => "all",
+        events.Level.Important => "important",
+        events.Level.Requests => "requests",
+    }
+}
+
+fn show_text(loc: events.Locale, t: events.NoticeType, variant: str, title: Option<str>, kind: str, alert: str) needs { std.sys.Stdio } {
+    let loc_s: str = match loc { events.Locale.PtBr => "pt-BR", events.Locale.En => "en" }
+    let txt: str = events.render_text(loc, t, title, kind, alert)
+    out_line("TEXT ${loc_s} ${events.notice_tag(t)} ${variant} [${clean(txt)}]")
+}
+
+fn show_payload(t: events.NoticeType, kind: Option<str>, fact_id: str, title: Option<str>) needs { std.sys.Stdio } {
+    let txt: str = events.render_text(events.Locale.PtBr, t, title.clone(), "question".clone(), "unreachable".clone())
+    let json: str = if t is events.NoticeType.RequestOpened && !fact_id.starts_with("thread.waiting:") {
+        let k: str = match kind { .Some(v) => v, .None => "unknown".clone() }
+        events.request_payload_json(fact_id.clone(), "2026-12-27T12:34:56.789Z".clone(), title, k, txt, "r_1234abcd".clone(), "ABCD2345".clone(), "2026-12-28T12:34:56.789Z".clone())
+    } else {
+        events.payload_json(fact_id.clone(), t, "2026-12-27T12:34:56.789Z".clone(), title, kind, txt)
+    }
+    let kl: str = match kind {
+        .Some(k) => k.clone(),
+        .None => "-".clone(),
+    }
+    out_line("PAYLOAD ${events.notice_tag(t)} ${kl} ${json}")
+}
+
+fn cmd_unit(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let _ = args
+    // ---- titulos ----
+    show_title("ascii", "Relatório de vendas")
+    show_title("double_quotes", "A \"x\" B")
+    let curly: str = "oi"
+    let curly2: str = std.text.with_capacity(8u64)
+    std.text.push_scalar(mut curly2, 0x201Cu32)
+    curly2.push(curly)
+    std.text.push_scalar(mut curly2, 0x201Du32)
+    show_title("curly_quotes2", curly2)
+    let guil: str = std.text.with_capacity(8u64)
+    std.text.push_scalar(mut guil, 0xABu32)
+    guil.push("oi")
+    std.text.push_scalar(mut guil, 0xBBu32)
+    show_title("guillemets", guil)
+    let ctrl: str = "a"
+    std.text.push_scalar(mut ctrl, 7u32)
+    ctrl.push("b")
+    std.text.push_scalar(mut ctrl, 27u32)
+    ctrl.push("c")
+    std.text.push_scalar(mut ctrl, 127u32)
+    ctrl.push("d")
+    show_title("controls", ctrl)
+    let bidi: str = "a"
+    std.text.push_scalar(mut bidi, 0x202Eu32)
+    bidi.push("b")
+    std.text.push_scalar(mut bidi, 0x202Cu32)
+    std.text.push_scalar(mut bidi, 0x2066u32)
+    bidi.push("c")
+    show_title("bidi", bidi)
+    let zw: str = "a"
+    std.text.push_scalar(mut zw, 0x200Bu32)
+    zw.push("b")
+    std.text.push_scalar(mut zw, 0x200Du32)
+    zw.push("c")
+    std.text.push_scalar(mut zw, 0xFEFFu32)
+    zw.push("d")
+    std.text.push_scalar(mut zw, 0xADu32)
+    zw.push("e")
+    show_title("zero_width", zw)
+    let var: str = "a"
+    std.text.push_scalar(mut var, 0xFE0Fu32)
+    var.push("b")
+    std.text.push_scalar(mut var, 0xE0020u32)
+    var.push("c")
+    show_title("variation_tags", var)
+    show_title("spaces", "  a\t\n b\r\n  c  ")
+    let nb: str = "a"
+    std.text.push_scalar(mut nb, 0xA0u32)
+    std.text.push_scalar(mut nb, 0x3000u32)
+    nb.push("b")
+    show_title("nbsp_ideographic", nb)
+    let only: str = " \t"
+    std.text.push_scalar(mut only, 0x200Bu32)
+    only.push("\n")
+    show_title("only_ws_ctrl", only)
+    show_title("empty", "")
+    let trim80: str = std.text.repeat("a", 79u64)
+    trim80.push(" b")
+    show_title("trim_after_80", trim80)
+    show_title("trunc80", std.text.repeat("a", 100u64))
+    show_title("trunc_utf8", std.text.repeat("é", 90u64))
+    let fam: str = "a"
+    std.text.push_scalar(mut fam, 0x1F468u32)
+    std.text.push_scalar(mut fam, 0x200Du32)
+    std.text.push_scalar(mut fam, 0x1F469u32)
+    fam.push("b")
+    show_title("emoji_zwj", fam)
+    show_title("newline_mid", "x\ny")
+    let q80: str = std.text.repeat("a", 78u64)
+    q80.push("\"b")
+    show_title("quote_at_80", q80)
+    show_title("cjk", "日本語のタイトル")
+    let pua: str = "a"
+    std.text.push_scalar(mut pua, 0xE000u32)
+    pua.push("b")
+    show_title("private_use", pua)
+    // limite: 80 caracteres exatos com espaco interno
+    let exact: str = std.text.repeat("b", 40u64)
+    exact.push(" ")
+    exact.push(std.text.repeat("c", 39u64))
+    show_title("exact80", exact)
+
+    // ---- catalogos de texto ----
+    let t1: Option<str> = events.clean_title("Implantação")
+    show_text(events.Locale.PtBr, events.NoticeType.RunCompleted, "title", t1.clone(), "", "")
+    show_text(events.Locale.PtBr, events.NoticeType.RunCompleted, "generic", Option.None, "", "")
+    show_text(events.Locale.En, events.NoticeType.RunCompleted, "title", t1.clone(), "", "")
+    show_text(events.Locale.En, events.NoticeType.RunCompleted, "generic", Option.None, "", "")
+    show_text(events.Locale.PtBr, events.NoticeType.RunFailed, "title", t1.clone(), "", "")
+    show_text(events.Locale.PtBr, events.NoticeType.RunFailed, "generic", Option.None, "", "")
+    show_text(events.Locale.En, events.NoticeType.RunFailed, "title", t1.clone(), "", "")
+    show_text(events.Locale.En, events.NoticeType.RunFailed, "generic", Option.None, "", "")
+    show_text(events.Locale.PtBr, events.NoticeType.RunCancelled, "title", t1.clone(), "", "")
+    show_text(events.Locale.PtBr, events.NoticeType.RunCancelled, "generic", Option.None, "", "")
+    show_text(events.Locale.En, events.NoticeType.RunCancelled, "title", t1.clone(), "", "")
+    show_text(events.Locale.En, events.NoticeType.RunCancelled, "generic", Option.None, "", "")
+    show_text(events.Locale.PtBr, events.NoticeType.RequestOpened, "question_title", t1.clone(), "question", "")
+    show_text(events.Locale.PtBr, events.NoticeType.RequestOpened, "question_generic", Option.None, "question", "")
+    show_text(events.Locale.En, events.NoticeType.RequestOpened, "question_title", t1.clone(), "question", "")
+    show_text(events.Locale.En, events.NoticeType.RequestOpened, "question_generic", Option.None, "question", "")
+    show_text(events.Locale.PtBr, events.NoticeType.RequestOpened, "approval_title", t1.clone(), "approval", "")
+    show_text(events.Locale.PtBr, events.NoticeType.RequestOpened, "approval_generic", Option.None, "approval", "")
+    show_text(events.Locale.En, events.NoticeType.RequestOpened, "approval_title", t1.clone(), "approval", "")
+    show_text(events.Locale.En, events.NoticeType.RequestOpened, "approval_generic", Option.None, "approval", "")
+    show_text(events.Locale.PtBr, events.NoticeType.RequestOpened, "unknown_title", t1.clone(), "unknown", "")
+    show_text(events.Locale.En, events.NoticeType.RequestOpened, "unknown_generic", Option.None, "unknown", "")
+    show_text(events.Locale.PtBr, events.NoticeType.RequestResolved, "title", t1.clone(), "question", "")
+    show_text(events.Locale.PtBr, events.NoticeType.RequestResolved, "generic", Option.None, "approval", "")
+    show_text(events.Locale.En, events.NoticeType.RequestResolved, "title", t1.clone(), "question", "")
+    show_text(events.Locale.En, events.NoticeType.RequestResolved, "generic", Option.None, "approval", "")
+    show_text(events.Locale.PtBr, events.NoticeType.BridgeAlert, "unreachable", Option.None, "", "unreachable")
+    show_text(events.Locale.PtBr, events.NoticeType.BridgeAlert, "token_refused", Option.None, "", "token_refused")
+    show_text(events.Locale.PtBr, events.NoticeType.BridgeAlert, "insufficient_scope", Option.None, "", "insufficient_scope")
+    show_text(events.Locale.PtBr, events.NoticeType.BridgeAlert, "protocol_incompatible", Option.None, "", "protocol_incompatible")
+    show_text(events.Locale.PtBr, events.NoticeType.BridgeAlert, "recovered", Option.None, "", "recovered")
+    show_text(events.Locale.PtBr, events.NoticeType.BridgeAlert, "other", None_opt(), "", "other")
+    show_text(events.Locale.En, events.NoticeType.BridgeAlert, "unreachable", Option.None, "", "unreachable")
+    show_text(events.Locale.En, events.NoticeType.BridgeAlert, "token_refused", Option.None, "", "token_refused")
+    show_text(events.Locale.En, events.NoticeType.BridgeAlert, "insufficient_scope", Option.None, "", "insufficient_scope")
+    show_text(events.Locale.En, events.NoticeType.BridgeAlert, "protocol_incompatible", Option.None, "", "protocol_incompatible")
+    show_text(events.Locale.En, events.NoticeType.BridgeAlert, "recovered", Option.None, "", "recovered")
+    show_text(events.Locale.En, events.NoticeType.BridgeAlert, "other", None_opt(), "", "other")
+
+    // ---- niveis: tipo x nivel ----
+    let types: Vec<events.NoticeType> = Vec.new()
+    types.push(events.NoticeType.RunCompleted)
+    types.push(events.NoticeType.RunFailed)
+    types.push(events.NoticeType.RunCancelled)
+    types.push(events.NoticeType.RequestOpened)
+    types.push(events.NoticeType.RequestResolved)
+    types.push(events.NoticeType.BridgeAlert)
+    let levels: Vec<events.Level> = Vec.new()
+    levels.push(events.Level.All)
+    levels.push(events.Level.Important)
+    levels.push(events.Level.Requests)
+    let ti: u64 = 0u64
+    while ti < types.len() {
+        let nt: events.NoticeType = types.get(ti) ?? events.NoticeType.RunCompleted
+        let li: u64 = 0u64
+        while li < levels.len() {
+            let lv: events.Level = levels.get(li) ?? events.Level.All
+            let ok: u64 = if events.allowed(lv, nt) { 1u64 } else { 0u64 }
+            out_line("LEVEL ${events.notice_tag(nt)} ${level_name(lv)} ${ok}")
+            li += 1u64
+        }
+        ti += 1u64
+    }
+
+    // ---- payload canonico ----
+    let ttl: Option<str> = events.clean_title("Título \"limpo\"")
+    let running: str = "thread.run_settled:run-SECRET-42"
+    show_payload(events.NoticeType.RunCompleted, Option.None, running.clone(), ttl.clone())
+    show_payload(events.NoticeType.RunFailed, Option.None, "thread.run_settled:run-SECRET-43", ttl.clone())
+    show_payload(events.NoticeType.RunCancelled, Option.None, "thread.run_settled:run-SECRET-44", Option.None)
+    show_payload(events.NoticeType.RequestOpened, Option.Some("question".clone()), "thread.needs_input:req-SECRET-77", ttl.clone())
+    show_payload(events.NoticeType.RequestOpened, Option.Some("approval".clone()), "thread.needs_input:req-SECRET-78", ttl.clone())
+    show_payload(events.NoticeType.RequestOpened, Option.Some("unknown".clone()), "thread.waiting:thread-SECRET-9:run-SECRET-50", ttl.clone())
+    show_payload(events.NoticeType.RequestResolved, Option.Some("approval".clone()), "thread.input_resolved:req-SECRET-77", ttl.clone())
+    show_payload(events.NoticeType.RequestResolved, Option.Some("unknown".clone()), "thread.input_resolved:req-SECRET-79", Option.None)
+    show_payload(events.NoticeType.BridgeAlert, Option.None, "bridge.alert:unreachable:1", Option.None)
+
+    // ---- helpers ----
+    let oc = events.outcome_notice("completed")
+    let of = events.outcome_notice("failed")
+    let oca = events.outcome_notice("cancelled")
+    let oi = events.outcome_notice("interrupted")
+    let oo = events.outcome_notice("weird")
+    out_line("HELP outcome_completed=${out_tag(oc)}")
+    out_line("HELP outcome_failed=${out_tag(of)}")
+    out_line("HELP outcome_cancelled=${out_tag(oca)}")
+    out_line("HELP outcome_interrupted=${out_tag(oi)}")
+    out_line("HELP outcome_other=${out_tag(oo)}")
+    let k1 = events.normalize_kind("user_input")
+    let k2 = events.normalize_kind("approval")
+    let k3 = events.normalize_kind("command")
+    let k4 = events.normalize_kind("mcp-elicitation")
+    let k5 = events.normalize_kind("question")
+    let k6 = events.normalize_kind("strange-kind")
+    out_line("HELP kind_user_input=${k1}")
+    out_line("HELP kind_approval=${k2}")
+    out_line("HELP kind_command=${k3}")
+    out_line("HELP kind_mcp=${k4}")
+    out_line("HELP kind_question=${k5}")
+    out_line("HELP kind_other=${k6}")
+    let h1 = events.id_hash("abc")
+    let i0 = events.iso_from_ms(0i64)
+    let i1 = events.iso_from_ms(1766841600123i64)
+    let i2 = events.iso_from_ms(951782400000i64)
+    out_line("HELP id_hash=${h1}")
+    out_line("HELP iso_0=${i0}")
+    out_line("HELP iso_1=${i1}")
+    out_line("HELP iso_leap=${i2}")
+    out_line("UNIT_FIM")
+    0u8
+}
+
+fn None_opt() -> Option<str> { Option.None }
+
+fn out_tag(o: Option<events.NoticeType>) -> str {
+    match o {
+        .Some(t) => events.notice_tag(t),
+        .None => "none".clone(),
+    }
+}

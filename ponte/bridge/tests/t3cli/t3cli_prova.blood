@@ -1,0 +1,396 @@
+namespace t3cli_prova
+
+// Programa de prova do modulo t3cli. Quando chamado com argv de CLI T3 ("thread"/"project")
+// e um arquivo <proprio-exe>.cfg ao lado, funciona como CLI falso: grava argv, stdin, env e
+// cwd e devolve o stdout/stderr/codigo configurados. Nao chama shell nem o T3 real.
+
+fn out(s: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out("${s}\n") ?? ()
+}
+
+fn clean(s: str) -> str {
+    let b: [u8] = s
+    let res: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c < 0x20u8 || c == 0x7fu8 {
+            res.push_byte(63u8)
+        } else {
+            res.push_byte(c)
+        }
+        i += 1u64
+    }
+    match (try res.into_str()) {
+        .Ok(v) => v,
+        .Err(_) => "?".clone(),
+    }
+}
+
+fn b64(s: str) -> str {
+    let b: [u8] = s
+    std.enc.base64_str(b, std.enc.Base64.Standard)
+}
+
+fn b64_bytes(b: [u8]) -> str {
+    std.enc.base64_str(b, std.enc.Base64.Standard)
+}
+
+fn bool_txt(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+fn arg_val(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i + 1u64 < n {
+        if args[i] == flag { return Option.Some(args[i + 1u64].clone()) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn str_arg(args: Vec<str>, flag: str, fallback: str) -> str {
+    match arg_val(args, flag) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+fn u64_arg(args: Vec<str>, flag: str, fallback: u64) -> u64 {
+    match arg_val(args, flag) {
+        .Some(v) => {
+            let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(v)?) } catch { _ => Option.None }
+            match parsed { .Some(n) => n, .None => fallback }
+        },
+        .None => fallback,
+    }
+}
+
+fn result_line(res: mailbox.CommandResult) -> str {
+    match res {
+        mailbox.CommandResult.Ran { ok, exit_code, stdout, stderr, truncated, error } => {
+            let code_txt: str = match exit_code {
+                Option.Some(c) => "${c}",
+                Option.None => "-",
+            }
+            let err_txt: str = match error {
+                Option.Some(e) => b64(e),
+                Option.None => "-",
+            }
+            "RAN ok=${bool_txt(ok)} exit_code=${code_txt} truncated=${bool_txt(truncated)} error_b64=${err_txt} stdout_b64=${b64(stdout)} stderr_b64=${b64(stderr)}"
+        },
+        mailbox.CommandResult.Failed { error } => "FAILED error=${clean(error)}",
+    }
+}
+
+// ---------------------------------------------------------------------
+// build-batch e classificação pura
+// ---------------------------------------------------------------------
+
+fn hex_arg(tok: str) -> str {
+    if tok == "-" { return "".clone() }
+    let dec: Option<Vec<u8>> = try { Option.Some(std.enc.hex_decode_vec(tok)?) } catch { std.Malformed { .. } => Option.None }
+    match dec {
+        .Some(v) => std.text.from_utf8_lossy(v.view_of()),
+        .None => "".clone(),
+    }
+}
+
+fn classify_txt(cl: mailbox.Classification) -> str {
+    match cl {
+        mailbox.Classification.Quick { .. } => "quick".clone(),
+        mailbox.Classification.Waiting { .. } => "waiting".clone(),
+        mailbox.Classification.Refused { .. } => "refused".clone(),
+    }
+}
+
+fn cmd_build_batch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let path: str = str_arg(args, "--file", "")
+    let text_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(path)?) } catch { _ => Option.None }
+    let text: str = match text_opt {
+        .Some(t) => t,
+        .None => {
+            out("ERROR batch")
+            return 1u8
+        },
+    }
+    for line in std.text.split(text, "\n") {
+        let l: str = line.trim()
+        if l.len == 0u64 { continue }
+        let parts: Vec<str> = std.text.split(l.clone(), "|")
+        let label: str = parts.get(0u64) ?? "".clone()
+        let call_args: Vec<str> = Vec.new()
+        let i: u64 = 1u64
+        while i < parts.len() {
+            call_args.push(hex_arg(parts[i].clone()))
+            i += 1u64
+        }
+        let wrapped: Vec<str> = Vec.new()
+        wrapped.push("python3".clone())
+        wrapped.push("hellt3w.py".clone())
+        let j: u64 = 0u64
+        while j < call_args.len() {
+            wrapped.push(call_args[j].clone())
+            j += 1u64
+        }
+        let cl: mailbox.Classification = t3cli.classify_argv(wrapped)
+        let root = std.json.object()
+        root.push("label", std.json.Value.Str { value: label })
+        root.push("classify", std.json.Value.Str { value: classify_txt(cl.clone()) })
+        match cl {
+            mailbox.Classification.Refused { reason } => root.push("refuse_reason", std.json.Value.Str { value: reason }),
+            _ => (),
+        }
+        match t3cli.build_call(call_args) {
+            .Ok(call) => {
+                root.push("ok", std.json.Value.Bool { value: true })
+                let av: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                let k: u64 = 0u64
+                while k < call.argv.len() {
+                    av.push(std.json.Value.Str { value: call.argv.get(k) ?? "".clone() })
+                    k += 1u64
+                }
+                root.push("argv", std.json.Value.List { items: move av })
+                match call.stdin {
+                    Option.Some(s) => root.push("stdin", std.json.Value.Str { value: s }),
+                    Option.None => root.push("stdin", std.json.Value.Null),
+                }
+                root.push("wait", std.json.Value.Bool { value: call.wait })
+                root.push("command", std.json.Value.Str { value: call.command })
+            },
+            .Err(reason) => {
+                root.push("ok", std.json.Value.Bool { value: false })
+                root.push("reason", std.json.Value.Str { value: reason })
+            },
+        }
+        out(root.finish().encode())
+    }
+    0u8
+}
+
+fn cmd_classify_argv(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let cl: mailbox.Classification = t3cli.classify_argv(args)
+    match cl {
+        mailbox.Classification.Quick { .. } => out("QUICK"),
+        mailbox.Classification.Waiting { .. } => out("WAITING"),
+        mailbox.Classification.Refused { reason } => out("REFUSED ${clean(reason)}"),
+    }
+    0u8
+}
+
+fn cmd_validate(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let path: str = str_arg(args, "--cli", "")
+    match t3cli.validate_program(path) {
+        .Ok(_) => out("VALID"),
+        .Err(reason) => out("INVALID ${clean(reason)}"),
+    }
+    0u8
+}
+
+fn cmd_consts() -> u8 needs { std.sys.Stdio } {
+    out("TIMEOUT_MS=${t3cli.TIMEOUT_MS} MAX_MESSAGE=${t3cli.MAX_MESSAGE_CHARS} MAX_TITLE=${t3cli.MAX_TITLE_CHARS} MAX_PATH=${t3cli.MAX_PATH_CHARS}")
+    0u8
+}
+
+fn raw_after(args: Vec<str>) -> Vec<str> {
+    let outv: Vec<str> = Vec.new()
+    let after: bool = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        if after {
+            outv.push(args[i].clone())
+        } else if args[i] == "--" {
+            after = true
+        }
+        i += 1u64
+    }
+    outv
+}
+
+fn flags_before(args: Vec<str>) -> Vec<str> {
+    let outv: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--" { break }
+        outv.push(args[i].clone())
+        i += 1u64
+    }
+    outv
+}
+
+fn cmd_run(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+    let flags: Vec<str> = flags_before(args.clone())
+    let raw: Vec<str> = raw_after(args)
+    let cfg: t3cli.Config = t3cli.Config {
+        cli_path: str_arg(flags.clone(), "--cli", ""),
+        home: str_arg(flags.clone(), "--home", ""),
+        t3_home: str_arg(flags.clone(), "--t3-home", ""),
+        tmp: str_arg(flags.clone(), "--tmp", ""),
+        cwd: str_arg(flags.clone(), "--cwd", ""),
+        timeout_ms: u64_arg(flags.clone(), "--cli-timeout-ms", t3cli.TIMEOUT_MS),
+        max_output_bytes: u64_arg(flags.clone(), "--max-output", 200_000u64),
+    }
+    let timeout_ms: u64 = u64_arg(flags, "--timeout-ms", 120_000u64)
+    let res: mailbox.CommandResult = t3cli.run_argv(raw, timeout_ms, cfg)
+    out(result_line(res))
+    0u8
+}
+
+// ---------------------------------------------------------------------
+// CLI falso (gravado em <exe>.cfg)
+// ---------------------------------------------------------------------
+
+fn cfg_get(text: str, key: str) -> Option<str> {
+    let prefix: str = "${key}="
+    for line in std.text.split(text, "\n") {
+        let l: str = line.trim()
+        if l.starts_with(prefix.clone()) {
+            return Option.Some(l[prefix.len..l.len].clone())
+        }
+    }
+    Option.None
+}
+
+fn cfg_u64(text: str, key: str, fallback: u64) -> u64 {
+    match cfg_get(text, key) {
+        .Some(v) => {
+            let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(v)?) } catch { _ => Option.None }
+            match parsed { .Some(n) => n, .None => fallback }
+        },
+        .None => fallback,
+    }
+}
+
+fn cfg_bytes(text: str, key: str) -> Vec<u8> {
+    match cfg_get(text, key) {
+        .Some(v) => {
+            let dec: Option<Vec<u8>> = try { Option.Some(std.enc.base64_decode_vec(v, std.enc.Base64.Standard)?) } catch { std.Malformed { .. } => Option.None }
+            match dec { .Some(b) => b, .None => Vec.new() }
+        },
+        .None => Vec.new(),
+    }
+}
+
+fn write_big(n: u64) needs { std.sys.Stdio } {
+    let chunk: str = ""
+    let i: u64 = 0u64
+    while i < 1000u64 {
+        chunk.push("x")
+        i += 1u64
+    }
+    let left: u64 = n
+    while left >= 1000u64 {
+        let _ = try { std.sys.Stdio.write_out(chunk)?; () } catch { std.sys.IoError { .. } => () }
+        left -= 1000u64
+    }
+    if left > 0u64 {
+        let rest: str = ""
+        let j: u64 = 0u64
+        while j < left {
+            rest.push("x")
+            j += 1u64
+        }
+        let _ = try { std.sys.Stdio.write_out(rest)?; () } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+fn fake_cli(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let self_path: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "".clone() }
+    if self_path.len == 0u64 { return 90u8 }
+    let cfg_path: str = "${self_path}.cfg"
+    let cfg: str = try { std.sys.Fs.read_text(cfg_path)? } catch { _ => "".clone() }
+    let input: std.bytes.Bytes = try {
+        std.sys.Stdio.read_all_bytes(2_000_000u64)?
+    } catch {
+        std.sys.IoError { .. } => std.bytes.Bytes.new(),
+    }
+    let root = std.json.object()
+    let av: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let ai: u64 = 0u64
+    while ai < args.len() {
+        av.push(std.json.Value.Str { value: args[ai].clone() })
+        ai += 1u64
+    }
+    root.push("argv", std.json.Value.List { items: move av })
+    let ev: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let vars: Vec<(str, str)> = std.sys.Env.vars()
+    let vi: u64 = 0u64
+    while vi < vars.len() {
+        let pair: (str, str) = vars[vi]
+        let k: str = pair.0
+        let v: str = pair.1
+        ev.push(std.json.Value.Str { value: "${k}=${v}" })
+        vi += 1u64
+    }
+    root.push("env", std.json.Value.List { items: move ev })
+    root.push("stdin_b64", std.json.Value.Str { value: b64_bytes(input.view_of()) })
+    let marker: bool = cfg_get(cfg.clone(), "marker") is Option.Some { .. }
+    if marker {
+        let mw: Result<(), std.sys.IoError> = try {
+            Result.Ok(std.sys.write_text("cwd_marker.txt", "ok")?)
+        } catch { e => Result.Err(e) }
+        match mw { .Ok(_) => (), .Err(_) => () }
+    }
+    let rec_path: str = match cfg_get(cfg.clone(), "record") { .Some(p) => p, .None => "".clone() }
+    if rec_path.len > 0u64 {
+        let record_text: str = root.finish().encode()
+        let w: Result<(), std.sys.IoError> = try {
+            Result.Ok(std.sys.write_text(rec_path, record_text)?)
+        } catch { e => Result.Err(e) }
+        match w { .Ok(_) => (), .Err(_) => () }
+    }
+    let stdout_bytes: Vec<u8> = cfg_bytes(cfg.clone(), "stdout_b64")
+    if stdout_bytes.len() > 0u64 {
+        let _ = try { std.sys.Stdio.write_out(stdout_bytes.view_of())?; () } catch { std.sys.IoError { .. } => () }
+    }
+    let big_out: u64 = cfg_u64(cfg.clone(), "big_stdout", 0u64)
+    if big_out > 0u64 { write_big(big_out) }
+    let stderr_bytes: Vec<u8> = cfg_bytes(cfg.clone(), "stderr_b64")
+    if stderr_bytes.len() > 0u64 {
+        let _ = try { std.sys.Stdio.write_err_bytes(stderr_bytes.view_of())?; () } catch { std.sys.IoError { .. } => () }
+    }
+    let big_err: u64 = cfg_u64(cfg.clone(), "big_stderr", 0u64)
+    if big_err > 0u64 { let _ = big_err }
+    let sleep_ms: u64 = cfg_u64(cfg, "sleep_ms", 0u64)
+    if sleep_ms > 0u64 {
+        std.time.sleep(std.time.millis(sleep_ms.to_i64()))
+    }
+    let code: u64 = cfg_u64(cfg, "exit", 0u64)
+    (code % 256u64).to_u8()
+}
+
+fn dispatch(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+    if args.len() == 0u64 {
+        out("ERROR kind=usage detail=no_command")
+        return 2u8
+    }
+    let cmd: str = args[0].clone()
+    let rest: Vec<str> = Vec.new()
+    let i: u64 = 1u64
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i += 1u64
+    }
+    if cmd == "build-batch" { return cmd_build_batch(rest) }
+    if cmd == "classify-argv" { return cmd_classify_argv(rest) }
+    if cmd == "validate" { return cmd_validate(rest) }
+    if cmd == "consts" { return cmd_consts() }
+    if cmd == "run" { return cmd_run(rest) }
+    out("ERROR kind=usage detail=unknown_command")
+    2u8
+}
+
+pub fn main() -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    provide { std.sys.ProcSys } {
+        let args: Vec<str> = std.os.args()
+        if args.len() > 0u64 && (args[0] == "thread" || args[0] == "project") {
+            return fake_cli(args)
+        }
+        dispatch(args)
+    }
+}

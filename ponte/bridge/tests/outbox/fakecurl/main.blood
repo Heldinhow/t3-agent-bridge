@@ -1,0 +1,251 @@
+// Executavel falso de curl para provar argv/stdin/arquivo de corpo. Le <exe>.cfg
+// com record_dir=, status=, raw_stdout= e exit=. Nunca imprime segredo.
+namespace fake_curl
+
+fn slice_str(s: str, from: u64, to: u64) -> str {
+    if from >= to || to > s.len { return "".clone() }
+    let b: [u8] = s
+    std.text.from_utf8_slice(b[from..to]) ?? "".clone()
+}
+
+fn rfind_byte(s: str, target: u8) -> Option<u64> {
+    let b: [u8] = s
+    let n: u64 = b.len
+    let mut_i: u64 = n
+    while mut_i > 0u64 {
+        mut_i -= 1u64
+        if b[mut_i] == target { return Option.Some(mut_i) }
+    }
+    Option.None
+}
+
+fn parent_dir(path: str) -> str {
+    let sep: Option<u64> = rfind_byte(path.clone(), 47u8)
+    let sep2: Option<u64> = rfind_byte(path.clone(), 92u8)
+    let cut: u64 = match sep {
+        Option.Some(a) => match sep2 {
+            Option.Some(b) => if a > b { a } else { b },
+            Option.None => a,
+        },
+        Option.None => match sep2 {
+            Option.Some(b) => b,
+            Option.None => return "".clone(),
+        },
+    }
+    slice_str(path, 0u64, cut)
+}
+
+fn join(dir: str, leaf: str) -> str {
+    if std.text.ends_with(dir, "/") || std.text.ends_with(dir, "\\") {
+        "${dir}${leaf}"
+    } else if std.os.target_os() == 2u8 {
+        "${dir}\\${leaf}"
+    } else {
+        "${dir}/${leaf}"
+    }
+}
+
+fn parse_u64_or(s: str, def: u64) -> u64 {
+    let t: str = s.trim()
+    let r: Option<u64> = try { Option.Some(std.num.parse_u64(t)?) } catch { _ => Option.None }
+    match r {
+        Option.Some(v) => v,
+        Option.None => def,
+    }
+}
+
+fn cfg_path_for(exe: str) -> str {
+    if std.text.ends_with(exe, ".exe") {
+        "${slice_str(exe, 0u64, exe.len - 4u64)}.cfg"
+    } else if std.text.ends_with(exe, ".EXE") {
+        "${slice_str(exe, 0u64, exe.len - 4u64)}.cfg"
+    } else {
+        "${exe}.cfg"
+    }
+}
+
+fn write_text_quiet(path: str, text: str) needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try {
+        std.sys.write_text(path.clone(), text)?;
+        Result<(), std.sys.IoError>.Ok(())
+    } catch {
+        e => Result<(), std.sys.IoError>.Err(e),
+    }
+    let _ = r
+}
+
+fn check_file_ok(path: str) -> (bool, str) needs { std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let r: Result<(), cfg.secure_fs.SecureError> = try {
+        cfg.secure_fs.check_secret_file(path.clone())?;
+        Result<(), cfg.secure_fs.SecureError>.Ok(())
+    } catch {
+        e => Result<(), cfg.secure_fs.SecureError>.Err(e),
+    }
+    match r {
+        Result.Ok(_) => (true, "".clone()),
+        Result.Err(e) => (false, e.code.clone()),
+    }
+}
+
+fn check_dir_ok(path: str) -> (bool, str) needs { std.sys.Fs, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let r: Result<str, cfg.secure_fs.SecureError> = try {
+        Result<str, cfg.secure_fs.SecureError>.Ok(cfg.secure_fs.prepare_root(path.clone())?)
+    } catch {
+        e => Result<str, cfg.secure_fs.SecureError>.Err(e),
+    }
+    match r {
+        Result.Ok(_) => (true, "".clone()),
+        Result.Err(e) => (false, e.code.clone()),
+    }
+}
+
+fn fake_main() -> u8 needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env,
+    std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+} {
+    let exe_opt: Option<str> = try {
+        Option.Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let exe: str = match exe_opt {
+        Option.Some(v) => v,
+        Option.None => return 2u8,
+    }
+    let cfg_path: str = cfg_path_for(exe)
+    let cfg_opt: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(cfg_path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    let cfg_text: str = match cfg_opt {
+        Option.Some(v) => v,
+        Option.None => return 2u8,
+    }
+    let record_dir: str = ""
+    let status: str = "200".clone()
+    let raw_stdout: str = "".clone()
+    let exit_code: u64 = 0u64
+    let lines: Vec<str> = std.text.split(cfg_text, "\n")
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = lines[i].trim()
+        if line.len > 0u64 && line.byte(0u64) != 35u8 {
+            let eq: Option<u64> = find_first(line.clone(), 61u8)
+            match eq {
+                Option.Some(p) => {
+                    let k: str = slice_str(line, 0u64, p)
+                    let v: str = slice_str(line, p + 1u64, line.len)
+                    if k == "record_dir" { record_dir = v }
+                    else if k == "status" { status = v }
+                    else if k == "raw_stdout" { raw_stdout = v }
+                    else if k == "exit" { exit_code = parse_u64_or(v, 0u64) }
+                },
+                Option.None => (),
+            }
+        }
+        i += 1u64
+    }
+    if record_dir.len == 0u64 { return 2u8 }
+    let args: Vec<str> = std.os.args()
+    // argv.txt
+    let argv_txt: str = ""
+    let a: u64 = 0u64
+    while a < args.len() {
+        argv_txt.push(args[a].clone())
+        argv_txt.push("\n")
+        a += 1u64
+    }
+    write_text_quiet(join(record_dir.clone(), "argv.txt"), argv_txt)
+    // stdin.txt
+    let stdin_txt: str = ""
+    let stdin_res: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        Result<std.bytes.Bytes, std.sys.IoError>.Ok(std.sys.Stdio.read_all_bytes(65536u64)?)
+    } catch {
+        e => Result<std.bytes.Bytes, std.sys.IoError>.Err(e),
+    }
+    match stdin_res {
+        Result.Ok(b) => stdin_txt = std.text.from_utf8_lossy(b.view_of()),
+        Result.Err(_) => (),
+    }
+    write_text_quiet(join(record_dir.clone(), "stdin.txt"), stdin_txt)
+    // args inspect
+    let has_l: bool = false
+    let config_stdin: bool = false
+    let has_data: bool = false
+    let body_arg: str = "".clone()
+    let j: u64 = 0u64
+    while j < args.len() {
+        let x: str = args[j].clone()
+        if x == "-L" || x == "--location" { has_l = true }
+        if x == "--config" && j + 1u64 < args.len() && args[j + 1u64] == "-" { config_stdin = true }
+        if x == "--data-binary" && j + 1u64 < args.len() {
+            has_data = true
+            body_arg = args[j + 1u64].clone()
+        }
+        j += 1u64
+    }
+    let body_path: str = if std.text.starts_with(body_arg.clone(), "@") {
+        slice_str(body_arg, 1u64, body_arg.len)
+    } else {
+        "".clone()
+    }
+    let body_read: bool = false
+    if body_path.len > 0u64 {
+        let br: Result<Vec<u8>, std.sys.IoError> = try {
+            Result<Vec<u8>, std.sys.IoError>.Ok(std.sys.Fs.read(body_path.clone())?)
+        } catch {
+            e => Result<Vec<u8>, std.sys.IoError>.Err(e),
+        }
+        match br {
+            Result.Ok(bytes) => {
+                body_read = true
+                write_text_quiet(join(record_dir.clone(), "body.txt"), std.text.from_utf8_lossy(bytes.view_of()))
+            },
+            Result.Err(_) => (),
+        }
+    }
+    let body_ok: bool = false
+    let body_code: str = "none".clone()
+    if body_path.len > 0u64 {
+        let chk: (bool, str) = check_file_ok(body_path.clone())
+        body_ok = chk.0
+        body_code = chk.1
+    }
+    let dir_ok: bool = false
+    let dir_code: str = "none".clone()
+    let parent: str = parent_dir(body_path.clone())
+    if parent.len > 0u64 {
+        let chk2: (bool, str) = check_dir_ok(parent.clone())
+        dir_ok = chk2.0
+        dir_code = chk2.1
+    }
+    let out_raw: str = if raw_stdout.len > 0u64 { raw_stdout.clone() } else { status.clone() }
+    let inf: str = "argc=${args.len()}\nhas_L=${bool_n(has_l)}\nconfig_stdin=${bool_n(config_stdin)}\nhas_data_binary=${bool_n(has_data)}\nbody_arg=${body_arg}\nbody_path=${body_path}\nbody_read=${bool_n(body_read)}\nbody_safe=${bool_n(body_ok)}\nbody_code=${body_code}\ndir_safe=${bool_n(dir_ok)}\ndir_code=${dir_code}\nstatus_out=${out_raw}\nexit=${exit_code}\n"
+    write_text_quiet(join(record_dir.clone(), "info.txt"), inf)
+    let ob: [u8] = out_raw
+    let _ = try { std.sys.Stdio.write_out(ob)?; true } catch { _ => false }
+    let c: u64 = if exit_code > 255u64 { 255u64 } else { exit_code }
+    c.to_u8()
+}
+
+fn bool_n(b: bool) -> u64 { if b { 1u64 } else { 0u64 } }
+
+fn find_first(s: str, target: u8) -> Option<u64> {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] == target { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    provide { std.Unsafe } {
+        provide { std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys } {
+            fake_main()
+        }
+    }
+}

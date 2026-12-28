@@ -1,0 +1,6 @@
+Package {
+    name: "runner"
+    version: "0.1.0"
+    src: "."
+    ffi: Ffi { symbols: ["OpenProcess", "GetExitCodeProcess", "WaitForSingleObject", "CloseHandle", "CreateJobObjectW", "SetInformationJobObject", "AssignProcessToJobObject", "GetCurrentProcess", "GetLastError", "FindAtomW", "AddAtomW"] }
+}

@@ -1,0 +1,17 @@
+Package {
+    name: "http_inbox"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "store", source: .Path { path: "../store" }, caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "cfg", source: .Path { path: "../cfg" }, caps: [.Clock, .Fs], allow_ffi: true }
+        Dep { name: "totp", source: .Path { path: "../totp" }, caps: [.Clock, .Fs, .Random], allow_ffi: true }
+        Dep { name: "http_out", source: .Path { path: "../http_out" }, caps: [.Clock, .Fs, .Process, .Random, .Env], allow_ffi: true }
+        Dep { name: "arbiter", source: .Path { path: "../arbiter" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "events", source: .Path { path: "../events" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "mcp", source: .Path { path: "../mcp" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ws_t3", source: .Path { path: "../ws_t3" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "runner", source: .Path { path: "../runner" }, caps: [.Process, .Clock, .Fs], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi { symbols: [] }
+}

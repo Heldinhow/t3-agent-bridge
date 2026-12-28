@@ -1,0 +1,493 @@
+namespace mcp_prova
+
+// Programa de teste separado da biblioteca mcp.blood. Não imprime tokens.
+
+// ---------------------------------------------------------------------
+// Saída e estado
+// ---------------------------------------------------------------------
+
+fn out_line(s: str) needs { std.sys.Stdio } {
+    let line: str = "${s}\n"
+    let _ = std.sys.Stdio.write_out(line) ?? ()
+}
+
+fn clean(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c < 0x20u8 || c == 0x7fu8 {
+            out.push_byte(63u8)
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    let r: Option<str> = try { Option.Some(out.into_str()?) } catch { std.Malformed { .. } => Option.None }
+    match r {
+        .Some(v) => v,
+        .None => "?".clone(),
+    }
+}
+
+fn opt_text(o: Option<str>) -> str {
+    match o {
+        .Some(s) => clean(s),
+        .None => "-".clone(),
+    }
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+fn error_name(k: mcp.ErrorKind) -> str {
+    mcp.ErrorKind.name(k)
+}
+
+struct SinkState {
+    attempts: u64,
+}
+
+layer SinkStdout(fail_at: u64): mcp.EventSink needs { std.sys.Stdio, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<SinkState>> =
+        std.sync.Shared.new_mutex<SinkState>(SinkState { attempts: 0u64 })
+
+    fn deliver(ev: mcp.Event) -> mcp.SinkResult {
+        let attempt: u64 = std.sync.Shared.with_mutex<SinkState, u64>(state, |mut st: SinkState| -> u64 {
+            st.attempts += 1u64
+            st.attempts
+        })
+        if fail_at > 0u64 && attempt == fail_at {
+            let c: str = opt_text(ev.cursor.clone())
+            out_line("SINK_FAIL name=${clean(ev.name)} id=${clean(ev.id)} cursor=${c} attempt=${attempt}")
+            return mcp.SinkResult.Failed
+        }
+        let name: str = clean(ev.name.clone())
+        let id: str = clean(ev.id.clone())
+        let c: str = opt_text(ev.cursor.clone())
+        let thread: str = opt_text(ev.thread_id.clone())
+        let etype: str = clean(ev.event_type.clone())
+        let occurred: str = clean(ev.occurred_at.clone())
+        let run: str = opt_text(ev.run_id.clone())
+        let outcome: str = opt_text(ev.outcome.clone())
+        let request: str = opt_text(ev.request_id.clone())
+        let kind: str = opt_text(ev.kind.clone())
+        let resolution: str = opt_text(ev.resolution.clone())
+        let eid: str = clean(ev.event_id.clone())
+        let now: i64 = wall_ms()
+        out_line("EVENT name=${name} id=${id} cursor=${c} thread=${thread} type=${etype} occurred_at=${occurred} received_ms=${now} event_id=${eid} run=${run} outcome=${outcome} request=${request} kind=${kind} resolution=${resolution}")
+        mcp.SinkResult.Accepted
+    }
+}
+
+layer NoticeStdout: mcp.NoticeSink needs { std.sys.Stdio } {
+    fn notify(n: mcp.Notice) {
+        match n {
+            mcp.Notice.Connected { name } => out_line("NOTICE kind=connected name=${clean(name)}"),
+            mcp.Notice.Reconnecting { name, attempt, delay_ms } => out_line("NOTICE kind=reconnecting name=${clean(name)} attempt=${attempt} delay_ms=${delay_ms}"),
+            mcp.Notice.ServerStarting { name } => out_line("NOTICE kind=server_starting name=${clean(name)}"),
+            mcp.Notice.TokenRefused { name } => out_line("NOTICE kind=token_refused name=${clean(name)}"),
+            mcp.Notice.InsufficientScope { name } => out_line("NOTICE kind=insufficient_scope name=${clean(name)}"),
+            mcp.Notice.Truncated { name, cursor } => out_line("NOTICE kind=truncated name=${clean(name)} cursor=${opt_text(cursor)}"),
+            mcp.Notice.EventRejected { name, detail, cursor } => out_line("NOTICE kind=event_rejected name=${clean(name)} detail=${clean(detail)} cursor=${clean(cursor)}"),
+            mcp.Notice.ProtocolIncompatible { name, detail } => out_line("NOTICE kind=protocol_incompatible name=${clean(name)} detail=${clean(detail)}"),
+            mcp.Notice.Unreachable { name, detail } => out_line("NOTICE kind=unreachable name=${clean(name)} detail=${clean(detail)}"),
+        }
+    }
+}
+
+layer TokenFile(path: str): mcp.TokenSource needs { std.sys.Fs } {
+    fn token() -> Option<mcp.Token> {
+        let text_opt: Option<str> = try {
+            Option.Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+            std.Malformed { .. } => Option.None,
+        }
+        match text_opt {
+            .Some(t) => {
+                let s: str = t.trim()
+                if s.len == 0u64 { Option.None } else { Option.Some(mcp.Token.from_str(s)) }
+            },
+            .None => Option.None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Argumentos e opções
+// ---------------------------------------------------------------------
+
+fn val_arg(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i + 1u64 < n {
+        if args[i] == flag { return Option.Some(args[i + 1u64].clone()) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn str_arg(args: Vec<str>, flag: str, fallback: str) -> str {
+    match val_arg(args, flag) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+fn u64_arg(args: Vec<str>, flag: str, fallback: u64) -> u64 {
+    match val_arg(args, flag) {
+        .Some(v) => {
+            let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(v)?) } catch { _ => Option.None }
+            match parsed { .Some(n) => n, .None => fallback }
+        },
+        .None => fallback,
+    }
+}
+
+fn all_args(args: Vec<str>, flag: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i + 1u64 < n {
+        if args[i] == flag {
+            out.push(args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+fn opts_from_args(args: Vec<str>) -> mcp.ClientOptions {
+    let base: mcp.ClientOptions = mcp.ClientOptions {}
+    mcp.ClientOptions {
+        connect_timeout_ms: u64_arg(args.clone(), "--connect-timeout-ms", base.connect_timeout_ms),
+        headers_timeout_ms: u64_arg(args.clone(), "--headers-timeout-ms", base.headers_timeout_ms),
+        query_timeout_ms: u64_arg(args.clone(), "--query-timeout-ms", base.query_timeout_ms),
+        heartbeat_ms: u64_arg(args.clone(), "--heartbeat-ms", base.heartbeat_ms),
+        backoff_min_ms: u64_arg(args.clone(), "--min-backoff-ms", base.backoff_min_ms),
+        backoff_max_ms: u64_arg(args.clone(), "--max-backoff-ms", base.backoff_max_ms),
+        refused_retry_ms: u64_arg(args.clone(), "--refused-retry-ms", base.refused_retry_ms),
+        max_event_bytes: u64_arg(args.clone(), "--max-event-bytes", base.max_event_bytes),
+        max_response_bytes: u64_arg(args.clone(), "--max-response-bytes", base.max_response_bytes),
+        max_stream_bytes: u64_arg(args.clone(), "--max-stream-bytes", base.max_stream_bytes),
+        max_total: u64_arg(args.clone(), "--max-total", base.max_total),
+        page_limit: u64_arg(args.clone(), "--page-limit", base.page_limit),
+        max_pages: u64_arg(args.clone(), "--max-pages", base.max_pages),
+        stop_after_events: u64_arg(args.clone(), "--stop-after-events", base.stop_after_events),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Comandos
+// ---------------------------------------------------------------------
+
+fn cmd_validate_base(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let base: str = str_arg(args, "--base", "")
+    match mcp.validate_base(base) {
+        .Some(b) => {
+            out_line("BASE valid=1 normalized=${b}")
+            0u8
+        },
+        .None => {
+            out_line("BASE valid=0 normalized=-")
+            0u8
+        },
+    }
+}
+
+fn cmd_backoff() -> u8 needs { std.sys.Stdio } {
+    out_line("BACKOFF min=1000 max=30000")
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let d1: u64 = mcp.backoff_delay_ms(i, 1_000u64, 30_000u64, 12345u64)
+        let d2: u64 = mcp.backoff_delay_ms(i, 1_000u64, 30_000u64, 987654321u64)
+        out_line("BACKOFF_ROW attempt=${i} d1=${d1} d2=${d2}")
+        i += 1u64
+    }
+    let reset: u64 = mcp.backoff_delay_ms(0u64, 1_000u64, 30_000u64, 12345u64)
+    out_line("BACKOFF_RESET attempt0=${reset}")
+    let custom: u64 = mcp.backoff_delay_ms(5u64, 50u64, 100u64, 7u64)
+    out_line("BACKOFF_CAP d=${custom}")
+    0u8
+}
+
+fn cmd_malformed(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let path: str = str_arg(args.clone(), "--file", "")
+    let event_name: str = str_arg(args.clone(), "--event-name", mcp.EVENT_RUN_SETTLED)
+    let max_bytes: u64 = u64_arg(args, "--max-event-bytes", 65_536u64)
+    let text_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(path)?) } catch { _ => Option.None }
+    let text: str = match text_opt {
+        .Some(t) => t,
+        .None => {
+            out_line("MALFORMED processed=0 ok=0 errors=1 alive=1")
+            return 1u8
+        },
+    }
+    let processed: u64 = 0u64
+    let ok_count: u64 = 0u64
+    let err_count: u64 = 0u64
+    for line in text.split("\n") {
+        let trimmed: str = line.trim()
+        if trimmed.len == 0u64 { continue }
+        processed += 1u64
+        let lb: [u8] = trimmed
+        let dec: Option<Vec<u8>> = try {
+            Option.Some(std.enc.base64_decode_vec(lb, std.enc.Base64.Standard)?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+        }
+        match dec {
+            .None => err_count += 1u64,
+            .Some(bytes) => {
+                let res: Result<u64, mcp.McpError> = mcp.parse_stream_bytes(move bytes, event_name.clone(), max_bytes)
+                match res {
+                    .Ok(_) => ok_count += 1u64,
+                    .Err(_) => err_count += 1u64,
+                }
+            },
+        }
+    }
+    out_line("MALFORMED processed=${processed} ok=${ok_count} errors=${err_count} alive=1")
+    0u8
+}
+
+fn print_list_error(e: mcp.McpError) -> u8 needs { std.sys.Stdio } {
+    out_line("ERROR kind=${error_name(e.kind)} detail=${clean(e.detail)}")
+    1u8
+}
+
+fn cmd_list(args: Vec<str>) -> u8 needs { mcp.TokenSource, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock , std.tasks.Tasks } {
+    let base: str = str_arg(args.clone(), "--base", "")
+    let opts: mcp.ClientOptions = opts_from_args(args)
+    let res: Result<mcp.ThreadList, mcp.McpError> = scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        mcp.list_threads(base, opts, tok)
+    }
+    match res {
+        .Err(e) => print_list_error(e),
+        .Ok(list) => {
+            let complete: u64 = if list.complete { 1u64 } else { 0u64 }
+            out_line("LIST complete=${complete} pages=${list.pages} total=${list.total} count=${list.threads.len()}")
+            let i: u64 = 0u64
+            while i < list.threads.len() {
+                let t = list.threads.get(i) ?? mcp.ThreadSummary { thread_id: "".clone(), title: "".clone(), status: "".clone(), latest_run_id: Option.None, waiting_for_input: false, is_subagent: false, updated_at: "".clone(), archived_at: Option.None }
+                out_line("THREAD id=${clean(t.thread_id)} status=${clean(t.status)} title=${clean(t.title)} latest_run=${opt_text(t.latest_run_id.clone())} waiting=${t.waiting_for_input} subagent=${t.is_subagent} updated_at=${clean(t.updated_at)}")
+                i += 1u64
+            }
+            0u8
+        },
+    }
+}
+
+fn cmd_read(args: Vec<str>) -> u8 needs { mcp.TokenSource, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock , std.tasks.Tasks } {
+    let base: str = str_arg(args.clone(), "--base", "")
+    let thread_id: str = str_arg(args.clone(), "--thread", "")
+    let opts: mcp.ClientOptions = opts_from_args(args)
+    let res: Result<mcp.ThreadInfo, mcp.McpError> = scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        mcp.read_thread(base, thread_id, opts, tok)
+    }
+    match res {
+        .Err(e) => print_list_error(e),
+        .Ok(info) => {
+            let runs_txt: str = ""
+            let ri: u64 = 0u64
+            while ri < info.runs.len() {
+                let run = info.runs.get(ri) ?? mcp.ThreadRun { id: "".clone(), status: "".clone(), started_at: Option.None, completed_at: Option.None }
+                runs_txt.push("${clean(run.id)}:${clean(run.status)}:${opt_text(run.started_at)}:${opt_text(run.completed_at)};")
+                ri += 1u64
+            }
+            out_line("READ thread=${clean(info.thread_id)} status=${clean(info.status)} last_error=${opt_text(info.last_error)} title=${clean(info.title)} runs=${runs_txt}")
+            0u8
+        },
+    }
+}
+
+fn cmd_poll(args: Vec<str>) -> u8 needs { mcp.TokenSource, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock , std.tasks.Tasks } {
+    let base: str = str_arg(args.clone(), "--base", "")
+    let name: str = str_arg(args.clone(), "--name", mcp.EVENT_RUN_SETTLED)
+    let cursor: Option<str> = val_arg(args.clone(), "--cursor")
+    let opts: mcp.ClientOptions = opts_from_args(args)
+    let res: Result<mcp.PollResult, mcp.McpError> = scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        mcp.poll_events(base, name, cursor, opts, tok)
+    }
+    match res {
+        .Err(e) => print_list_error(e),
+        .Ok(poll) => {
+            let trunc: u64 = if poll.truncated { 1u64 } else { 0u64 }
+            let more: u64 = if poll.has_more { 1u64 } else { 0u64 }
+            out_line("POLL count=${poll.events.len()} cursor=${opt_text(poll.cursor)} truncated=${trunc} has_more=${more} next_poll_ms=${poll.next_poll_ms}")
+            let i: u64 = 0u64
+            while i < poll.events.len() {
+                let ev = poll.events.get(i) ?? mcp.Event {
+                    event_id: "".clone(), name: "".clone(), timestamp: "".clone(), cursor: Option.None,
+                    id: "".clone(), event_type: "".clone(), occurred_at: "".clone(),
+                    project_id: Option.None, thread_id: Option.None, parent_thread_id: Option.None,
+                    is_subagent_child: false, run_id: Option.None, outcome: Option.None,
+                    request_id: Option.None, kind: Option.None, resolution: Option.None,
+                }
+                let thread: str = opt_text(ev.thread_id.clone())
+                let run: str = opt_text(ev.run_id.clone())
+                let outcome: str = opt_text(ev.outcome.clone())
+                let request: str = opt_text(ev.request_id.clone())
+                let kind: str = opt_text(ev.kind.clone())
+                let resolution: str = opt_text(ev.resolution.clone())
+                out_line("PEVENT id=${clean(ev.id)} name=${clean(ev.name)} thread=${thread} occurred_at=${clean(ev.occurred_at)} run=${run} outcome=${outcome} request=${request} kind=${kind} resolution=${resolution}")
+                i += 1u64
+            }
+            0u8
+        },
+    }
+}
+
+// Executa um ou mais streams (parallel_for) e opcionalmente consultas em loop, com
+// timer que cancela a fonte e imprime STOP_REQUEST/STOPPED para medir o prazo.
+fn cmd_streams(args: Vec<str>, single: bool) -> u8
+    needs { mcp.TokenSource, mcp.EventSink, mcp.NoticeSink, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random , std.tasks.Tasks } {
+    let base: str = str_arg(args.clone(), "--base", "")
+    let opts: mcp.ClientOptions = opts_from_args(args.clone())
+    let duration: u64 = if single {
+        u64_arg(args.clone(), "--stop-after-ms", 5_000u64)
+    } else {
+        u64_arg(args.clone(), "--duration-ms", 5_000u64)
+    }
+    let nms: u64 = std.u64.saturating_mul(duration, 1_000_000u64)
+    let names: Vec<str> = if single {
+        let one: Vec<str> = Vec.new()
+        one.push(str_arg(args.clone(), "--name", mcp.EVENT_RUN_SETTLED))
+        one
+    } else {
+        let v: Vec<str> = all_args(args.clone(), "--stream")
+        if v.len() == 0u64 {
+            v.push(mcp.EVENT_RUN_SETTLED.clone())
+            v.push(mcp.EVENT_NEEDS_INPUT.clone())
+            v.push(mcp.EVENT_INPUT_RESOLVED.clone())
+        }
+        v
+    }
+    let query_every: u64 = if single { 0u64 } else { u64_arg(args.clone(), "--query-every-ms", 0u64) }
+    let cursor: Option<str> = val_arg(args.clone(), "--cursor")
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    scope {
+        let timer: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let timer_src: std.tasks.CancelSource = src.share()
+            defer std.tasks.CancelSource.close(move timer_src)
+            std.time.sleep(std.time.millis(duration.to_i64()))
+            out_line("STOP_REQUEST ms=${wall_ms()}")
+            std.tasks.CancelSource.cancel(timer_src)
+        }
+        let k: u64 = names.len()
+        // parallel_for: cada stream precisa da propria linha, seja qual for o numero de nucleos.
+        let total: u64 = k + (if query_every > 0u64 { 1u64 } else { 0u64 })
+        std.tasks.parallel_for(total, |idx: u64| {
+        if idx < k {
+            let name: str = names.get(idx) ?? mcp.EVENT_RUN_SETTLED.clone()
+            let s: std.tasks.CancelSource = src.share()
+            defer std.tasks.CancelSource.close(move s)
+            let tok: std.tasks.CancelToken = s.token()
+            let res: Result<mcp.StreamOutcome, mcp.McpError> = mcp.run_stream(base.clone(), name.clone(), cursor.clone(), opts, tok)
+            match res {
+                .Ok(o) => {
+                    let c: str = opt_text(o.cursor.clone())
+                    out_line("STREAM_END name=${clean(name)} events=${o.events_delivered} cursor=${c} stopped=${o.stopped}")
+                },
+                .Err(e) => out_line("STREAM_ERROR name=${clean(name)} kind=${error_name(e.kind)} detail=${clean(e.detail)}"),
+            }
+        } else {
+            let s: std.tasks.CancelSource = src.share()
+            defer std.tasks.CancelSource.close(move s)
+            loop {
+                if s.is_cancelled() { break }
+                let tok: std.tasks.CancelToken = s.token()
+                let res: Result<mcp.ThreadList, mcp.McpError> = mcp.list_threads(base.clone(), opts, tok)
+                match res {
+                    .Ok(list) => {
+                        let complete: u64 = if list.complete { 1u64 } else { 0u64 }
+                        out_line("QUERY_LIST complete=${complete} pages=${list.pages} total=${list.total} count=${list.threads.len()}")
+                    },
+                    .Err(e) => out_line("QUERY_ERROR kind=${error_name(e.kind)} detail=${clean(e.detail)}"),
+                }
+                if tok.wait_timeout(std.u64.saturating_mul(query_every, 1_000_000u64)) { break }
+            }
+        }
+        })
+        let _ = std.tasks.Task.join_ok(move timer)
+    }
+    let _ = std.tasks.CancelSource.close(move src)
+    out_line("STOPPED ms=${wall_ms()}")
+    0u8
+}
+
+fn cmd_batch(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, mcp.EventSink, mcp.NoticeSink, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let base: str = str_arg(args.clone(), "--base", "")
+    let name: str = str_arg(args.clone(), "--name", mcp.EVENT_RUN_SETTLED)
+    let cases: u64 = u64_arg(args.clone(), "--cases", 0u64)
+    let opts: mcp.ClientOptions = opts_from_args(args)
+    let i: u64 = 0u64
+    while i < cases {
+        out_line("CASE i=${i}")
+        let cur: str = "case${i}"
+        let res: Result<mcp.StreamOutcome, mcp.McpError> = scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token()
+            mcp.run_stream(base.clone(), name.clone(), Option.Some(cur), opts, tok)
+        }
+        match res {
+            .Ok(o) => {
+                let c: str = opt_text(o.cursor.clone())
+                out_line("CASE_END i=${i} events=${o.events_delivered} cursor=${c} stopped=${o.stopped}")
+            },
+            .Err(e) => {
+                out_line("CASE_END i=${i} error_kind=${error_name(e.kind)} detail=${clean(e.detail)}")
+                return 1u8
+            },
+        }
+        i += 1u64
+    }
+    0u8
+}
+
+fn dispatch(args: Vec<str>) -> u8
+    needs { mcp.TokenSource, mcp.EventSink, mcp.NoticeSink, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random , std.tasks.Tasks } {
+    if args.len() == 0u64 {
+        out_line("ERROR kind=usage detail=no_command")
+        return 2u8
+    }
+    let cmd: str = args[0].clone()
+    let rest: Vec<str> = Vec.new()
+    let i: u64 = 1u64
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i += 1u64
+    }
+    if cmd == "validate-base" { return cmd_validate_base(rest) }
+    if cmd == "backoff" { return cmd_backoff() }
+    if cmd == "malformed" { return cmd_malformed(rest) }
+    if cmd == "list" { return cmd_list(rest) }
+    if cmd == "read" { return cmd_read(rest) }
+    if cmd == "poll" { return cmd_poll(rest) }
+    if cmd == "stream" { return cmd_streams(rest, true) }
+    if cmd == "multi" { return cmd_streams(rest, false) }
+    if cmd == "batch" { return cmd_batch(rest) }
+    out_line("ERROR kind=usage detail=unknown_command")
+    2u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        TokenFile(str_arg(std.os.args(), "--token-file", "")),
+        SinkStdout(u64_arg(std.os.args(), "--sink-fail-at", 0u64)),
+        NoticeStdout,
+    } {
+        let args: Vec<str> = std.os.args()
+        dispatch(args)
+    }
+}

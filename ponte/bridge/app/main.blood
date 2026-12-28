@@ -1,0 +1,190 @@
+namespace app
+
+// CLI de produção. Nenhum comando imprime segredo/token e nenhuma opção de
+// falha injetada ou pausa é aceita: flag desconhecida falha com erro de uso.
+// `start` só abre banco existente; `create` é o único caminho que cria o banco.
+
+struct Cli {
+    command: str,
+    root: str,
+    opts: AppOptions,
+    hold_ms: u64,
+    since_ms: i64,
+}
+
+fn val_arg(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i + 1u64 < n {
+        if args[i] == flag { return Option.Some(args[i + 1u64].clone()) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn u64_arg(args: Vec<str>, flag: str, fallback: u64) -> u64 {
+    match val_arg(args, flag) {
+        .Some(v) => std.num.parse_u64(v) ?? fallback,
+        .None => fallback,
+    }
+}
+
+fn str_or(args: Vec<str>, flag: str, fallback: str) -> str {
+    match val_arg(args, flag) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+fn flag_conhecida(flag: str) -> bool {
+    flag == "--home" || flag == "--t3-home" || flag == "--tmp"
+        || flag == "--prazo-ms" || flag == "--timeout-ms"
+        || flag == "--name" || flag == "--hold-ms" || flag == "--since"
+}
+
+fn flags_validas(args: Vec<str>) -> bool {
+    let i: u64 = 2u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i].clone()
+        if a.starts_with("--") {
+            if !flag_conhecida(a) || i + 1u64 >= n { return false }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    true
+}
+
+fn parse_cli(args: Vec<str>) -> Result<Cli, AppError> {
+    if args.len() < 2u64 {
+        return Result.Err(err("usage", "use: <create|start|hold|login-mcp|issue-operate|renew-mcp|renew-operate|verify-stored|observe|report|run> <root> [flags]"))
+    }
+    let command: str = args[0].clone()
+    let root: str = args[1].clone()
+    if command != "create" && command != "start" && command != "hold" && command != "login-mcp"
+        && command != "issue-operate" && command != "renew-mcp" && command != "renew-operate" && command != "verify-stored"
+        && command != "observe" && command != "report" && command != "run" {
+        return Result.Err(err("usage", "comando desconhecido"))
+    }
+    if !flags_validas(args.clone()) {
+        return Result.Err(err("usage", "opcao desconhecida"))
+    }
+    let since_ms: i64 = 0i64
+    if command == "report" {
+        match val_arg(args.clone(), "--since") {
+            .Some(v) => match parse_iso_ms(v) {
+                .Some(ms) => since_ms = ms,
+                .None => return Result.Err(err("usage", "--since invalido (use ISO UTC AAAA-MM-DDTHH:MM:SSZ)")),
+            },
+            .None => return Result.Err(err("usage", "--since obrigatorio (use ISO UTC AAAA-MM-DDTHH:MM:SSZ)")),
+        }
+    }
+    let opts: AppOptions = AppOptions {
+        home: str_or(args.clone(), "--home", ""),
+        t3_home: str_or(args.clone(), "--t3-home", ""),
+        tmp: str_or(args.clone(), "--tmp", ""),
+        prazo_ms: u64_arg(args.clone(), "--prazo-ms", 30_000u64),
+        mcp_timeout_ms: u64_arg(args.clone(), "--timeout-ms", 300_000u64),
+        name: str_or(args.clone(), "--name", ""),
+        report_ms: 60_000u64,
+        cleanup_ms: 86_400_000u64,
+        event_reconcile_ms: 0u64,
+        event_retry_ms: 1_000u64,
+        event_alert_ms: 120_000u64,
+        event_tick_ms: 25u64,
+        event_request_ttl_ms: 86_400_000u64,
+        recover_ms: 30_000u64,
+        gate_claim_ms: 0u64,
+        gate_send_ms: 0u64,
+        gate_marker: "",
+    }
+    Result.Ok(Cli {
+        command: command,
+        root: root,
+        opts: opts,
+        hold_ms: u64_arg(args.clone(), "--hold-ms", 60_000u64),
+        since_ms: since_ms,
+    })
+}
+
+fn dispatch(cli: Cli) -> Result<(), AppError>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.os.Libc, http.Client, http.HostLookup, token.AvisoMcp, store.UmaskSys, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks } {
+    if cli.command == "create" {
+        let res: Result<(), AppError> = create(cli.root)
+        match res {
+            .Ok(_) => {
+                print_line("CREATE_OK\n")
+                Result.Ok(())
+            },
+            .Err(e) => Result.Err(e),
+        }
+    } else if cli.command == "start" {
+        run_app(cli.root, cli.opts, Command.Start)
+    } else if cli.command == "hold" {
+        run_app(cli.root, cli.opts, Command.Hold(cli.hold_ms))
+    } else if cli.command == "login-mcp" {
+        run_app(cli.root, cli.opts, Command.LoginMcp)
+    } else if cli.command == "issue-operate" {
+        run_app(cli.root, cli.opts, Command.IssueOperate)
+    } else if cli.command == "renew-mcp" {
+        run_app(cli.root, cli.opts, Command.RenewMcp)
+    } else if cli.command == "renew-operate" {
+        run_app(cli.root, cli.opts, Command.RenewOperate)
+    } else if cli.command == "observe" {
+        run_app(cli.root, cli.opts, Command.Observe)
+    } else if cli.command == "report" {
+        run_app(cli.root, cli.opts, Command.Report(cli.since_ms))
+    } else if cli.command == "run" {
+        run_app(cli.root, cli.opts, Command.Run)
+    } else {
+        run_app(cli.root, cli.opts, Command.VerifyStored)
+    }
+}
+
+pub fn main() -> u8 {
+    let fetch: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { std.Unsafe } {
+    provide {
+        std.sys.Host,
+        http.DnsLookup,
+        http.ClientFetch(fetch),
+        http.TlsNone,
+        std.os.Libc,
+        std.sys.ProcSys,
+        std.tasks.PoolTasks,
+        store.UmaskSys,
+        cfg.secure_fs.UmaskSys,
+        cfg.secure_fs.AclSys,
+        cfg.secure_fs.WinSecSys,
+        ConsoleNotice,
+    } {
+        // Antes de qualquer filho: grupo raiz da ponte no Windows. Se falhar, nao parte.
+        match runner.adopt_process_tree() {
+            .Ok(_) => (),
+            .Err(why) => {
+                print_line("ERROR kind=process_group detail=${why}\n")
+                return 1u8
+            },
+        }
+        let args: Vec<str> = std.os.args()
+        let parsed: Result<Cli, AppError> = parse_cli(args)
+        let cli: Cli = match parsed {
+            .Ok(c) => c,
+            .Err(e) => {
+                print_line("ERROR kind=${e.kind} detail=${e.detail}\n")
+                return 1u8
+            },
+        }
+        let res: Result<(), AppError> = dispatch(cli)
+        match res {
+            .Ok(_) => 0u8,
+            .Err(e) => {
+                print_line("ERROR kind=${e.kind} detail=${e.detail}\n")
+                1u8
+            },
+        }
+    }
+    }
+}

@@ -1,0 +1,11 @@
+Package {
+    name: "outbox"
+    version: "0.1.0"
+    src: "."
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "store", source: .Path { path: "../store" }, caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "cfg", source: .Path { path: "../cfg" }, caps: [.Clock, .Fs], allow_ffi: true }
+        Dep { name: "http_out", source: .Path { path: "../http_out" }, caps: [.Clock, .Fs, .Process, .Random, .Env], allow_ffi: true }
+    ]
+}

@@ -1,0 +1,11 @@
+Package {
+    name: "status_tests"
+    entry: "status_prova.main"
+    ffi: Ffi { symbols: [] }
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "status", source: .Path { path: "../../lib/status" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "mcp", source: .Path { path: "../../lib/mcp" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mailbox", source: .Path { path: "../../lib/mailbox" }, caps: [.Fs, .Clock, .Process, .Stdio, .Scheduler], allow_ffi: true }
+    ]
+}

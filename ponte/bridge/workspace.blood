@@ -1,0 +1,41 @@
+Workspace {
+    members: [
+        "lib/store",
+        "lib/cfg",
+        "lib/token",
+        "app",
+        "tests/store",
+        "tests/cfg",
+        "tests/token",
+        "tests/app",
+        "lib/runner",
+        "lib/mailbox",
+        "tests/runner",
+        "tests/mailbox",
+        "lib/mcp",
+        "tests/mcp",
+        "lib/events",
+        "tests/events",
+        "lib/http_out",
+        "lib/outbox",
+        "tests/outbox",
+        "tests/outbox/fakecurl",
+        "lib/status",
+        "tests/status",
+        "lib/t3cli",
+        "tests/t3cli",
+        "lib/ws_t3",
+        "lib/arbiter",
+        "tests/arbiter",
+        "tests/ws_t3",
+        "lib/totp",
+        "lib/http_inbox",
+        "tests/totp",
+        "tests/http_inbox"
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

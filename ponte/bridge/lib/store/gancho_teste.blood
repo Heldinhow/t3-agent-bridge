@@ -1,0 +1,146 @@
+// Ganchos de teste: só o binário de teste usa ponto de queda, trap ou falha
+// injetada. A API pública (store.blood) não recebe esses parâmetros.
+namespace store
+
+pub fn teste_conectado(st: Store) -> bool {
+    match st.db {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn teste_create_store(path: str, hook: (u32) -> ()) -> Store needs { std.sys.Fs, std.sys.Random, std.sys.Clock, UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } fails { StoreError } {
+    create_store_with_hook(path, hook)?
+}
+
+pub fn teste_record_event(
+    mut st: Store,
+    fact_id: str,
+    fact_type: str,
+    payloads: Vec<ChannelPayload>,
+    stream: Option<str>,
+    cursor: Option<str>,
+    now: i64,
+    hook: (u32) -> (),
+) -> RecordResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    record_event_with_hook(mut st, fact_id, fact_type, payloads, stream, cursor, now, hook)?
+}
+
+pub fn teste_record_request(
+    mut st: Store,
+    fact_id: str,
+    fact_type: str,
+    payloads: Vec<ChannelPayload>,
+    stream: Option<str>,
+    cursor: Option<str>,
+    request_id: str,
+    thread: str,
+    expires_at: i64,
+    refs: Vec<ChannelRef>,
+    now: i64,
+    hook: (u32) -> (),
+) -> RecordRequestResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    record_request_with_hook(mut st, fact_id, fact_type, payloads, stream, cursor, request_id, thread, expires_at, refs, now, hook)?
+}
+
+pub fn teste_claim_request(
+    mut st: Store,
+    request_id: str,
+    channel: str,
+    decision: str,
+    answer_id: str,
+    now: i64,
+    hook: (u32) -> (),
+) -> ClaimResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    claim_request_with_hook(mut st, request_id, channel, decision, answer_id, now, hook)?
+}
+
+pub fn teste_claim_by_ref(
+    mut st: Store,
+    channel: str,
+    code: str,
+    decision: str,
+    answer_id: str,
+    now: i64,
+    hook: (u32) -> (),
+) -> ClaimResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    claim_by_ref_with_hook(mut st, channel, code, decision, answer_id, now, hook)?
+}
+
+pub fn teste_finish_request(
+    mut st: Store,
+    request_id: str,
+    outcome: FinishOutcome,
+    now: i64,
+    decisao_final: Option<str>,
+    origem_final: Option<str>,
+    notice: Option<NoticeSpec>,
+    hook: (u32) -> (),
+) -> FinishResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    finish_request_with_hook(mut st, request_id, outcome, now, decisao_final, origem_final, notice, hook)?
+}
+
+pub fn teste_mark_delivered(
+    mut st: Store,
+    channel: str,
+    fact_id: str,
+    now: i64,
+    hook: (u32) -> (),
+) -> MarkResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    mark_delivered_with_hook(mut st, channel, fact_id, now, hook)?
+}
+
+pub fn teste_mark_failed(
+    mut st: Store,
+    channel: str,
+    fact_id: str,
+    next_attempt: i64,
+    hook: (u32) -> (),
+) -> MarkResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    mark_failed_with_hook(mut st, channel, fact_id, next_attempt, hook)?
+}
+
+pub fn teste_cleanup(
+    mut st: Store,
+    now: i64,
+    hook: (u32) -> (),
+) -> CleanupResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    cleanup_with_hook(mut st, now, hook)?
+}
+
+pub fn teste_put_token(
+    mut st: Store,
+    name: str,
+    value: str,
+    scope: str,
+    emitido_em: i64,
+    expires_at: i64,
+    session_id: str,
+    issuer: str,
+    now: i64,
+    hook: (u32) -> (),
+    falhar_manutencao: bool,
+) -> TokenPutResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    put_token_with_hook(mut st, name, value, scope, emitido_em, expires_at, session_id, issuer, now, hook, falhar_manutencao)?
+}
+
+pub fn teste_delete_token(
+    mut st: Store,
+    name: str,
+    hook: (u32) -> (),
+    falhar_manutencao: bool,
+) -> TokenDeleteResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    delete_token_with_hook(mut st, name, hook, falhar_manutencao)?
+}
+
+pub fn teste_sync_channels(mut st: Store, channels: Vec<str>, hook: (u32) -> ()) -> SyncChannelsResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    sync_channels_with_hook(mut st, channels, hook)?
+}
+
+pub fn teste_soltar_conexao(mut st: Store) needs { std.sys.Fs } {
+    let opt = std.mem.take<Option<bsqlite.Database>>(mut st.db)
+    match move opt {
+        .Some(d) => bsqlite.Database.close(move d),
+        .None => (),
+    }
+}

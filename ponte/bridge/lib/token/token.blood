@@ -1,0 +1,2068 @@
+namespace token
+
+// Módulo de tokens da ponte Blood 0.0.23.
+// - `mcp-read`: login OAuth oficial do T3 (/mcp), escopo orchestration:read, 30 dias, sem refresh.
+// - `t3-operate`: emitido por `t3 auth session issue`, 90 dias, escopos read+operate.
+// O segredo nunca é impresso: Segredo.Show/JSON mostram "<oculto>"; só `Segredo.revele` devolve o valor.
+// A persistência é recebida como interface (serviço Armazenamento); este módulo não grava banco nem arquivo.
+
+pub const NOME_MCP: str = "mcp-read"
+pub const NOME_OPERATE: str = "t3-operate"
+pub const ESCOPO_MCP: str = "orchestration:read"
+pub const ESCOPO_OPERATE: str = "orchestration:read orchestration:operate"
+pub const NOME_SESSAO_PADRAO: str = "ponte-blood"
+pub const DIA_MS: i64 = 86_400_000i64
+pub const AVISO_MS: i64 = 7i64 * 86_400_000i64
+pub const VALIDADE_MCP_MS: i64 = 30i64 * 86_400_000i64
+pub const VALIDADE_OPERATE_MS: i64 = 90i64 * 86_400_000i64
+
+const MAX_TOKEN_BYTES: u64 = 16384u64
+const MAX_LISTA_BYTES: u64 = 2_097_152u64
+
+@derive(std.Eq, std.Show)
+pub struct ErroToken {
+    pub tipo: str,
+    pub detalhe: str,
+}
+
+pub fn ErroToken.novo(tipo: str, detalhe: str) -> ErroToken {
+    ErroToken { tipo: tipo.clone(), detalhe: detalhe.clone() }
+}
+
+// Segredo não copia implicitamente para texto; Show/JSON sempre ocultam.
+pub struct Segredo {
+    priv valor: str,
+}
+
+pub fn Segredo.novo(valor: str) -> Segredo {
+    Segredo { valor: valor.clone() }
+}
+
+// Única função explícita que devolve o valor do segredo.
+pub fn Segredo.revele(s: Segredo) -> str {
+    s.valor.clone()
+}
+
+pub fn Segredo.tamanho(s: Segredo) -> u64 {
+    s.valor.len
+}
+
+impl std.Show for Segredo {
+    fn show(_x: Self, mut s: str) {
+        s.push("<oculto>")
+    }
+}
+
+impl std.Json for Segredo {
+    fn to_json(_x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, "<oculto>")
+    }
+    fn from_json(_bytes: [u8], mut at: u64) -> Segredo fails { std.json.Bad } {
+        fail std.json.Bad { at: at, field: .None, expected: "Segredo", found: std.json.Token.Str }
+    }
+    fn from_json_at(_bytes: [u8], mut at: u64, _depth: u64) -> Segredo fails { std.json.Bad } {
+        fail std.json.Bad { at: at, field: .None, expected: "Segredo", found: std.json.Token.Str }
+    }
+    fn absent() -> Segredo fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "Segredo", found: std.json.Token.Missing }
+    }
+}
+
+@derive(std.Show, std.Json)
+pub struct Registro {
+    pub nome: str,
+    pub segredo: Segredo,
+    pub escopo: str,
+    pub emitido_em: i64,
+    pub expira_em: i64,
+    pub sessao: Option<str>,
+    pub issuer: str,
+}
+
+pub fn Registro.novo(nome: str, segredo: str, escopo: str, emitido_em: i64, expira_em: i64, sessao: Option<str>, issuer: str) -> Registro {
+    Registro {
+        nome: nome.clone(),
+        segredo: Segredo.novo(segredo),
+        escopo: escopo.clone(),
+        emitido_em,
+        expira_em,
+        sessao: sessao.clone(),
+        issuer: issuer.clone(),
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct ErroArmazenamento {
+    pub motivo: str,
+}
+
+// Interface de persistência entregue pelo módulo store.
+pub service Armazenamento {
+    fn salvar(registro: Registro) fails { ErroArmazenamento };
+    fn carregar(nome: str) -> Option<Registro> fails { ErroArmazenamento };
+}
+
+// Controle de saída do login MCP: a biblioteca não escreve no stdout; quem
+// chama decide o que fazer com a URL de autorização e com os eventos.
+pub service AvisoMcp {
+    fn mostrar_url(url: str);
+    fn evento(nome: str, detalhe: str);
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Validade {
+    Valid,
+    ExpiresSoon,
+    Expired,
+}
+
+// Limites: expira em <= agora é Expired; até 7 dias (inclusive) é ExpiresSoon.
+pub fn status(registro: Registro, agora_ms: i64) -> Validade {
+    let restante: i64 = registro.expira_em - agora_ms
+    if restante <= 0i64 { return Validade.Expired }
+    if restante <= AVISO_MS { return Validade.ExpiresSoon }
+    Validade.Valid
+}
+
+pub fn Validade.nome(v: Validade) -> str {
+    match v {
+        Validade.Valid => "Valid",
+        Validade.ExpiresSoon => "ExpiresSoon",
+        Validade.Expired => "Expired",
+    }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Revogacao {
+    Revoked,
+    NoneActive,
+    LeftActive,
+}
+
+pub fn Revogacao.nome(r: Revogacao) -> str {
+    match r {
+        Revogacao.Revoked => "revoked",
+        Revogacao.NoneActive => "none_active",
+        Revogacao.LeftActive => "left_active",
+    }
+}
+
+@derive(std.Show)
+pub struct ResultadoRenovacao {
+    pub registro: Registro,
+    pub revogacao: Revogacao,
+    pub aviso: str,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Verificacao {
+    Accepted,
+    Rejected,
+    ServerStarting,
+    Unreachable,
+}
+
+pub fn Verificacao.nome(v: Verificacao) -> str {
+    match v {
+        Verificacao.Accepted => "Accepted",
+        Verificacao.Rejected => "Rejected",
+        Verificacao.ServerStarting => "ServerStarting",
+        Verificacao.Unreachable => "Unreachable",
+    }
+}
+
+// ---------------------------------------------------------------------
+// Utilidades
+// ---------------------------------------------------------------------
+
+fn eh_ascii_visivel(s: str) -> bool {
+    if s.len == 0u64 || s.len > MAX_TOKEN_BYTES { return false }
+    let i: u64 = 0u64
+    while i < s.len {
+        let c: u8 = s.byte(i)
+        if c < 0x21u8 || c > 0x7eu8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn eh_alnum(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+fn sessao_id_valido(s: str) -> bool {
+    if s.len == 0u64 || s.len > 128u64 { return false }
+    let c0: u8 = s.byte(0u64)
+    if !eh_alnum(c0) { return false }
+    let i: u64 = 1u64
+    while i < s.len {
+        let c: u8 = s.byte(i)
+        if !(eh_alnum(c) || c == 95u8 || c == 45u8) { return false }
+        i += 1u64
+    }
+    true
+}
+
+// Formato do nome de sessão/instalação: [a-z0-9][a-z0-9-]{0,47}.
+pub fn nome_sessao_valido(nome: str) -> bool {
+    if nome.len == 0u64 || nome.len > 48u64 { return false }
+    let c0: u8 = nome.byte(0u64)
+    if !((c0 >= 48u8 && c0 <= 57u8) || (c0 >= 97u8 && c0 <= 122u8)) { return false }
+    let i: u64 = 1u64
+    while i < nome.len {
+        let c: u8 = nome.byte(i)
+        if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 122u8) || c == 45u8) { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn forma_token(s: str) -> bool {
+    if !eh_ascii_visivel(s) { return false }
+    let partes = s.split(".")
+    if partes.len() != 2u64 { return false }
+    partes[0].len > 0u64 && partes[1].len > 0u64
+}
+
+fn contem(xs: Vec<str>, alvo: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == alvo { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn url_enc(s: str) -> str {
+    let o: str = ""
+    std.enc.push_percent(mut o, s, std.enc.PercentSet.Form)
+    o
+}
+
+fn agora_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000i64
+}
+
+fn prazo_ws(ms: u64) -> u64 needs { std.sys.Clock } {
+    http.read_deadline(std.sys.Clock.now(), ms)
+}
+
+// Valida base como http://127.0.0.1:<porta> ou http://localhost:<porta>, sem caminho.
+fn origem_loopback(raw: str) -> str fails { ErroToken } {
+    let s0: str = raw.trim()
+    let s: str = if s0.ends_with("/") { s0[0u64..s0.len - 1u64].clone() } else { s0 }
+    if !s.starts_with("http://") {
+        fail ErroToken.novo("origem", "base deve ser http://127.0.0.1:<porta>")
+    }
+    let rest: str = s[7u64..s.len].clone()
+    if rest.contains("/") || rest.contains("?") || rest.contains("#") {
+        fail ErroToken.novo("origem", "base nao pode ter caminho, query ou fragmento")
+    }
+    let parts = rest.split(":")
+    if parts.len() != 2u64 {
+        fail ErroToken.novo("origem", "base deve ter host:porta")
+    }
+    let host: str = parts[0].clone()
+    let port_s: str = parts[1].clone()
+    if host != "127.0.0.1" && host != "localhost" {
+        fail ErroToken.novo("origem", "host fora do loopback do T3")
+    }
+    let port: u64 = std.num.parse_u64(port_s) ?? 0u64
+    if port == 0u64 || port > 65535u64 {
+        fail ErroToken.novo("origem", "porta invalida")
+    }
+    "http://${host}:${port}"
+}
+
+fn url_ws(base: str) -> str fails { ErroToken } {
+    let origin: str = origem_loopback(base)?
+    let rest: str = origin[7u64..origin.len].clone()
+    "ws://${rest}/ws?orchestrationProtocol=2"
+}
+
+// ---------------------------------------------------------------------
+// Claims do token (payload base64url JSON, sem verificar assinatura local)
+// ---------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct Claims {
+    v: u64,
+    kind: str,
+    sid: str,
+    sub: str,
+    scopes: Vec<str>,
+    method: str,
+    iat: i64,
+    exp: i64,
+}
+
+fn decodificar_claims(token: str) -> Option<Claims> {
+    let partes = token.split(".")
+    if partes.len() != 2u64 { return Option.None }
+    let payload: str = partes[0].clone()
+    if payload.len == 0u64 { return Option.None }
+    let raw_in: Vec<u8> = std.bytes.of_str(payload)
+    let dec: Option<Vec<u8>> = try {
+        Option.Some(std.enc.base64_decode_vec(raw_in.view_of(), std.enc.Base64.UrlNoPad)?)
+    } catch {
+        e => Option.None
+    }
+    let bytes: Vec<u8> = match dec {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let texto_opt: Option<str> = try {
+        Option.Some(std.text.from_utf8_slice(bytes.view_of())?)
+    } catch {
+        e => Option.None
+    }
+    let texto: str = match texto_opt {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let cl: Option<Claims> = try {
+        Option.Some(std.json.decode<Claims>(texto)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    cl
+}
+
+fn sid_de_token(token: str) -> Option<str> {
+    match decodificar_claims(token) {
+        .Some(cl) => if sessao_id_valido(cl.sid) { Option.Some(cl.sid) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+fn escopos_operate_exatos(xs: Vec<str>) -> bool {
+    if xs.len() != 2u64 { return false }
+    let tem_read: bool = false
+    let tem_op: bool = false
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == "orchestration:read" { tem_read = true }
+        else if xs[i] == "orchestration:operate" { tem_op = true }
+        i += 1u64
+    }
+    tem_read && tem_op
+}
+
+fn validar_operate(token: str, origem: str, agora: i64, nome_sessao: str) -> Registro fails { ErroToken } {
+    if !forma_token(token) {
+        fail ErroToken.novo("formato", "token de operacao fora do formato esperado")
+    }
+    let cl: Claims = match decodificar_claims(token) {
+        .Some(c) => c,
+        .None => fail ErroToken.novo("formato", "claims do token de operacao ilegiveis"),
+    }
+    if cl.kind != "session" || cl.method != "bearer-access-token" || cl.sub != nome_sessao {
+        fail ErroToken.novo("formato", "tipo, metodo ou subject do token inesperado")
+    }
+    if !sessao_id_valido(cl.sid) {
+        fail ErroToken.novo("formato", "id de sessao invalido no token")
+    }
+    if !escopos_operate_exatos(cl.scopes) {
+        fail ErroToken.novo("escopo", "escopos do token diferentes de read+operate")
+    }
+    if cl.exp <= cl.iat {
+        fail ErroToken.novo("validade", "expira_em nao posterior a emitido_em")
+    }
+    if cl.exp <= agora {
+        fail ErroToken.novo("validade", "token de operacao ja expirado")
+    }
+    if cl.iat > agora + 300_000i64 {
+        fail ErroToken.novo("validade", "emitido_em no futuro")
+    }
+    let ttl: i64 = cl.exp - cl.iat
+    if ttl != VALIDADE_OPERATE_MS {
+        fail ErroToken.novo("validade", "validade diferente de 90 dias")
+    }
+    Registro.novo(NOME_OPERATE, token, ESCOPO_OPERATE, cl.iat, cl.exp, Option.Some(cl.sid), origem)
+}
+
+// ---------------------------------------------------------------------
+// HTTP helpers
+// ---------------------------------------------------------------------
+
+fn req_get_json(url: str) -> Option<http.ClientRequest> {
+    try {
+        let req: http.ClientRequest = http.ClientRequest.get(url)
+            .with_header("Accept", "application/json")?
+            .with_timeout(http.ClientTimeout { connect_ms: 5000u64, headers_ms: 10000u64, total_ms: 15000u64, idle_ms: 10000u64 })
+        Option.Some(req)
+    } catch {
+        e => Option.None
+    }
+}
+
+fn req_post_json(url: str, body: str, bearer: Option<str>) -> Option<http.ClientRequest> {
+    try {
+        let r0: http.ClientRequest = http.ClientRequest.post(url)
+            .with_header("Accept", "application/json")?
+            .with_header("Content-Type", "application/json")?
+            .with_timeout(http.ClientTimeout { connect_ms: 5000u64, headers_ms: 10000u64, total_ms: 15000u64, idle_ms: 10000u64 })
+        let r1: http.ClientRequest = match bearer {
+            .Some(t) => r0.with_bearer(t)?,
+            .None => r0,
+        }
+        Option.Some(r1.with_json_body(body))
+    } catch {
+        e => Option.None
+    }
+}
+
+fn req_post_form(url: str, form: str) -> Option<http.ClientRequest> {
+    try {
+        let req: http.ClientRequest = http.ClientRequest.post(url)
+            .with_header("Accept", "application/json")?
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            .with_timeout(http.ClientTimeout { connect_ms: 5000u64, headers_ms: 10000u64, total_ms: 15000u64, idle_ms: 10000u64 })
+            .with_text_body(form)
+        Option.Some(req)
+    } catch {
+        e => Option.None
+    }
+}
+
+fn req_post_mcp(base: str, token: str, method: str, name: str, body: str) -> Option<http.ClientRequest> {
+    try {
+        let r0: http.ClientRequest = http.ClientRequest.post("${base}/mcp")
+            .with_header("Accept", "application/json, text/event-stream")?
+            .with_header("Content-Type", "application/json")?
+            .with_header("mcp-method", method)?
+            .with_header("mcp-protocol-version", "2026-07-28")?
+            .with_timeout(http.ClientTimeout { connect_ms: 5000u64, headers_ms: 10000u64, total_ms: 15000u64, idle_ms: 10000u64 })
+            .with_bearer(token)?
+        let r1: http.ClientRequest = if name.len > 0u64 { r0.with_header("mcp-name", name)? } else { r0 }
+        Option.Some(r1.with_json_body(body))
+    } catch {
+        e => Option.None
+    }
+}
+
+fn executar_http(req: http.ClientRequest) -> Option<http.ClientResponse> needs { http.Client } {
+    try {
+        Option.Some(http.Client.execute(req)?)
+    } catch {
+        e => Option.None
+    }
+}
+
+fn http_texto(resp: http.ClientResponse) -> Option<str> {
+    try {
+        Option.Some(resp.text()?)
+    } catch {
+        e => Option.None
+    }
+}
+
+fn post_json_opt(url: str, body: str, bearer: Option<str>) -> Option<http.ClientResponse> needs { http.Client } {
+    let req: http.ClientRequest = match req_post_json(url, body, bearer) {
+        .Some(r) => r,
+        .None => return Option.None,
+    }
+    executar_http(req)
+}
+
+fn get_json_opt(url: str) -> Option<http.ClientResponse> needs { http.Client } {
+    let req: http.ClientRequest = match req_get_json(url) {
+        .Some(r) => r,
+        .None => return Option.None,
+    }
+    executar_http(req)
+}
+
+fn post_form_opt(url: str, form: str) -> Option<http.ClientResponse> needs { http.Client } {
+    let req: http.ClientRequest = match req_post_form(url, form) {
+        .Some(r) => r,
+        .None => return Option.None,
+    }
+    executar_http(req)
+}
+
+// ---------------------------------------------------------------------
+// Login OAuth do MCP (aportado do protótipo b-login, sem gravar arquivo)
+// ---------------------------------------------------------------------
+
+pub struct OpcoesMcp {
+    pub base: str,
+    pub timeout_ms: u64 = 300_000u64,
+    pub grace_ms: u64 = 600u64,
+    pub client_id: Option<str> = Option.None,
+    pub nome_sessao: str = NOME_SESSAO_PADRAO,
+}
+
+@derive(std.Show)
+struct Fail { msg: str }
+
+@derive(std.Json)
+struct ProtectedMeta {
+    resource: str,
+    authorization_servers: Vec<str>,
+    scopes_supported: Vec<str>,
+}
+
+@derive(std.Json)
+struct AuthServerMeta {
+    issuer: str,
+    authorization_endpoint: str,
+    token_endpoint: str,
+    registration_endpoint: str,
+    revocation_endpoint: Option<str>,
+    response_types_supported: Vec<str>,
+    grant_types_supported: Vec<str>,
+    code_challenge_methods_supported: Vec<str>,
+    token_endpoint_auth_methods_supported: Vec<str>,
+    scopes_supported: Vec<str>,
+    authorization_response_iss_parameter_supported: bool = false,
+}
+
+@derive(std.Json)
+struct RegisteredClient { client_id: str }
+
+@derive(std.Json)
+struct TokenResponse {
+    access_token: str,
+    token_type: str,
+    expires_in: u64,
+    scope: str,
+    refresh_token: Option<str>,
+}
+
+@derive(std.Json)
+struct OAuthError {
+    error: Option<str>,
+    error_description: Option<str>,
+}
+
+struct CbResult {
+    kind: str,
+    code: str,
+    detail: str,
+}
+
+fn field_after(h: str, prefix: str) -> Option<str> {
+    let parts = h.split(prefix)
+    if parts.len() < 2u64 { return Option.None }
+    let rest = parts[1]
+    let q = rest.split("\"")
+    if q.len() < 1u64 { return Option.None }
+    Option.Some(q[0].clone())
+}
+
+fn has_str(xs: [str], want: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == want { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn all_str(xs: [str], want: str) -> bool {
+    if xs.len == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] != want { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn process_line_mcp(line_in: str, expected_state: str, issuer: str, check_iss: bool, after_accept: bool) -> CbResult needs { AvisoMcp } {
+    let parts = line_in.split(" ")
+    if parts.len() < 2u64 {
+        return CbResult { kind: "bad_request", code: "", detail: "" }
+    }
+    let target: str = parts[1].clone()
+    let tparts = target.split("?")
+    let path: str = tparts[0].clone()
+    let query: str = if tparts.len() >= 2u64 { tparts[1].clone() } else { "".clone() }
+    if path != "/callback" {
+        return CbResult { kind: "ignore", code: "", detail: "" }
+    }
+    if after_accept {
+        AvisoMcp.evento("RETORNO_REPETIDO", "recusado status=409")
+        return CbResult { kind: "repeat", code: "", detail: "" }
+    }
+    let got_state: Option<str> = query_param(query, "state")
+    let state_ok: bool = match got_state {
+        .Some(st) => std.crypto.ct_eq(st, expected_state),
+        .None => false,
+    }
+    if !state_ok {
+        AvisoMcp.evento("CALLBACK", "recusado motivo=state status=400")
+        return CbResult { kind: "state_bad", code: "", detail: "" }
+    }
+    if check_iss {
+        let got_iss: Option<str> = query_param(query, "iss")
+        let iss_ok: bool = match got_iss {
+            .Some(v) => std.crypto.ct_eq(v, issuer),
+            .None => false,
+        }
+        if !iss_ok {
+            AvisoMcp.evento("CALLBACK", "recusado motivo=iss status=400")
+            return CbResult { kind: "iss_bad", code: "", detail: "" }
+        }
+    }
+    let err_opt: Option<str> = query_param(query, "error")
+    match err_opt {
+        .Some(er) => {
+            if er == "access_denied" {
+                AvisoMcp.evento("CALLBACK", "error=access_denied status=200")
+                return CbResult { kind: "denied", code: "", detail: "access_denied" }
+            }
+            AvisoMcp.evento("CALLBACK", "erro oauth status=200")
+            return CbResult { kind: "oauth_error", code: "", detail: "" }
+        },
+        .None => (),
+    }
+    let code_opt: Option<str> = query_param(query, "code")
+    match code_opt {
+        .Some(cd) => {
+            if cd.len == 0u64 {
+                AvisoMcp.evento("CALLBACK", "recusado motivo=sem_codigo status=400")
+                return CbResult { kind: "missing_code", code: "", detail: "" }
+            }
+            AvisoMcp.evento("CALLBACK", "ok status=200")
+            return CbResult { kind: "code", code: cd, detail: "" }
+        },
+        .None => {
+            AvisoMcp.evento("CALLBACK", "recusado motivo=sem_codigo status=400")
+            return CbResult { kind: "missing_code", code: "", detail: "" }
+        },
+    }
+}
+
+fn query_param(query: str, key: str) -> Option<str> {
+    for part in query.split("&") {
+        let kv = part.split("=")
+        if kv.len() >= 1u64 && kv[0] == key {
+            let raw: str = if kv.len() >= 2u64 { kv[1] } else { "" }
+            let dec: str = ""
+            std.enc.push_percent_decode_form_lossy(mut dec, raw)
+            return Option.Some(dec)
+        }
+    }
+    Option.None
+}
+
+fn newline_at(data: [u8]) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < data.len {
+        if data[i] == 10u8 { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn reply_status(kind: str) -> str {
+    if kind == "code" || kind == "denied" || kind == "oauth_error" { return "200 OK" }
+    if kind == "ignore" { return "404 Not Found" }
+    if kind == "repeat" { return "409 Conflict" }
+    "400 Bad Request"
+}
+
+fn reply_body(kind: str) -> str {
+    if kind == "code" { return "Aprovado. Pode fechar esta janela." }
+    if kind == "denied" { return "Acesso negado. Pode fechar esta janela." }
+    if kind == "ignore" { return "rota inexistente" }
+    if kind == "repeat" { return "retorno repetido recusado" }
+    if kind == "state_bad" { return "state invalido" }
+    if kind == "iss_bad" { return "iss invalido" }
+    if kind == "missing_code" { return "codigo ausente" }
+    if kind == "bad_request" { return "pedido invalido" }
+    if kind == "too_long" { return "pedido longo" }
+    "erro oauth"
+}
+
+struct ConnState {
+    buf: std.bytes.Bytes,
+    deadline_ns: u64,
+}
+
+fn respond_try(conn: std.os.Fd, status_line: str, body: str) needs { std.sys.Net } {
+    let msg: str = "HTTP/1.1 $status_line\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n$body"
+    let _ = std.sys.Net.set_nonblocking(conn, false) ?? ()
+    let _ = std.sys.Net.send(conn, msg) ?? ()
+}
+
+fn recv_some(fd: std.os.Fd, mut buf: std.bytes.Bytes, max_bytes: u64) -> i64 needs { std.sys.Net } {
+    let res: Result<u64, std.sys.IoError> = try {
+        Result<u64, std.sys.IoError>.Ok(std.sys.Net.recv_upto(fd, mut buf, max_bytes)?)
+    } catch {
+        e => Result<u64, std.sys.IoError>.Err(e)
+    }
+    match move res {
+        .Ok(n) => n.to_i64(),
+        .Err(e) => match e.kind {
+            .WouldBlock => -1i64,
+            .Other { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -1i64 } else { -2i64 },
+            _ => -2i64,
+        },
+    }
+}
+
+fn close_conn_slot(slot: u64, mut fds: Vec<Option<std.os.Fd>>, mut conns: Vec<ConnState>, mut free: Vec<u64>, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], Option.None)
+    if move prev is .Some(fd) {
+        let _ = std.sys.Poll.deregister_fd(mut poll, fd.borrow()) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+    conns[slot].buf.clear()
+    conns[slot].deadline_ns = 0u64
+    free.push(slot)
+}
+
+fn serve_callbacks(listener: std.os.Fd, expected_state: str, issuer: str, check_iss: bool, timeout_ms: u64, per_conn_ms: u64, after_accept: bool) -> CbResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, AvisoMcp } fails { std.sys.IoError } {
+    let poll: std.sys.Poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable))?
+    let fds: Vec<Option<std.os.Fd>> = Vec.new_linear<Option<std.os.Fd>>()
+    defer Vec.drain_with<Option<std.os.Fd>>(move fds) { move opt =>
+        if move opt is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    }
+    let conns: Vec<ConnState> = []
+    let free: Vec<u64> = []
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16u64)
+    let rx_tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            return CbResult { kind: "timeout", code: "", detail: "" }
+        }
+        let idx: u64 = 0u64
+        while idx < conns.len() {
+            if conns[idx].deadline_ns > 0u64 && now >= conns[idx].deadline_ns {
+                close_conn_slot(idx, mut fds, mut conns, mut free, mut poll)
+            }
+            idx += 1u64
+        }
+        let next_ns: u64 = deadline
+        let j: u64 = 0u64
+        while j < conns.len() {
+            if conns[j].deadline_ns > 0u64 && conns[j].deadline_ns < next_ns {
+                next_ns = conns[j].deadline_ns
+            }
+            j += 1u64
+        }
+        let now2: u64 = std.sys.Clock.now()
+        if now2 >= deadline {
+            return CbResult { kind: "timeout", code: "", detail: "" }
+        }
+        let wait_ns: u64 = if next_ns > now2 { next_ns - now2 } else { 1u64 }
+        events.clear()
+        let n: u64 = std.sys.Poll.wait(mut poll, mut events, Option.Some(wait_ns))?
+        let ev_count: u64 = events.len()
+        if n == 0u64 || ev_count == 0u64 { continue }
+        let k: u64 = 0u64
+        while k < ev_count {
+            let raw_tok: u64 = events[k].token.raw
+            if raw_tok == 0u64 {
+                let acc_n: u64 = 0u64
+                while acc_n < 128u64 {
+                    let acc: Result<std.os.Fd, std.sys.IoError> = try {
+                        Result<std.os.Fd, std.sys.IoError>.Ok(std.sys.Net.accept_nonblocking(listener)?)
+                    } catch {
+                        e => Result<std.os.Fd, std.sys.IoError>.Err(e)
+                    }
+                    match move acc {
+                        .Ok(cfd) => {
+                            let now_a: u64 = std.sys.Clock.now()
+                            if now_a >= deadline {
+                                std.sys.Net.close_quiet(move cfd)
+                            } else {
+                                let dl: u64 = now_a + per_conn_ms * 1_000_000u64
+                                let dl2: u64 = if dl < deadline { dl } else { deadline }
+                                let slot: u64 = if free.len() > 0u64 {
+                                    let s: u64 = free.pop() ?? 0u64
+                                    let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[s], Option.Some(move cfd))
+                                    if move prev is .Some(old) { std.sys.Net.close_quiet(move old) }
+                                    conns[s].buf.clear()
+                                    conns[s].deadline_ns = dl2
+                                    s
+                                } else {
+                                    let s: u64 = fds.len_linear()
+                                    fds.push_linear(Option.Some(move cfd))
+                                    conns.push(ConnState { buf: std.bytes.Bytes.new(), deadline_ns: dl2 })
+                                    s
+                                }
+                                let reg_ok: bool = if fds[slot] is .Some(ref_fd) {
+                                    let rr: Result<(), std.sys.IoError> = try {
+                                        std.sys.Poll.register_fd(mut poll, ref_fd.borrow(), std.sys.Token { raw: slot + 1u64 }, std.sys.Interest.of(.Readable))?
+                                        Result<(), std.sys.IoError>.Ok(())
+                                    } catch {
+                                        e => Result<(), std.sys.IoError>.Err(e)
+                                    }
+                                    match move rr {
+                                        .Ok(_) => true,
+                                        .Err(_) => false,
+                                    }
+                                } else {
+                                    false
+                                }
+                                if !reg_ok {
+                                    close_conn_slot(slot, mut fds, mut conns, mut free, mut poll)
+                                }
+                            }
+                            acc_n += 1u64
+                        },
+                        .Err(err) => break,
+                    }
+                }
+            } else {
+                let slot: u64 = raw_tok - 1u64
+                if slot < conns.len() && conns[slot].deadline_ns > 0u64 {
+                    let read_state: i64 = 0i64
+                    let reads: u64 = 0u64
+                    while reads < 16u64 {
+                        rx_tmp.clear()
+                        let got: i64 = if fds[slot] is .Some(ref_fd) { recv_some(ref_fd, mut rx_tmp, 4096u64) } else { -2i64 }
+                        if got > 0i64 {
+                            conns[slot].buf.push_bytes(rx_tmp.view_of())
+                            reads += 1u64
+                            if conns[slot].buf.len() > 16384u64 { break }
+                        } else {
+                            if got == 0i64 { read_state = -1i64 } else if got < -1i64 { read_state = -2i64 }
+                            break
+                        }
+                    }
+                    let nl: Option<u64> = newline_at(conns[slot].buf.view_of())
+                    match nl {
+                        .None => {
+                            if conns[slot].buf.len() > 16384u64 {
+                                if fds[slot] is .Some(ref_fd) { respond_try(ref_fd, "400 Bad Request", "pedido longo") }
+                                AvisoMcp.evento("CALLBACK", "recusado motivo=linha_longa status=400")
+                                close_conn_slot(slot, mut fds, mut conns, mut free, mut poll)
+                            } else if read_state != 0i64 {
+                                close_conn_slot(slot, mut fds, mut conns, mut free, mut poll)
+                            }
+                        },
+                        .Some(nl_idx) => {
+                            if nl_idx > 16384u64 {
+                                if fds[slot] is .Some(ref_fd) { respond_try(ref_fd, "400 Bad Request", "pedido longo") }
+                                AvisoMcp.evento("CALLBACK", "recusado motivo=linha_longa status=400")
+                                close_conn_slot(slot, mut fds, mut conns, mut free, mut poll)
+                            } else {
+                                let data = conns[slot].buf.view_of()
+                                let line_end: u64 = if nl_idx > 0u64 && data[nl_idx - 1u64] == 13u8 { nl_idx - 1u64 } else { nl_idx }
+                                let line_bytes = data[0u64..line_end]
+                                let line_str: str = std.text.from_utf8_slice(line_bytes) ?? ""
+                                let res: CbResult = if line_str.len == 0u64 {
+                                    CbResult { kind: "bad_request", code: "", detail: "" }
+                                } else {
+                                    process_line_mcp(line_str, expected_state, issuer, check_iss, after_accept)
+                                }
+                                let rkind: str = res.kind.clone()
+                                let rcode: str = res.code.clone()
+                                if fds[slot] is .Some(ref_fd) { respond_try(ref_fd, reply_status(rkind), reply_body(rkind)) }
+                                close_conn_slot(slot, mut fds, mut conns, mut free, mut poll)
+                                if rkind == "code" || rkind == "denied" || rkind == "repeat" {
+                                    return CbResult { kind: rkind, code: rcode, detail: "" }
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+            k += 1u64
+        }
+    }
+    CbResult { kind: "timeout", code: "", detail: "" }
+}
+
+fn sortear(n: u64) -> Option<Vec<u8>> needs { std.sys.Random } {
+    try {
+        Option.Some(std.sys.Random.bytes(n)?)
+    } catch {
+        e => Option.None
+    }
+}
+
+fn decode_json<T: std.Json>(texto: str) -> Option<T> {
+    try {
+        Option.Some(std.json.decode<T>(texto)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+}
+
+fn abrir_listener() -> Option<std.os.Fd> needs { std.sys.Net } {
+    try {
+        Option.Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 64 })?)
+    } catch {
+        e => Option.None
+    }
+}
+
+fn porta_local(listener: std.os.Fd) -> Option<u16> needs { std.sys.Net } {
+    try {
+        Option.Some(std.sys.Net.local_port(listener)?)
+    } catch {
+        e => Option.None
+    }
+}
+
+fn nao_bloquear_listener(listener: std.os.Fd) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        e => false
+    }
+}
+
+pub fn login_mcp(opcoes: OpcoesMcp) -> Registro
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Client, AvisoMcp }
+    fails { ErroToken } {
+    let origin: str = origem_loopback(opcoes.base)?
+    if !nome_sessao_valido(opcoes.nome_sessao) {
+        fail ErroToken.novo("nome", "nome_sessao fora do formato [a-z0-9][a-z0-9-]{0,47}")
+    }
+    let listener: std.os.Fd = match abrir_listener() {
+        .Some(fd) => fd,
+        .None => fail ErroToken.novo("io", "nao foi possivel escutar no callback"),
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = match porta_local(listener) {
+        .Some(p) => p,
+        .None => fail ErroToken.novo("io", "nao foi possivel ler a porta do callback"),
+    }
+    if !nao_bloquear_listener(listener) {
+        fail ErroToken.novo("io", "nao foi possivel configurar o listener")
+    }
+    let redirect_uri: str = "http://127.0.0.1:$port/callback"
+
+    // 1. descoberta: 401 do /mcp + documentos well-known
+    let probe_body: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+    let probe_opt: Option<http.ClientResponse> = post_json_opt("${origin}/mcp", probe_body, Option.None)
+    let probe: http.ClientResponse = match probe_opt {
+        .Some(r) => r,
+        .None => fail ErroToken.novo("descoberta", "falha de rede ao sondar /mcp"),
+    }
+    if probe.status != 401u16 {
+        fail ErroToken.novo("descoberta", "sonda sem token nao devolveu 401")
+    }
+    let www: str = probe.header("WWW-Authenticate") ?? ""
+    let prm_url_opt: Option<str> = field_after(www, "resource_metadata=\"")
+    let prm_url: str = match prm_url_opt {
+        .Some(u) => u,
+        .None => fail ErroToken.novo("descoberta", "401 sem resource_metadata"),
+    }
+    let prm_expected1: str = "${origin}/.well-known/oauth-protected-resource/mcp"
+    let prm_expected2: str = "${origin}/.well-known/oauth-protected-resource"
+    if prm_url != prm_expected1 && prm_url != prm_expected2 {
+        fail ErroToken.novo("descoberta", "resource_metadata fora do host loopback")
+    }
+    let prm_opt: Option<http.ClientResponse> = get_json_opt(prm_url)
+    let prm_resp: http.ClientResponse = match prm_opt {
+        .Some(r) => r,
+        .None => fail ErroToken.novo("descoberta", "falha ao ler recurso protegido"),
+    }
+    if prm_resp.status != 200u16 {
+        fail ErroToken.novo("descoberta", "recurso protegido nao devolveu 200")
+    }
+    let prm_texto: str = match http_texto(prm_resp) {
+        .Some(t) => t,
+        .None => fail ErroToken.novo("descoberta", "resposta do recurso protegido ilegivel"),
+    }
+    let prm: ProtectedMeta = match decode_json<ProtectedMeta>(prm_texto) {
+        .Some(v) => v,
+        .None => fail ErroToken.novo("descoberta", "json do recurso protegido invalido"),
+    }
+    let expected_resource: str = "${origin}/mcp"
+    if prm.resource != expected_resource {
+        fail ErroToken.novo("descoberta", "resource do recurso protegido diferente do T3")
+    }
+    if !all_str(prm.authorization_servers.view_of(), origin) {
+        fail ErroToken.novo("descoberta", "authorization_servers fora do host loopback")
+    }
+    if !has_str(prm.scopes_supported.view_of(), "orchestration:read") {
+        AvisoMcp.evento("METADATA aviso", "escopo orchestration:read nao anunciado em scopes_supported")
+    }
+    let asm_opt: Option<http.ClientResponse> = get_json_opt("${origin}/.well-known/oauth-authorization-server")
+    let asm_resp: http.ClientResponse = match asm_opt {
+        .Some(r) => r,
+        .None => fail ErroToken.novo("descoberta", "falha ao ler authorization-server"),
+    }
+    if asm_resp.status != 200u16 {
+        fail ErroToken.novo("descoberta", "authorization-server nao devolveu 200")
+    }
+    let asm_texto: str = match http_texto(asm_resp) {
+        .Some(t) => t,
+        .None => fail ErroToken.novo("descoberta", "metadata authorization-server ilegivel"),
+    }
+    let asm: AuthServerMeta = match decode_json<AuthServerMeta>(asm_texto) {
+        .Some(v) => v,
+        .None => fail ErroToken.novo("descoberta", "json do authorization-server invalido"),
+    }
+    let expected_auth: str = "${origin}/oauth/mcp/authorize"
+    let expected_token: str = "${origin}/oauth/mcp/token"
+    let expected_register: str = "${origin}/oauth/mcp/register"
+    let expected_revoke: str = "${origin}/oauth/mcp/revoke"
+    let revoke_url: str = match asm.revocation_endpoint {
+        .Some(u) => u,
+        .None => "",
+    }
+    if asm.issuer != origin || asm.authorization_endpoint != expected_auth || asm.token_endpoint != expected_token || asm.registration_endpoint != expected_register || (revoke_url.len > 0u64 && revoke_url != expected_revoke) {
+        fail ErroToken.novo("descoberta", "issuer ou endpoint fora do host loopback")
+    }
+    if !has_str(asm.code_challenge_methods_supported.view_of(), "S256") {
+        fail ErroToken.novo("descoberta", "metadata sem S256")
+    }
+    if !has_str(asm.response_types_supported.view_of(), "code") {
+        fail ErroToken.novo("descoberta", "metadata sem response_type=code")
+    }
+    let refresh_supported: bool = has_str(asm.grant_types_supported.view_of(), "refresh_token")
+    let iss_supported: bool = asm.authorization_response_iss_parameter_supported
+    AvisoMcp.evento("METADATA ok", "issuer=${asm.issuer} resource=${prm.resource}")
+    AvisoMcp.evento("METADATA endpoints", "authorize=${asm.authorization_endpoint} token=${asm.token_endpoint} register=${asm.registration_endpoint} revoke=${revoke_url}")
+    AvisoMcp.evento("METADATA iss_parameter_supported=$iss_supported", "grant_types=authorization_code refresh_supported=$refresh_supported")
+
+    // 2. registro dinamico do cliente (ou reuso)
+    let client_id: str = match opcoes.client_id {
+        .Some(cid) => {
+            AvisoMcp.evento("REGISTER", "reused=true client_id_len=${cid.len}")
+            cid
+        },
+        .None => {
+            let reg_body: str = "{\"client_name\":\"${opcoes.nome_sessao}\",\"redirect_uris\":[\"$redirect_uri\"],\"token_endpoint_auth_method\":\"none\"}"
+            let reg_opt: Option<http.ClientResponse> = post_json_opt(asm.registration_endpoint, reg_body, Option.None)
+            let reg_resp: http.ClientResponse = match reg_opt {
+                .Some(r) => r,
+                .None => fail ErroToken.novo("registro", "falha de rede no registro"),
+            }
+            let reg_texto: str = match http_texto(reg_resp) {
+                .Some(t) => t,
+                .None => fail ErroToken.novo("registro", "resposta de registro ilegivel"),
+            }
+            if reg_resp.status != 201u16 {
+                let er: OAuthError = decode_json<OAuthError>(reg_texto) ?? OAuthError { error: Option.None, error_description: Option.None }
+                let code_e: str = er.error ?? "?"
+                AvisoMcp.evento("REGISTER erro", "status=${reg_resp.status} error=$code_e")
+                fail ErroToken.novo("registro", "registro dinamico recusado")
+            }
+            let rc: RegisteredClient = match decode_json<RegisteredClient>(reg_texto) {
+                .Some(v) => v,
+                .None => fail ErroToken.novo("registro", "json de registro invalido"),
+            }
+            AvisoMcp.evento("REGISTER", "status=201 client_id_len=${rc.client_id.len}")
+            rc.client_id
+        },
+    }
+
+    // 3. PKCE S256 + state aleatorio
+    let vb: Vec<u8> = match sortear(32u64) {
+        .Some(v) => v,
+        .None => fail ErroToken.novo("random", "falha ao gerar verifier"),
+    }
+    let verifier: str = std.enc.base64_str(vb.view_of(), std.enc.Base64.UrlNoPad)
+    let sb: Vec<u8> = match sortear(24u64) {
+        .Some(v) => v,
+        .None => fail ErroToken.novo("random", "falha ao gerar state"),
+    }
+    let state: str = std.enc.base64_str(sb.view_of(), std.enc.Base64.UrlNoPad)
+    let digest: [u8; 32] = std.crypto.sha256(verifier)
+    let challenge: str = std.enc.base64_str(digest, std.enc.Base64.UrlNoPad)
+    let scope_req: str = "orchestration:read"
+
+    // 4. URL de autorizacao
+    let client_id_enc: str = url_enc(client_id)
+    let redirect_enc: str = url_enc(redirect_uri)
+    let challenge_enc: str = url_enc(challenge)
+    let state_enc: str = url_enc(state)
+    let resource_enc: str = url_enc(prm.resource)
+    let scope_enc: str = url_enc(scope_req)
+    let auth_url: str = "${asm.authorization_endpoint}?response_type=code&client_id=${client_id_enc}&redirect_uri=${redirect_enc}&code_challenge=${challenge_enc}&code_challenge_method=S256&state=${state_enc}&resource=${resource_enc}&scope=${scope_enc}"
+    AvisoMcp.evento("CALLBACK listening", "127.0.0.1:$port path=/callback timeout_ms=${opcoes.timeout_ms}")
+    AvisoMcp.mostrar_url(auth_url)
+
+    // 5. espera um unico retorno, com prazo e varias conexoes
+    let cb: CbResult = try {
+        serve_callbacks(listener, state, asm.issuer, iss_supported, opcoes.timeout_ms, 1000u64, false)?
+    } catch {
+        std.sys.IoError { .. } => fail ErroToken.novo("io", "falha no servidor de callback"),
+    }
+    if cb.kind == "timeout" {
+        AvisoMcp.evento("LOGIN_ERR", "timeout aguardando retorno limite_ms=${opcoes.timeout_ms}")
+        fail ErroToken.novo("timeout", "tempo esgotado aguardando retorno")
+    }
+    if cb.kind == "denied" {
+        AvisoMcp.evento("LOGIN_ERR", "access_denied")
+        fail ErroToken.novo("access_denied", "acesso negado no consentimento")
+    }
+    if opcoes.grace_ms > 0u64 {
+        let _grace: CbResult = try {
+            serve_callbacks(listener, "", "", false, opcoes.grace_ms, 1000u64, true)?
+        } catch {
+            std.sys.IoError { .. } => fail ErroToken.novo("io", "falha no retorno repetido"),
+        }
+    }
+
+    // 6. troca do codigo por token (form-urlencoded)
+    let code_enc: str = url_enc(cb.code)
+    let verifier_enc: str = url_enc(verifier)
+    let form: str = "grant_type=authorization_code&code=${code_enc}&redirect_uri=${redirect_enc}&client_id=${client_id_enc}&code_verifier=${verifier_enc}&resource=${resource_enc}"
+    let tok_opt: Option<http.ClientResponse> = post_form_opt(asm.token_endpoint, form)
+    let tok_resp: http.ClientResponse = match tok_opt {
+        .Some(r) => r,
+        .None => fail ErroToken.novo("token", "falha de rede na troca do codigo"),
+    }
+    let tok_texto: str = match http_texto(tok_resp) {
+        .Some(t) => t,
+        .None => fail ErroToken.novo("token", "resposta do token endpoint ilegivel"),
+    }
+    if tok_resp.status != 200u16 {
+        let er: OAuthError = decode_json<OAuthError>(tok_texto) ?? OAuthError { error: Option.None, error_description: Option.None }
+        let code_e: str = er.error ?? "?"
+        AvisoMcp.evento("LOGIN_ERR", "token_endpoint status=${tok_resp.status} error=$code_e")
+        fail ErroToken.novo("token", "token endpoint recusou a troca")
+    }
+    let tok: TokenResponse = match decode_json<TokenResponse>(tok_texto) {
+        .Some(v) => v,
+        .None => fail ErroToken.novo("token", "json de token invalido"),
+    }
+    if tok.token_type != "Bearer" {
+        fail ErroToken.novo("token", "token_type inesperado")
+    }
+    if tok.scope != scope_req {
+        fail ErroToken.novo("escopo", "escopo do token MCP inesperado")
+    }
+    if tok.access_token.len == 0u64 || tok.access_token.len > MAX_TOKEN_BYTES || !eh_ascii_visivel(tok.access_token) {
+        fail ErroToken.novo("token", "token MCP vazio ou malformado")
+    }
+    if tok.expires_in == 0u64 || tok.expires_in > 315_360_000u64 {
+        fail ErroToken.novo("validade", "validade do token MCP fora do esperado")
+    }
+    let now_ms: i64 = agora_ms()
+    let expires_ms: i64 = now_ms + (tok.expires_in * 1000u64).to_i64()
+    let sessao: Option<str> = sid_de_token(tok.access_token)
+    let reg: Registro = Registro.novo(NOME_MCP, tok.access_token, tok.scope, now_ms, expires_ms, sessao, asm.issuer)
+    AvisoMcp.evento("LOGIN_OK", "scope=${tok.scope} expires_in=${tok.expires_in} expires_at_ms=$expires_ms refresh_token_present=false")
+    reg
+}
+
+// ---------------------------------------------------------------------
+// CLI t3: emissão, listagem e revogação do token de operação
+// ---------------------------------------------------------------------
+
+pub struct ConfigCli {
+    pub caminho: str,
+    pub home: str,
+    pub t3_home: str,
+    pub tmp: str,
+    pub prazo_ms: u64 = 30_000u64,
+    pub nome_sessao: str = NOME_SESSAO_PADRAO,
+}
+
+pub fn ConfigCli.novo(caminho: str, home: str, t3_home: str, tmp: str) -> ConfigCli {
+    ConfigCli { caminho: caminho.clone(), home: home.clone(), t3_home: t3_home.clone(), tmp: tmp.clone(), prazo_ms: 30_000u64, nome_sessao: NOME_SESSAO_PADRAO.clone() }
+}
+
+// ============================================================================
+// Fronteira de sistema da CLI (unico trecho que muda entre macOS, Linux e Windows).
+// - macOS e Linux seguem o ramo POSIX: caminho absoluto comecando em '/', ambiente
+//   minimo HOME/T3CODE_HOME/PATH=/usr/bin:/bin/TMPDIR/LANG=C e encerramento do grupo
+//   de processos da CLI (own_group -> killpg na stdlib).
+// - Windows: caminho com unidade, so .exe/.com, sem UNC; ambiente minimo do Windows
+//   com HOME/USERPROFILE/APPDATA/LOCALAPPDATA/TEMP/TMP/T3CODE_HOME na base; encerramento
+//   da arvore por Job Object (own_group -> TerminateJobObject na stdlib).
+// O resto do modulo nao conhece o sistema.
+// ============================================================================
+fn minuscula_ascii(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+// Termina com o sufixo dado, sem diferenciar maiusculas de minusculas (ASCII).
+fn termina_com_ci(p: str, sufixo: str) -> bool {
+    if p.len < sufixo.len { return false }
+    let ini: u64 = p.len - sufixo.len
+    let i: u64 = 0u64
+    while i < sufixo.len {
+        if minuscula_ascii(p.byte(ini + i)) != minuscula_ascii(sufixo.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn caminho_absoluto(p: str) -> bool {
+    let i: u64 = 0u64
+    while i < p.len {
+        if p.byte(i) == 0u8 { return false }
+        i += 1u64
+    }
+    if std.os.target() is .Windows {
+        // Caminho absoluto do Windows: letra de unidade, dois-pontos e barra. Pasta de rede
+        // (UNC) e caminho de dispositivo sao recusados, como no runner.
+        if p.len < 3u64 { return false }
+        let d: u8 = p.byte(0u64)
+        let letra: bool = (d >= 65u8 && d <= 90u8) || (d >= 97u8 && d <= 122u8)
+        let barra: bool = p.byte(2u64) == 92u8 || p.byte(2u64) == 47u8
+        if !(letra && p.byte(1u64) == 58u8 && barra) { return false }
+        // Dois-pontos so na unidade: recusa fluxo alternativo do NTFS (arquivo:fluxo).
+        let k: u64 = 2u64
+        while k < p.len {
+            if p.byte(k) == 58u8 { return false }
+            k += 1u64
+        }
+        // So executavel nativo; .bat/.cmd passariam pelo cmd.exe.
+        return termina_com_ci(p, ".exe") || termina_com_ci(p, ".com")
+    }
+    if p.len == 0u64 || p.byte(0u64) != 47u8 { return false }
+    true
+}
+
+fn env_minimo(cfg: ConfigCli) -> Vec<str> {
+    let env: Vec<str> = Vec.new()
+    if std.os.target() is .Windows {
+        // Minimo do Windows: o wrapper leva HOME/USERPROFILE/APPDATA/LOCALAPPDATA/TEMP/TMP
+        // para dentro da base; nada de PATH ou perfil do usuario real.
+        env.push("HOME=${cfg.home}")
+        env.push("USERPROFILE=${cfg.home}")
+        env.push("APPDATA=${cfg.home}/AppData/Roaming")
+        env.push("LOCALAPPDATA=${cfg.home}/AppData/Local")
+        env.push("TEMP=${cfg.tmp}")
+        env.push("TMP=${cfg.tmp}")
+        env.push("T3CODE_HOME=${cfg.t3_home}")
+        env.push("SystemRoot=C:\\Windows")
+        env.push("windir=C:\\Windows")
+        env.push("SystemDrive=C:")
+        env.push("OS=Windows_NT")
+        env.push("ComSpec=C:\\Windows\\System32\\cmd.exe")
+        env.push("PATHEXT=.COM;.EXE;.BAT;.CMD")
+        env.push("PATH=C:\\Windows\\System32;C:\\Windows")
+        env.push("XDG_CACHE_HOME=${cfg.tmp}/cache")
+        return env
+    }
+    env.push("HOME=${cfg.home}")
+    env.push("T3CODE_HOME=${cfg.t3_home}")
+    env.push("PATH=/usr/bin:/bin")
+    env.push("TMPDIR=${cfg.tmp}")
+    env.push("LANG=C")
+    env
+}
+
+// Monta o comando da CLI (caminho, argumentos, ambiente minimo e prazo) ja validando o
+// caminho absoluto conforme o sistema.
+fn preparar_comando_cli(cfg: ConfigCli, args: Vec<str>) -> std.sys.Command fails { ErroToken } {
+    if !caminho_absoluto(cfg.caminho) {
+        fail ErroToken.novo("spawn", "caminho da CLI invalido ou nao absoluto")
+    }
+    let cmd: std.sys.Command = std.sys.command(cfg.caminho)
+    for a in args { std.sys.arg(mut cmd, a.clone()) }
+    cmd.env = Option.Some(env_minimo(cfg))
+    std.sys.timeout(mut cmd, cfg.prazo_ms * 1_000_000u64)
+    cmd
+}
+
+// Opcoes de execucao da CLI: sem stdin, stdout capturado, stderr descartado e grupo
+// proprio (POSIX: grupo de processos; Windows: Job Object) para o prazo/abort matarem
+// tambem os filhos da CLI.
+fn opcoes_cli() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+}
+// ===================== fim da fronteira de sistema =====================
+
+fn args_issue_operate(nome_sessao: str) -> Vec<str> {
+    let a: Vec<str> = Vec.new()
+    a.push("auth"); a.push("session"); a.push("issue")
+    a.push("--scope"); a.push("orchestration:read")
+    a.push("--scope"); a.push("orchestration:operate")
+    a.push("--ttl"); a.push("90d")
+    a.push("--label"); a.push(nome_sessao.clone())
+    a.push("--subject"); a.push(nome_sessao.clone())
+    a.push("--token-only")
+    a
+}
+
+fn args_listar_sessoes() -> Vec<str> {
+    let a: Vec<str> = Vec.new()
+    a.push("auth"); a.push("session"); a.push("list"); a.push("--json")
+    a
+}
+
+fn args_revogar_sessao(id: str) -> Vec<str> {
+    let a: Vec<str> = Vec.new()
+    a.push("auth"); a.push("session"); a.push("revoke"); a.push(id.clone())
+    a
+}
+
+// Traduz a falha de leitura da stdlib em motivo fixo: so IoKind.TimedOut vira "timeout";
+// qualquer outro erro de I/O vira "read_error". Publico para a prova cobrir o ramo sem
+// depender de um erro fisico de pipe (que um executavel falso nao consegue provocar).
+pub fn io_failure_reason(kind: std.sys.IoKind) -> str {
+    if kind == std.sys.IoKind.TimedOut { "timeout" } else { "read_error" }
+}
+
+// Executa a CLI por caminho absoluto, sem shell, ambiente mínimo, prazo que mata
+// o grupo de processos, stdout limitado em memória e stderr descartado.
+// Cada falha sai com motivo fixo (tipo): spawn, read_error, timeout, output_limit,
+// exit_<n>, signal_<n>, invalid_utf8. O detalhe e texto nosso, nunca da CLI.
+fn executar_cli(cfg: ConfigCli, args: Vec<str>, limite: u64) -> str
+    needs { std.sys.Process }
+    fails { ErroToken } {
+    let cmd: std.sys.Command = preparar_comando_cli(cfg, args)?
+    let child_opt: Option<std.sys.IoChild> = try {
+        Option.Some(std.sys.spawn_io(cmd, opcoes_cli())?)
+    } catch {
+        e => Option.None
+    }
+    let mut_child: std.sys.IoChild = match child_opt {
+        .Some(c) => c,
+        .None => fail ErroToken.novo("spawn", "nao foi possivel iniciar a CLI"),
+    }
+    let kept: std.bytes.Bytes = std.bytes.Bytes.with_capacity(limite)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let grande: bool = false
+    // A stdlib (std/sys/process/capture/pipe_io.blood, win_pipe_read_stream) sinaliza o
+    // prazo esgotado na leitura como IoError de kind TimedOut; outro erro de leitura e
+    // read_error. O prazo nao e inferido do texto nem do codigo de saida.
+    let falha_leitura: str = ""
+    let leitura_ok: bool = try {
+        loop {
+            scratch.clear()
+            let n: u64 = mut_child.read_stdout_some(mut scratch)?
+            if n == 0u64 { break }
+            if kept.len() + n > limite {
+                grande = true
+                break
+            }
+            kept.push_bytes(scratch.view_of())
+        }
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            falha_leitura = io_failure_reason(kind)
+            false
+        },
+    }
+    if !leitura_ok || grande {
+        mut_child.abort()
+        if grande { fail ErroToken.novo("output_limit", "saida da CLI excedeu o limite") }
+        if falha_leitura == "timeout" { fail ErroToken.novo("timeout", "prazo esgotado") }
+        fail ErroToken.novo("read_error", "falha ao ler a saida da CLI")
+    }
+    let falha_close: str = ""
+    let saida_opt: Option<std.sys.Output> = try {
+        Option.Some(mut_child.close()?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            falha_close = io_failure_reason(kind)
+            Option.None
+        },
+    }
+    let saida: std.sys.Output = match saida_opt {
+        .Some(o) => o,
+        .None => {
+            if falha_close == "timeout" { fail ErroToken.novo("timeout", "prazo esgotado") }
+            fail ErroToken.novo("read_error", "falha ao encerrar a CLI")
+        },
+    }
+    if saida.timed_out {
+        fail ErroToken.novo("timeout", "prazo esgotado")
+    }
+    match saida.status {
+        std.sys.Exit.Code { code } => {
+            if code != 0u8 {
+                fail ErroToken.novo("exit_${code}", "CLI terminou com codigo ${code}")
+            }
+        },
+        std.sys.Exit.Signal { number } => {
+            fail ErroToken.novo("signal_${number}", "CLI encerrada por sinal ${number}")
+        },
+        _ => fail ErroToken.novo("exit_unknown", "CLI terminou com estado desconhecido"),
+    }
+    let texto_opt: Option<str> = try {
+        Option.Some(std.text.from_utf8_slice(kept.view_of())?)
+    } catch {
+        e => Option.None
+    }
+    match texto_opt {
+        .Some(t) => t,
+        .None => fail ErroToken.novo("invalid_utf8", "saida da CLI nao e UTF-8 valida"),
+    }
+}
+
+pub fn issue_operate(cfg: ConfigCli, base: str) -> Registro
+    needs { std.sys.Process, std.sys.Clock }
+    fails { ErroToken } {
+    let origem: str = origem_loopback(base)?
+    if !nome_sessao_valido(cfg.nome_sessao) {
+        fail ErroToken.novo("nome", "nome_sessao fora do formato [a-z0-9][a-z0-9-]{0,47}")
+    }
+    let bruto: str = executar_cli(cfg, args_issue_operate(cfg.nome_sessao), MAX_TOKEN_BYTES)?
+    let token: str = bruto.trim()
+    validar_operate(token, origem, agora_ms(), cfg.nome_sessao)?
+}
+
+@derive(std.Json)
+priv struct ClienteSessao {
+    label: Option<str>,
+}
+
+@derive(std.Json)
+priv struct LinhaSessao {
+    @std.Json(rename: "sessionId") session_id: str,
+    subject: str,
+    client: ClienteSessao,
+}
+
+// Lista ids das sessões ativas com subject e client.label iguais a cfg.nome_sessao.
+// Erro traz um motivo fixo, sem dados da CLI: invalid_name, spawn, read_error, timeout,
+// output_limit, exit_<n>, signal_<n>, invalid_utf8, invalid_json ou invalid_session_id.
+fn listar_sessoes(cfg: ConfigCli) -> Result<Vec<str>, str>
+    needs { std.sys.Process } {
+    if !nome_sessao_valido(cfg.nome_sessao) { return Result.Err("invalid_name") }
+    let bruto: Result<str, str> = try {
+        Result.Ok(executar_cli(cfg, args_listar_sessoes(), MAX_LISTA_BYTES)?)
+    } catch {
+        ErroToken { tipo, .. } => Result.Err(tipo)
+    }
+    let texto: str = match bruto {
+        .Ok(t) => t,
+        .Err(e) => return Result.Err(e),
+    }
+    let linhas_opt: Option<Vec<LinhaSessao>> = decode_json<Vec<LinhaSessao>>(texto)
+    let linhas: Vec<LinhaSessao> = match linhas_opt {
+        .Some(v) => v,
+        .None => return Result.Err("invalid_json"),
+    }
+    let ids: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < linhas.len() {
+        let linha: LinhaSessao = linhas[i].clone()
+        if linha.subject == cfg.nome_sessao {
+            let label_ok: bool = match linha.client.label {
+                .Some(l) => l == cfg.nome_sessao,
+                .None => false,
+            }
+            if label_ok {
+                if !sessao_id_valido(linha.session_id) {
+                    return Result.Err("invalid_session_id")
+                }
+                ids.push(linha.session_id)
+            }
+        }
+        i += 1u64
+    }
+    Result.Ok(ids)
+}
+
+fn tentar_sessoes(cfg: ConfigCli) -> Option<Vec<str>>
+    needs { std.sys.Process } {
+    match listar_sessoes(cfg) {
+        .Ok(v) => Option.Some(v),
+        .Err(_) => Option.None,
+    }
+}
+
+pub fn sessoes_operate(cfg: ConfigCli) -> Vec<str>
+    needs { std.sys.Process }
+    fails { ErroToken } {
+    match listar_sessoes(cfg) {
+        .Ok(v) => v,
+        .Err(motivo) => fail ErroToken.novo("cli", "nao foi possivel listar sessoes: ${motivo}"),
+    }
+}
+
+fn sid_salvo_operate() -> Option<str>
+    needs { Armazenamento } {
+    let reg_opt: Option<Registro> = try {
+        Armazenamento.carregar(NOME_OPERATE)?
+    } catch {
+        ErroArmazenamento { .. } => Option.None
+    }
+    match reg_opt {
+        .Some(r) => match r.sessao {
+            .Some(sid) => if sessao_id_valido(sid) { Option.Some(sid) } else { Option.None },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum OrphanReport {
+    Listed { orphans: Vec<str> },
+    ListFailed { reason: str },
+    NoSavedRecord,
+}
+
+// Distingue lista obtida (com zero ou mais órfãs), falha ao listar e ausência de
+// registro salvo; mantém `orfas_operate` para compatibilidade.
+pub fn operate_orphans(cfg: ConfigCli) -> OrphanReport
+    needs { std.sys.Process, Armazenamento } {
+    if !nome_sessao_valido(cfg.nome_sessao) { return OrphanReport.ListFailed { reason: "invalid_name" } }
+    let salvo: str = match sid_salvo_operate() {
+        .Some(sid) => sid,
+        .None => return OrphanReport.NoSavedRecord,
+    }
+    let ids: Vec<str> = match listar_sessoes(cfg) {
+        .Ok(v) => v,
+        .Err(e) => return OrphanReport.ListFailed { reason: e },
+    }
+    let orphans: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if ids[i] != salvo {
+            orphans.push(ids[i].clone())
+        }
+        i += 1u64
+    }
+    OrphanReport.Listed { orphans: orphans }
+}
+
+// Sessões ativas do nome configurado cujo id não é o do registro salvo. Sem registro
+// salvo legível (ou sem id nele), devolve vazio e não classifica nada.
+pub fn orfas_operate(cfg: ConfigCli) -> Vec<str>
+    needs { std.sys.Process, Armazenamento } {
+    if !nome_sessao_valido(cfg.nome_sessao) { return Vec.new() }
+    let salvo: str = match sid_salvo_operate() {
+        .Some(sid) => sid,
+        .None => return Vec.new(),
+    }
+    let ids: Vec<str> = match tentar_sessoes(cfg) {
+        .Some(v) => v,
+        .None => return Vec.new(),
+    }
+    let orfas: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if ids[i] != salvo {
+            orfas.push(ids[i].clone())
+        }
+        i += 1u64
+    }
+    orfas
+}
+
+// Revoga as sessões órfãs confirmando cada uma pela lista. Nunca revoga o id
+// salvo; sem registro salvo legível, não faz nada.
+pub fn revogar_orfas(cfg: ConfigCli) -> Vec<str>
+    needs { std.sys.Process, Armazenamento } {
+    if !nome_sessao_valido(cfg.nome_sessao) { return Vec.new() }
+    let salvo_opt: Option<str> = sid_salvo_operate()
+    let revogadas: Vec<str> = Vec.new()
+    let salvo: str = match salvo_opt {
+        .Some(sid) => sid,
+        .None => return revogadas,
+    }
+    let orfas: Vec<str> = orfas_operate(cfg)
+    let i: u64 = 0u64
+    while i < orfas.len() {
+        let id: str = orfas[i].clone()
+        if id != salvo && sessao_id_valido(id) {
+            if revogar_sessao_cli(cfg, id) {
+                revogadas.push(id)
+            }
+        }
+        i += 1u64
+    }
+    revogadas
+}
+
+fn revogar_sessao_cli(cfg: ConfigCli, id: str) -> bool
+    needs { std.sys.Process } {
+    if !sessao_id_valido(id) { return false }
+    let enviou_ok: bool = try {
+        let _ = executar_cli(cfg, args_revogar_sessao(id), MAX_TOKEN_BYTES)?
+        true
+    } catch {
+        ErroToken { .. } => false
+    }
+    if !enviou_ok { return false }
+    match tentar_sessoes(cfg) {
+        .Some(depois) => !contem(depois, id),
+        .None => false,
+    }
+}
+
+// Tenta revogar a sessão nova criada por uma emissão que falhou antes de salvar.
+fn descartar_nova(cfg: ConfigCli, antes: Option<Vec<str>>, antiga: Option<str>) -> str
+    needs { std.sys.Process } {
+    let antes_vec: Vec<str> = match antes {
+        .Some(v) => v,
+        .None => return "lista de sessoes indisponivel; nova sessao pode ter ficado ativa",
+    }
+    let depois: Vec<str> = match tentar_sessoes(cfg) {
+        .Some(v) => v,
+        .None => return "lista de sessoes ilegivel; nova sessao pode ter ficado ativa",
+    }
+    let novas: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < depois.len() {
+        if !contem(antes_vec, depois[i]) {
+            let nao_antiga: bool = match antiga { .Some(a) => depois[i] != a, .None => true }
+            if nao_antiga { novas.push(depois[i].clone()) }
+        }
+        i += 1u64
+    }
+    if novas.len() != 1u64 {
+        if novas.len() == 0u64 { return "nenhuma sessao nova ficou ativa" }
+        return "varias sessoes novas; nenhuma foi revogada"
+    }
+    let id: str = novas[0].clone()
+    if revogar_sessao_cli(cfg, id) {
+        "sessao nova revogada"
+    } else {
+        "sessao nova pode ter ficado ativa"
+    }
+}
+
+// Revoga pelo id da sessão do token novo já lido e validado, conferindo-o na lista.
+fn descartar_sid(cfg: ConfigCli, sid: Option<str>, antiga: Option<str>) -> str
+    needs { std.sys.Process } {
+    let id_novo: str = match sid {
+        .Some(v) => v,
+        .None => return "token novo sem id de sessao; nada revogado",
+    }
+    if !sessao_id_valido(id_novo) {
+        return "id do token novo invalido; nada revogado"
+    }
+    match antiga {
+        .Some(a) => if a == id_novo { return "id do token novo igual ao antigo; nada revogado" },
+        .None => (),
+    }
+    let depois: Vec<str> = match tentar_sessoes(cfg) {
+        .Some(v) => v,
+        .None => return "lista de sessoes ilegivel; sessao nova pode ter ficado ativa",
+    }
+    if !contem(depois, id_novo) {
+        return "sessao nova nao esta na lista; nada revogado"
+    }
+    if revogar_sessao_cli(cfg, id_novo) {
+        "sessao nova revogada"
+    } else {
+        "sessao nova pode ter ficado ativa"
+    }
+}
+
+// ---------------------------------------------------------------------
+// WebSocket do T3: verificação e leitura real
+// ---------------------------------------------------------------------
+
+fn classificar_erro_ws(e: http.WsConnError) -> Verificacao {
+    match e {
+        http.WsConnError.Protocol(we) => match we {
+            http.WsError.BadUpgrade { status, why } => {
+                if status == 401u16 || status == 403u16 { Verificacao.Rejected }
+                else if status == 503u16 { Verificacao.ServerStarting }
+                else { Verificacao.Unreachable }
+            },
+            _ => Verificacao.Unreachable,
+        },
+        http.WsConnError.Transport(_) => Verificacao.Unreachable,
+    }
+}
+
+fn ws_conectar(base: str, token: str) -> Result<http.WsConn, http.WsConnError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let url_opt: Option<str> = try {
+        Option.Some(url_ws(base)?)
+    } catch {
+        ErroToken { .. } => Option.None
+    }
+    let url: str = match url_opt {
+        .Some(u) => u,
+        .None => return Result.Err(http.WsConnError.Protocol(http.WsError.BadUrl { url: base.clone() })),
+    }
+    let cfg: http.WsDialConfig = http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 3_000u64,
+    }
+    try {
+        Result.Ok(http.WsConn.connect(url, [("Authorization", "Bearer ${token}")], Option.None, cfg)?)
+    } catch {
+        e => Result.Err(e)
+    }
+}
+
+pub fn verificar_ws(base: str, segredo: Segredo) -> Verificacao
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let res: Result<http.WsConn, http.WsConnError> = ws_conectar(base, Segredo.revele(segredo))
+    match move res {
+        .Ok(c) => {
+            c.close(http.WsClose.normal(), 200u64)
+            Verificacao.Accepted
+        },
+        .Err(e) => classificar_erro_ws(e),
+    }
+}
+
+fn avaliar_mensagem_ws(v: std.json.Value) -> u8 {
+    // 0 = ignorar, 1 = leitura confirmada, 2 = recusa/erro do servidor
+    let tag_v: Option<std.json.Value> = try {
+        Option.Some(v.get("_tag")?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    let tag: str = match tag_v {
+        .Some(tv) => tv.as_str() ?? "",
+        .None => "",
+    }
+    if tag == "Defect" { return 2u8 }
+    if tag == "Exit" {
+        let ex_v: Option<std.json.Value> = try {
+            Option.Some(v.get("exit")?)
+        } catch {
+            std.NotFound { .. } => Option.None
+        }
+        let exit_tag: str = match ex_v {
+            .Some(ev) => {
+                let sub: Option<std.json.Value> = try {
+                    Option.Some(ev.get("_tag")?)
+                } catch {
+                    std.NotFound { .. } => Option.None
+                }
+                match sub {
+                    .Some(sv) => sv.as_str() ?? "",
+                    .None => "",
+                }
+            },
+            .None => "",
+        }
+        if exit_tag == "Success" { return 1u8 }
+        return 2u8
+    }
+    if tag == "Chunk" {
+        let rid_v: Option<std.json.Value> = try {
+            Option.Some(v.get("requestId")?)
+        } catch {
+            std.NotFound { .. } => Option.None
+        }
+        let rid: str = match rid_v {
+            .Some(rv) => rv.as_str() ?? "",
+            .None => "",
+        }
+        if rid == "1" {
+            let vals: Option<std.json.Value> = try {
+                Option.Some(v.get("values")?)
+            } catch {
+                std.NotFound { .. } => Option.None
+            }
+            match vals {
+                .Some(vv) => if vv.len() > 0u64 { return 1u8 },
+                .None => (),
+            }
+        }
+    }
+    0u8
+}
+
+fn avaliar_texto_ws(texto: str) -> u8 {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(texto)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let v: std.json.Value = match parsed {
+        .Some(x) => x,
+        .None => return 0u8,
+    }
+    if v.is_array() {
+        let n: u64 = v.len()
+        let i: u64 = 0u64
+        while i < n {
+            let item_opt: Option<std.json.Value> = try {
+                Option.Some(v.at(i)?)
+            } catch {
+                std.NotFound { .. } => Option.None
+            }
+            match item_opt {
+                .Some(item) => {
+                    let r: u8 = avaliar_mensagem_ws(item)
+                    if r != 0u8 { return r }
+                },
+                .None => (),
+            }
+            i += 1u64
+        }
+        return 0u8
+    }
+    avaliar_mensagem_ws(v)
+}
+
+// Conecta no /ws com o token e faz uma leitura real (subscribeShell).
+pub fn ler_ws_operate(base: str, segredo: Segredo) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let res: Result<http.WsConn, http.WsConnError> = ws_conectar(base, Segredo.revele(segredo))
+    let conn: http.WsConn = match move res {
+        .Ok(c) => c,
+        .Err(_) => return false,
+    }
+    let req: str = "{\"_tag\":\"Request\",\"id\":\"1\",\"tag\":\"orchestration.subscribeShell\",\"payload\":{},\"headers\":[]}"
+    let mut_conn: http.WsConn = conn
+    let sucesso: bool = false
+    let envio_ok: bool = try {
+        mut_conn.send_text(req, prazo_ws(3000u64))?
+        true
+    } catch {
+        e => false
+    }
+    if envio_ok {
+        let limite: u64 = std.sys.Clock.now() + 5_000_000_000u64
+        let continuar: bool = true
+        while continuar {
+            let agora: u64 = std.sys.Clock.now()
+            if agora >= limite { break }
+            let ev_opt: Option<http.WsEvent> = try {
+                mut_conn.next_event(http.read_deadline(std.sys.Clock.now(), 1500u64))?
+            } catch {
+                e => Option.None
+            }
+            match ev_opt {
+                .None => break,
+                .Some(ev) => match ev {
+                    http.WsEvent.Message(http.WsMessage.Text(t)) => {
+                        let r: u8 = avaliar_texto_ws(t)
+                        if r == 1u8 {
+                            sucesso = true
+                            break
+                        }
+                        if r == 2u8 { break }
+                    },
+                    http.WsEvent.Closed(_) => break,
+                    _ => (),
+                },
+            }
+        }
+    }
+    if sucesso {
+        mut_conn.close(http.WsClose.normal(), 200u64)
+    } else {
+        mut_conn.abort()
+    }
+    sucesso
+}
+
+// ---------------------------------------------------------------------
+// Revogação do MCP e renovação
+// ---------------------------------------------------------------------
+
+fn revogar_mcp(base: str, token: str) -> bool needs { http.Client } {
+    let req_opt: Option<http.ClientRequest> = req_post_form("${base}/oauth/mcp/revoke", "token=${url_enc(token)}")
+    let req: http.ClientRequest = match req_opt {
+        .Some(r) => r,
+        .None => return false,
+    }
+    match executar_http(req) {
+        .Some(resp) => resp.status == 200u16,
+        .None => false,
+    }
+}
+
+fn verificar_mcp_base(base: str, token: str) -> Verificacao needs { http.Client } {
+    let meta: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{\"io.modelcontextprotocol/events\":{}}},\"io.modelcontextprotocol/clientInfo\":{\"name\":\"ponte-token\",\"version\":\"1\"}}"
+    let body: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events/poll\",\"params\":{\"name\":\"thread.run_settled\",$meta}}"
+    let req_opt: Option<http.ClientRequest> = req_post_mcp(base, token, "events/poll", "thread.run_settled", body)
+    let req: http.ClientRequest = match req_opt {
+        .Some(r) => r,
+        .None => return Verificacao.Unreachable,
+    }
+    match executar_http(req) {
+        .None => Verificacao.Unreachable,
+        .Some(resp) => {
+            let st: u16 = resp.status
+            if st == 200u16 { Verificacao.Accepted }
+            else if st == 401u16 || st == 403u16 { Verificacao.Rejected }
+            else if st == 503u16 { Verificacao.ServerStarting }
+            else { Verificacao.Unreachable }
+        },
+    }
+}
+
+pub fn verify(registro: Registro) -> Verificacao
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Client, http.HostLookup } {
+    let base_opt: Option<str> = try {
+        Option.Some(origem_loopback(registro.issuer)?)
+    } catch {
+        ErroToken { .. } => Option.None
+    }
+    let base: str = match base_opt {
+        .Some(b) => b,
+        .None => return Verificacao.Unreachable,
+    }
+    let token: str = Segredo.revele(registro.segredo)
+    if registro.nome == NOME_MCP {
+        verificar_mcp_base(base, token)
+    } else if registro.nome == NOME_OPERATE {
+        verificar_ws(base, registro.segredo)
+    } else {
+        Verificacao.Unreachable
+    }
+}
+
+pub fn renew_operate(cfg: ConfigCli, base: str) -> ResultadoRenovacao
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, Armazenamento }
+    fails { ErroToken, ErroArmazenamento } {
+    let origem: str = origem_loopback(base)?
+    if !nome_sessao_valido(cfg.nome_sessao) {
+        fail ErroToken.novo("nome", "nome_sessao fora do formato [a-z0-9][a-z0-9-]{0,47}")
+    }
+    let antigo_opt: Option<Registro> = Armazenamento.carregar(NOME_OPERATE)?
+    let antigo: Registro = match antigo_opt {
+        .Some(r) => r,
+        .None => fail ErroToken.novo("sem_token", "nao ha token de operacao salvo para renovar"),
+    }
+    let antigo_token: str = Segredo.revele(antigo.segredo)
+    let antigo_sid_token: Option<str> = sid_de_token(antigo_token)
+    let antigo_nome_ok: bool = match decodificar_claims(antigo_token) {
+        .Some(cl) => cl.sub == cfg.nome_sessao,
+        .None => false,
+    }
+    let antigo_sid_salvo: Option<str> = antigo.sessao
+
+    let antes: Option<Vec<str>> = tentar_sessoes(cfg)
+
+    // 1. emitir o novo
+    let novo_opt: Result<Registro, ErroToken> = try {
+        Result<Registro, ErroToken>.Ok(issue_operate(cfg, origem.clone())?)
+    } catch {
+        e => Result<Registro, ErroToken>.Err(e)
+    }
+    let novo: Registro = match novo_opt {
+        .Ok(r) => r,
+        .Err(e) => {
+            let aviso: str = descartar_nova(cfg, antes, antigo_sid_salvo)
+            fail ErroToken.novo(e.tipo, "${e.detalhe} (token antigo mantido; $aviso)")
+        },
+    }
+
+    // 2. testar o novo de verdade: conectar no /ws?orchestrationProtocol=2 e ler
+    let leu: bool = ler_ws_operate(origem, novo.segredo)
+    if !leu {
+        let aviso: str = descartar_sid(cfg, novo.sessao, antigo_sid_salvo)
+        fail ErroToken.novo("teste_novo", "token novo falhou na leitura WS; token antigo mantido; $aviso")
+    }
+
+    // 3. salvar o novo
+    let falha_salvar: Option<str> = try {
+        Armazenamento.salvar(novo.clone())?
+        Option<str>.None
+    } catch {
+        ErroArmazenamento { motivo } => Option<str>.Some(motivo)
+    }
+    match falha_salvar {
+        .Some(motivo) => {
+            if motivo == "incerto" {
+                fail ErroToken.novo("armazenamento_incerto", "estado de gravacao incerto; nenhum token revogado")
+            }
+            let aviso: str = descartar_sid(cfg, novo.sessao, antigo_sid_salvo)
+            fail ErroToken.novo("armazenamento", "falha ao salvar token novo; token antigo mantido; $aviso")
+        },
+        .None => (),
+    }
+
+    // 4. revogar somente a sessão antiga comprovada pela lista e pelo id guardado
+    let revogacao: Revogacao = Revogacao.LeftActive
+    let aviso: str = ""
+    let antigo_ok_para_revogar: bool = match antigo_sid_salvo {
+        .Some(id) => {
+            let id_valido: bool = sessao_id_valido(id)
+            let confere_token: bool = match antigo_sid_token {
+                .Some(st) => st == id,
+                .None => false,
+            }
+            id_valido && confere_token && antigo_nome_ok
+        },
+        .None => false,
+    }
+    if !antigo_ok_para_revogar {
+        aviso = "sessao antiga sem id guardado valido; nada revogado"
+    } else {
+        let id_antigo: str = antigo_sid_salvo ?? ""
+        let depois_opt: Option<Vec<str>> = tentar_sessoes(cfg)
+        let depois: Vec<str> = match depois_opt {
+            .Some(v) => v,
+            .None => {
+                aviso = "lista de sessoes ilegivel apos salvar; sessao antiga pode estar ativa"
+                Vec.new()
+            },
+        }
+        if aviso.len == 0u64 {
+            if !contem(depois, id_antigo) {
+                revogacao = Revogacao.NoneActive
+            } else {
+                if revogar_sessao_cli(cfg, id_antigo) {
+                    revogacao = Revogacao.Revoked
+                } else {
+                    revogacao = Revogacao.LeftActive
+                    aviso = "revogacao da sessao antiga nao confirmada; trate como ativa"
+                }
+            }
+        }
+    }
+    ResultadoRenovacao { registro: novo, revogacao, aviso }
+}
+
+pub fn renew_mcp(opcoes: OpcoesMcp) -> ResultadoRenovacao
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Client, AvisoMcp, Armazenamento }
+    fails { ErroToken, ErroArmazenamento } {
+    let base: str = origem_loopback(opcoes.base)?
+    if !nome_sessao_valido(opcoes.nome_sessao) {
+        fail ErroToken.novo("nome", "nome_sessao fora do formato [a-z0-9][a-z0-9-]{0,47}")
+    }
+    let antigo_opt: Option<Registro> = Armazenamento.carregar(NOME_MCP)?
+    let antigo: Registro = match antigo_opt {
+        .Some(r) => r,
+        .None => fail ErroToken.novo("sem_token", "nao ha token MCP salvo para renovar"),
+    }
+    let antigo_token: str = Segredo.revele(antigo.segredo)
+
+    // 1. novo login
+    let novo: Registro = login_mcp(OpcoesMcp {
+        base: base.clone(),
+        timeout_ms: opcoes.timeout_ms,
+        grace_ms: opcoes.grace_ms,
+        client_id: opcoes.client_id.clone(),
+        nome_sessao: opcoes.nome_sessao.clone(),
+    })?
+
+    // 2. testar o novo contra o T3 antes de salvar
+    let teste_novo: Verificacao = verificar_mcp_base(base.clone(), Segredo.revele(novo.segredo))
+    if teste_novo != Verificacao.Accepted {
+        let rev_novo: bool = revogar_mcp(base.clone(), Segredo.revele(novo.segredo))
+        let aviso: str = if rev_novo { "credencial nova revogada" } else { "credencial nova pode ter ficado ativa" }
+        let estado: str = Verificacao.nome(teste_novo)
+        fail ErroToken.novo("teste_novo", "token MCP novo nao aceito ($estado); token antigo mantido; $aviso")
+    }
+
+    // 3. salvar
+    let falha_salvar: Option<str> = try {
+        Armazenamento.salvar(novo.clone())?
+        Option<str>.None
+    } catch {
+        ErroArmazenamento { motivo } => Option<str>.Some(motivo)
+    }
+    match falha_salvar {
+        .Some(motivo) => {
+            if motivo == "incerto" {
+                fail ErroToken.novo("armazenamento_incerto", "estado de gravacao incerto; nenhum token revogado")
+            }
+            let rev_novo: bool = revogar_mcp(base.clone(), Segredo.revele(novo.segredo))
+            let aviso: str = if rev_novo { "credencial nova revogada" } else { "credencial nova pode ter ficado ativa" }
+            fail ErroToken.novo("armazenamento", "falha ao salvar token MCP; token antigo mantido; $aviso")
+        },
+        .None => (),
+    }
+
+    // 4. revogar o antigo por POST /oauth/mcp/revoke
+    let estado_antes: Verificacao = verificar_mcp_base(base.clone(), antigo_token.clone())
+    let revogou: bool = revogar_mcp(base, antigo_token)
+    if !revogou {
+        ResultadoRenovacao { registro: novo, revogacao: Revogacao.LeftActive, aviso: "revogacao do token MCP antigo nao confirmada" }
+    } else if estado_antes == Verificacao.Rejected {
+        ResultadoRenovacao { registro: novo, revogacao: Revogacao.NoneActive, aviso: "" }
+    } else {
+        ResultadoRenovacao { registro: novo, revogacao: Revogacao.Revoked, aviso: "" }
+    }
+}

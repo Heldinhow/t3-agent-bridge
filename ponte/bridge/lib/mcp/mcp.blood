@@ -1,0 +1,2313 @@
+namespace mcp
+
+// Cliente somente leitura do servidor MCP do T3 Code (protocolo 2026-07-28,
+// extensão io.modelcontextprotocol/events). Nomes públicos em inglês.
+// Nenhum estado em disco, nenhum banco, nenhum log: avisos e eventos saem
+// pelos serviços TokenSource, EventSink e NoticeSink entregues pelo chamador.
+// O token nunca é impresso nem entra em erro: Token redige Show/JSON.
+
+pub const PROTOCOL_VERSION: str = "2026-07-28"
+pub const EVENT_RUN_SETTLED: str = "thread.run_settled"
+pub const EVENT_NEEDS_INPUT: str = "thread.needs_input"
+pub const EVENT_INPUT_RESOLVED: str = "thread.input_resolved"
+
+pub const MIN_HEARTBEAT_MS: u64 = 1_000u64
+pub const MAX_HEARTBEAT_MS: u64 = 300_000u64
+pub const MAX_EVENT_BYTES_DEFAULT: u64 = 65_536u64
+pub const MAX_RESPONSE_BYTES_DEFAULT: u64 = 1_048_576u64
+pub const MAX_STREAM_BYTES_DEFAULT: u64 = 8_388_608u64
+pub const MAX_CURSOR_BYTES: u64 = 1024u64
+pub const MAX_TOKEN_BYTES: u64 = 16_384u64
+pub const MAX_JSON_DEPTH: u64 = 64u64
+
+// ---------------------------------------------------------------------
+// Erros tipados
+// ---------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ErrorKind {
+    InvalidBase,
+    InvalidArgument,
+    NoToken,
+    Unreachable,
+    Timeout,
+    Cancelled,
+    TokenRefused,
+    InsufficientScope,
+    ServerStarting,
+    ProtocolIncompatible,
+    ResponseTooLarge,
+    MalformedResponse,
+    NotFound,
+    ToolError,
+}
+
+pub fn ErrorKind.name(k: ErrorKind) -> str {
+    match k {
+        ErrorKind.InvalidBase => "invalid_base",
+        ErrorKind.InvalidArgument => "invalid_argument",
+        ErrorKind.NoToken => "no_token",
+        ErrorKind.Unreachable => "unreachable",
+        ErrorKind.Timeout => "timeout",
+        ErrorKind.Cancelled => "cancelled",
+        ErrorKind.TokenRefused => "token_refused",
+        ErrorKind.InsufficientScope => "insufficient_scope",
+        ErrorKind.ServerStarting => "server_starting",
+        ErrorKind.ProtocolIncompatible => "protocol_incompatible",
+        ErrorKind.ResponseTooLarge => "response_too_large",
+        ErrorKind.MalformedResponse => "malformed_response",
+        ErrorKind.NotFound => "not_found",
+        ErrorKind.ToolError => "tool_error",
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct McpError {
+    pub kind: ErrorKind,
+    pub detail: str,
+}
+
+pub fn McpError.new(kind: ErrorKind, detail: str) -> McpError {
+    McpError { kind: kind, detail: detail.clone() }
+}
+
+// ---------------------------------------------------------------------
+// Token (nunca impresso; Show/JSON redigem)
+// ---------------------------------------------------------------------
+
+pub struct Token {
+    priv value: str,
+}
+
+pub fn Token.from_str(value: str) -> Token {
+    Token { value: value.clone() }
+}
+
+// Único acesso explícito ao segredo, usado só para montar o cabeçalho.
+pub fn Token.reveal(t: Token) -> str {
+    t.value.clone()
+}
+
+pub fn Token.same(a: Token, b: Token) -> bool {
+    if a.value.len != b.value.len { return false }
+    let ab: [u8] = a.value
+    let bb: [u8] = b.value
+    let i: u64 = 0u64
+    let diff: u8 = 0u8
+    while i < ab.len {
+        diff = diff | (ab[i] ^ bb[i])
+        i += 1u64
+    }
+    diff == 0u8
+}
+
+fn token_valid(t: Token) -> bool {
+    let s: str = Token.reveal(t)
+    if s.len == 0u64 || s.len > MAX_TOKEN_BYTES { return false }
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c < 0x21u8 || c > 0x7eu8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+impl std.Show for Token {
+    fn show(_x: Self, mut s: str) {
+        s.push("<oculto>")
+    }
+}
+
+impl std.Json for Token {
+    fn to_json(_x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, "<oculto>")
+    }
+    fn from_json(_bytes: [u8], mut at: u64) -> Token fails { std.json.Bad } {
+        fail std.json.Bad { at: at, field: .None, expected: "Token", found: std.json.Token.Str }
+    }
+    fn from_json_at(_bytes: [u8], mut at: u64, _depth: u64) -> Token fails { std.json.Bad } {
+        fail std.json.Bad { at: at, field: .None, expected: "Token", found: std.json.Token.Str }
+    }
+    fn absent() -> Token fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "Token", found: std.json.Token.Missing }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Serviços de entrada/saída do chamador
+// ---------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, Copy)
+pub enum SinkResult {
+    Accepted,
+    Failed,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Event {
+    pub event_id: str,
+    pub name: str,
+    pub timestamp: str,
+    pub cursor: Option<str>,
+    pub id: str,
+    pub event_type: str,
+    pub occurred_at: str,
+    pub project_id: Option<str>,
+    pub thread_id: Option<str>,
+    pub parent_thread_id: Option<str>,
+    pub is_subagent_child: bool,
+    pub run_id: Option<str>,
+    pub outcome: Option<str>,
+    pub request_id: Option<str>,
+    pub kind: Option<str>,
+    pub resolution: Option<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub enum Notice {
+    Connected { name: str },
+    Reconnecting { name: str, attempt: u64, delay_ms: u64 },
+    ServerStarting { name: str },
+    TokenRefused { name: str },
+    InsufficientScope { name: str },
+    Truncated { name: str, cursor: Option<str> },
+    // Evento ilegível pulado: o cursor avança; o chamador deve reconciliar.
+    EventRejected { name: str, detail: str, cursor: str },
+    ProtocolIncompatible { name: str, detail: str },
+    Unreachable { name: str, detail: str },
+}
+
+pub fn Notice.kind(n: Notice) -> str {
+    match n {
+        Notice.Connected { .. } => "connected",
+        Notice.Reconnecting { .. } => "reconnecting",
+        Notice.ServerStarting { .. } => "server_starting",
+        Notice.TokenRefused { .. } => "token_refused",
+        Notice.InsufficientScope { .. } => "insufficient_scope",
+        Notice.Truncated { .. } => "truncated",
+        Notice.EventRejected { .. } => "event_rejected",
+        Notice.ProtocolIncompatible { .. } => "protocol_incompatible",
+        Notice.Unreachable { .. } => "unreachable",
+    }
+}
+
+pub shareable service EventSink {
+    fn deliver(event: Event) -> SinkResult;
+}
+
+pub shareable service NoticeSink {
+    fn notify(notice: Notice);
+}
+
+pub shareable service TokenSource {
+    fn token() -> Option<Token>;
+}
+
+// ---------------------------------------------------------------------
+// Opções e resultados das consultas
+// ---------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, Copy)
+pub struct ClientOptions {
+    pub connect_timeout_ms: u64 = 3_000u64,
+    pub headers_timeout_ms: u64 = 5_000u64,
+    pub query_timeout_ms: u64 = 10_000u64,
+    pub heartbeat_ms: u64 = 5_000u64,
+    pub backoff_min_ms: u64 = 1_000u64,
+    pub backoff_max_ms: u64 = 30_000u64,
+    // Repetição lenta com o MESMO token após 401/403: o T3 devolve 401 também
+    // quando a conferência do token falha por erro interno passageiro.
+    pub refused_retry_ms: u64 = 60_000u64,
+    pub max_event_bytes: u64 = 65_536u64,
+    pub max_response_bytes: u64 = 1_048_576u64,
+    pub max_stream_bytes: u64 = 8_388_608u64,
+    pub max_total: u64 = 1_000u64,
+    pub page_limit: u64 = 10u64,
+    pub max_pages: u64 = 1_000u64,
+    pub stop_after_events: u64 = 0u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ThreadSummary {
+    pub thread_id: str,
+    pub title: str,
+    pub status: str,
+    pub latest_run_id: Option<str>,
+    pub waiting_for_input: bool,
+    pub is_subagent: bool,
+    pub updated_at: str,
+    pub archived_at: Option<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ThreadList {
+    pub threads: Vec<ThreadSummary>,
+    pub complete: bool,
+    pub total: u64,
+    pub pages: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ThreadRun {
+    pub id: str,
+    pub status: str,
+    pub started_at: Option<str>,
+    pub completed_at: Option<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ThreadInfo {
+    pub thread_id: str,
+    pub title: str,
+    pub status: str,
+    pub last_error: Option<str>,
+    pub runs: Vec<ThreadRun>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PollResult {
+    pub events: Vec<Event>,
+    pub cursor: Option<str>,
+    pub truncated: bool,
+    pub has_more: bool,
+    pub next_poll_ms: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct StreamOutcome {
+    pub cursor: Option<str>,
+    pub events_delivered: u64,
+    pub stopped: bool,
+}
+
+// ---------------------------------------------------------------------
+// Utilidades de texto, base e JSON
+// ---------------------------------------------------------------------
+
+fn json_quote(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len + 2u64)
+    out.push_byte(34u8)
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c == 34u8 {
+            out.push_byte(92u8); out.push_byte(34u8)
+        } else if c == 92u8 {
+            out.push_byte(92u8); out.push_byte(92u8)
+        } else if c == 10u8 {
+            out.push_byte(92u8); out.push_byte(110u8)
+        } else if c == 13u8 {
+            out.push_byte(92u8); out.push_byte(114u8)
+        } else if c == 9u8 {
+            out.push_byte(92u8); out.push_byte(116u8)
+        } else if c == 8u8 {
+            out.push_byte(92u8); out.push_byte(98u8)
+        } else if c == 12u8 {
+            out.push_byte(92u8); out.push_byte(102u8)
+        } else if c < 0x20u8 {
+            out.push_byte(92u8); out.push_byte(117u8); out.push_byte(48u8); out.push_byte(48u8)
+            out.push_byte(std.enc.hex_digit_lower(c.to_u64() >> 4u64))
+            out.push_byte(std.enc.hex_digit_lower(c.to_u64() & 15u64))
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.push_byte(34u8)
+    let res: str = try { out.into_str()? } catch { std.Malformed { .. } => "" }
+    res
+}
+
+fn bytes_slice_str(b: [u8], from: u64, to: u64) -> Option<str> {
+    if from > to || to > b.len { return Option.None }
+    let r: Option<str> = try { Option.Some(std.text.from_utf8_slice(b[from..to])?) } catch { std.Malformed { .. } => Option.None }
+    r
+}
+
+fn parse_port(b: [u8], from: u64, to: u64) -> Option<u64> {
+    if from >= to || to - from > 5u64 { return Option.None }
+    let n: u64 = 0u64
+    let i: u64 = from
+    while i < to {
+        let c: u8 = b[i]
+        if c < 48u8 || c > 57u8 { return Option.None }
+        n = n * 10u64 + (c - 48u8).to_u64()
+        i += 1u64
+    }
+    if n < 1u64 || n > 65535u64 { return Option.None }
+    Option.Some(n)
+}
+
+fn valid_ipv4_loopback(b: [u8], from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    let parts: u64 = 0u64
+    let start: u64 = from
+    let first: u64 = 0u64
+    let i: u64 = from
+    while true {
+        let digits: u64 = 0u64
+        let val: u64 = 0u64
+        while i < to && b[i] != 46u8 {
+            let c: u8 = b[i]
+            if c < 48u8 || c > 57u8 { return false }
+            val = val * 10u64 + (c - 48u8).to_u64()
+            digits += 1u64
+            if digits > 3u64 || val > 255u64 { return false }
+            i += 1u64
+        }
+        if digits == 0u64 { return false }
+        if parts == 0u64 { first = val }
+        parts += 1u64
+        if i < to {
+            if b[i] != 46u8 || parts >= 4u64 { return false }
+            i += 1u64
+            if i >= to { return false }
+        } else {
+            break
+        }
+    }
+    if parts != 4u64 { return false }
+    if first != 127u64 { return false }
+    let _ = start
+    true
+}
+
+// Só aceita http://127.x.x.x:porta ou http://[::1]:porta; nada de DNS,
+// credencial, caminho, query ou fragmento. Devolve a origem normalizada.
+pub fn validate_base(base: str) -> Option<str> {
+    let b: [u8] = base
+    let n: u64 = b.len
+    if n < 12u64 || n > 256u64 { return Option.None }
+    let pre: str = "http://"
+    let pb: [u8] = pre
+    let k: u64 = 0u64
+    while k < 7u64 {
+        if b[k] != pb[k] { return Option.None }
+        k += 1u64
+    }
+    let start: u64 = 7u64
+    let end: u64 = n
+    if b[end - 1u64] == 47u8 { end -= 1u64 }
+    if end <= start { return Option.None }
+    let i: u64 = start
+    while i < end {
+        let c: u8 = b[i]
+        if c <= 0x20u8 || c > 0x7eu8 || c == 64u8 || c == 63u8 || c == 35u8 || c == 92u8 {
+            return Option.None
+        }
+        i += 1u64
+    }
+    if b[start] == 91u8 {
+        // [::1]:porta
+        if end < start + 7u64 { return Option.None }
+        let lit: str = "[::1]"
+        let lb: [u8] = lit
+        let j: u64 = 0u64
+        while j < 5u64 {
+            if b[start + j] != lb[j] { return Option.None }
+            j += 1u64
+        }
+        if b[start + 5u64] != 58u8 { return Option.None }
+        match parse_port(b, start + 6u64, end) {
+            .Some(p) => Option.Some("http://[::1]:${p}"),
+            .None => Option.None,
+        }
+    } else {
+        let colon: u64 = 0u64
+        let has_colon: bool = false
+        let i2: u64 = start
+        while i2 < end {
+            if b[i2] == 58u8 {
+                if has_colon { return Option.None }
+                colon = i2
+                has_colon = true
+            } else if b[i2] == 47u8 || b[i2] == 91u8 || b[i2] == 93u8 {
+                return Option.None
+            }
+            i2 += 1u64
+        }
+        if !has_colon { return Option.None }
+        if !valid_ipv4_loopback(b, start, colon) { return Option.None }
+        match parse_port(b, colon + 1u64, end) {
+            .Some(p) => match bytes_slice_str(b, start, colon) {
+                .Some(host) => Option.Some("http://${host}:${p}"),
+                .None => Option.None,
+            },
+            .None => Option.None,
+        }
+    }
+}
+
+fn valid_event_name(name: str) -> bool {
+    if name.len == 0u64 || name.len > 128u64 { return false }
+    let b: [u8] = name
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+            || c == 95u8 || c == 45u8 || c == 46u8 || c == 58u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn valid_thread_id(id: str) -> bool {
+    if id.len == 0u64 || id.len > 512u64 { return false }
+    let b: [u8] = id
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c < 0x21u8 || c > 0x7eu8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn cursor_ok(c: str) -> bool {
+    c.len <= MAX_CURSOR_BYTES
+}
+
+// Verifica profundidade antes de entregar texto ao parser JSON, para que
+// entradas hostis não estourem a pilha.
+fn json_depth_ok(text: str, max_depth: u64) -> bool {
+    let b: [u8] = text
+    let depth: u64 = 0u64
+    let in_str: bool = false
+    let esc: bool = false
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if in_str {
+            if esc {
+                esc = false
+            } else if c == 92u8 {
+                esc = true
+            } else if c == 34u8 {
+                in_str = false
+            }
+        } else if c == 34u8 {
+            in_str = true
+        } else if c == 123u8 || c == 91u8 {
+            depth += 1u64
+            if depth > max_depth { return false }
+        } else if c == 125u8 || c == 93u8 {
+            if depth == 0u64 { return false }
+            depth -= 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn parse_json(text: str, max_bytes: u64) -> Result<std.json.Value, McpError> {
+    if text.len > max_bytes {
+        return Result.Err(McpError.new(ErrorKind.ResponseTooLarge, "response_too_large"))
+    }
+    if !json_depth_ok(text, MAX_JSON_DEPTH) {
+        return Result.Err(McpError.new(ErrorKind.MalformedResponse, "json_too_deep"))
+    }
+    let v_opt: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    match v_opt {
+        .Some(v) => Result.Ok(v),
+        .None => Result.Err(McpError.new(ErrorKind.MalformedResponse, "bad_json")),
+    }
+}
+
+fn get_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => Option.Some(x.to_owned()),
+        .None => Option.None,
+    }
+}
+
+fn has_field(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+fn need_field(obj: std.json.Value, key: str, detail: str) -> Result<std.json.Value, McpError> {
+    match get_field(obj, key) {
+        .Some(v) => Result.Ok(v),
+        .None => Result.Err(McpError.new(ErrorKind.MalformedResponse, detail)),
+    }
+}
+
+fn field_str(obj: std.json.Value, key: str, detail: str) -> Result<str, McpError> {
+    match need_field(obj, key, detail) {
+        .Err(e) => Result.Err(e),
+        .Ok(v) => match v.as_str() {
+            .Some(s) => Result.Ok(s),
+            .None => Result.Err(McpError.new(ErrorKind.MalformedResponse, detail)),
+        },
+    }
+}
+
+fn field_bool(obj: std.json.Value, key: str, detail: str) -> Result<bool, McpError> {
+    match need_field(obj, key, detail) {
+        .Err(e) => Result.Err(e),
+        .Ok(v) => match v.as_bool() {
+            .Some(b) => Result.Ok(b),
+            .None => Result.Err(McpError.new(ErrorKind.MalformedResponse, detail)),
+        },
+    }
+}
+
+fn field_u64(obj: std.json.Value, key: str, detail: str) -> Result<u64, McpError> {
+    match need_field(obj, key, detail) {
+        .Err(e) => Result.Err(e),
+        .Ok(v) => match v.as_u64() {
+            .Some(n) => Result.Ok(n),
+            .None => Result.Err(McpError.new(ErrorKind.MalformedResponse, detail)),
+        },
+    }
+}
+
+fn field_i64(obj: std.json.Value, key: str, detail: str) -> Result<i64, McpError> {
+    match need_field(obj, key, detail) {
+        .Err(e) => Result.Err(e),
+        .Ok(v) => match v.as_i64() {
+            .Some(n) => Result.Ok(n),
+            .None => Result.Err(McpError.new(ErrorKind.MalformedResponse, detail)),
+        },
+    }
+}
+
+// Campo obrigatório que pode ser null ou texto.
+fn field_nullable_str(obj: std.json.Value, key: str, detail: str) -> Result<Option<str>, McpError> {
+    match get_field(obj, key) {
+        .None => Result.Err(McpError.new(ErrorKind.MalformedResponse, detail)),
+        .Some(v) => {
+            if v.is_null() {
+                Result.Ok(Option.None)
+            } else {
+                match v.as_str() {
+                    .Some(s) => Result.Ok(Option.Some(s)),
+                    .None => Result.Err(McpError.new(ErrorKind.MalformedResponse, detail)),
+                }
+            }
+        },
+    }
+}
+
+fn field_nullable_u64(obj: std.json.Value, key: str, detail: str) -> Result<Option<u64>, McpError> {
+    match get_field(obj, key) {
+        .None => Result.Err(McpError.new(ErrorKind.MalformedResponse, detail)),
+        .Some(v) => {
+            if v.is_null() {
+                Result.Ok(Option.None)
+            } else {
+                match v.as_u64() {
+                    .Some(n) => Result.Ok(Option.Some(n)),
+                    .None => Result.Err(McpError.new(ErrorKind.MalformedResponse, detail)),
+                }
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------
+// HTTP comum (somente loopback; não segue redirecionamento)
+// ---------------------------------------------------------------------
+
+fn META_JSON() -> str {
+    "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{\"io.modelcontextprotocol/events\":{}}},\"io.modelcontextprotocol/clientInfo\":{\"name\":\"blood-mcp\",\"version\":\"1\"}}"
+}
+
+@derive(std.Eq, std.Show, Copy)
+struct HeadInfo {
+    status: u16,
+    content_length: Option<u64>,
+    chunked: bool,
+}
+
+fn now_ms_u64() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+fn lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+fn bytes_eq_ci(a: [u8], s: str) -> bool {
+    let sb: [u8] = s
+    if a.len != sb.len { return false }
+    let i: u64 = 0u64
+    while i < a.len {
+        if lower_byte(a[i]) != lower_byte(sb[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn contains_ci_bytes(a: [u8], s: str) -> bool {
+    let sb: [u8] = s
+    if sb.len == 0u64 || a.len < sb.len { return false }
+    let i: u64 = 0u64
+    while i + sb.len <= a.len {
+        let j: u64 = 0u64
+        let ok: bool = true
+        while j < sb.len && ok {
+            if lower_byte(a[i + j]) != lower_byte(sb[j]) { ok = false }
+            j += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn parse_digits_sat(b: [u8], from: u64, to: u64) -> Option<u64> {
+    if from >= to { return Option.None }
+    let n: u64 = 0u64
+    let i: u64 = from
+    while i < to {
+        let c: u8 = b[i]
+        if c < 48u8 || c > 57u8 { return Option.None }
+        n = std.u64.saturating_add(std.u64.saturating_mul(n, 10u64), (c - 48u8).to_u64())
+        i += 1u64
+    }
+    Option.Some(n)
+}
+
+fn trim_span(b: [u8], from: u64, to: u64) -> (u64, u64) {
+    let lo: u64 = from
+    let hi: u64 = to
+    while lo < hi && (b[lo] == 32u8 || b[lo] == 9u8) { lo += 1u64 }
+    while hi > lo && (b[hi - 1u64] == 32u8 || b[hi - 1u64] == 9u8) { hi -= 1u64 }
+    (lo, hi)
+}
+
+// Devolve (tamanho_do_cabecalho, inicio_do_corpo) ou None.
+fn find_head_end(b: [u8]) -> Option<(u64, u64)> {
+    let i: u64 = 0u64
+    let n: u64 = b.len
+    while i < n {
+        if b[i] == 13u8 && i + 3u64 < n && b[i + 1u64] == 10u8 && b[i + 2u64] == 13u8 && b[i + 3u64] == 10u8 {
+            return Option.Some((i, i + 4u64))
+        }
+        if b[i] == 10u8 && i + 1u64 < n && b[i + 1u64] == 10u8 {
+            return Option.Some((i, i + 2u64))
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn parse_head(b: [u8]) -> Result<HeadInfo, McpError> {
+    if b.len < 12u64 { return Result.Err(McpError.new(ErrorKind.ProtocolIncompatible, "bad_status_line")) }
+    let pfx: str = "HTTP/"
+    let pb: [u8] = pfx
+    let k: u64 = 0u64
+    while k < 5u64 {
+        if b[k] != pb[k] { return Result.Err(McpError.new(ErrorKind.ProtocolIncompatible, "bad_status_line")) }
+        k += 1u64
+    }
+    let line_end: u64 = b.len
+    let i: u64 = 0u64
+    let found: bool = false
+    while i < b.len {
+        if b[i] == 10u8 {
+            line_end = if i > 0u64 && b[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    let _ = found
+    let sp: u64 = 5u64
+    while sp < line_end && b[sp] != 32u8 { sp += 1u64 }
+    if sp >= line_end { return Result.Err(McpError.new(ErrorKind.ProtocolIncompatible, "bad_status_line")) }
+    let st_from: u64 = sp + 1u64
+    while st_from < line_end && b[st_from] == 32u8 { st_from += 1u64 }
+    if st_from + 3u64 > line_end { return Result.Err(McpError.new(ErrorKind.ProtocolIncompatible, "bad_status_line")) }
+    if b[st_from + 3u64] != 32u8 && st_from + 3u64 != line_end {
+        return Result.Err(McpError.new(ErrorKind.ProtocolIncompatible, "bad_status_line"))
+    }
+    let status_opt: Option<u64> = parse_digits_sat(b, st_from, st_from + 3u64)
+    let status_n: u64 = match status_opt { .Some(v) => v, .None => return Result.Err(McpError.new(ErrorKind.ProtocolIncompatible, "bad_status_line")) }
+    if status_n < 100u64 || status_n > 999u64 {
+        return Result.Err(McpError.new(ErrorKind.ProtocolIncompatible, "bad_status_line"))
+    }
+    let content_length: Option<u64> = Option.None
+    let chunked: bool = false
+    let pos: u64 = line_end
+    if pos < b.len && b[pos] == 13u8 { pos += 1u64 }
+    if pos < b.len && b[pos] == 10u8 { pos += 1u64 }
+    while pos < b.len {
+        let e: u64 = pos
+        while e < b.len && b[e] != 10u8 { e += 1u64 }
+        let line_to: u64 = e
+        if line_to > pos && b[line_to - 1u64] == 13u8 { line_to -= 1u64 }
+        if line_to == pos {
+            pos = e + 1u64
+            continue
+        }
+        let colon: u64 = pos
+        while colon < line_to && b[colon] != 58u8 { colon += 1u64 }
+        if colon < line_to {
+            let name: [u8] = b[pos..colon]
+            let (vfrom, vto): (u64, u64) = trim_span(b, colon + 1u64, line_to)
+            let val: [u8] = b[vfrom..vto]
+            if bytes_eq_ci(name, "content-length") {
+                match parse_digits_sat(b, vfrom, vto) {
+                    .Some(n) => content_length = Option.Some(n),
+                    .None => return Result.Err(McpError.new(ErrorKind.ProtocolIncompatible, "bad_content_length")),
+                }
+            } else if bytes_eq_ci(name, "transfer-encoding") {
+                if contains_ci_bytes(val, "chunked") { chunked = true }
+            }
+        }
+        pos = e + 1u64
+    }
+    if chunked && content_length is Option.Some(_) {
+        return Result.Err(McpError.new(ErrorKind.ProtocolIncompatible, "ambiguous_framing"))
+    }
+    Result.Ok(HeadInfo { status: status_n.to_u16(), content_length: content_length, chunked: chunked })
+}
+
+fn base_socket_addr(norm: str) -> Result<std.sys.SocketAddr, McpError> {
+    let b: [u8] = norm
+    let n: u64 = b.len
+    if n < 12u64 { return Result.Err(McpError.new(ErrorKind.InvalidBase, "base_not_loopback")) }
+    let colon: u64 = n
+    let i: u64 = 7u64
+    while i < n {
+        if b[i] == 58u8 { colon = i }
+        i += 1u64
+    }
+    if colon >= n { return Result.Err(McpError.new(ErrorKind.InvalidBase, "base_not_loopback")) }
+    let port_opt: Option<u64> = parse_port(b, colon + 1u64, n)
+    let port: u64 = match port_opt { .Some(p) => p, .None => return Result.Err(McpError.new(ErrorKind.InvalidBase, "base_not_loopback")) }
+    if b[7] == 91u8 {
+        return Result.Ok(std.sys.SocketAddr.localhost_v6(port.to_u16()))
+    }
+    let host: str = match bytes_slice_str(b, 7u64, colon) { .Some(h) => h, .None => return Result.Err(McpError.new(ErrorKind.InvalidBase, "base_not_loopback")) }
+    let addr_opt: Option<std.sys.SocketAddr> = try {
+        Option.Some(std.sys.SocketAddr.parse_ip(host, port.to_u16())?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    match addr_opt {
+        .Some(a) => Result.Ok(a),
+        .None => Result.Err(McpError.new(ErrorKind.InvalidBase, "base_not_loopback")),
+    }
+}
+
+// Fatia maxima de uma tentativa de conexao. A base e sempre loopback: um T3 vivo aceita na
+// hora. No Windows uma porta fechada so e recusada depois de ~2 s; sem fatiar, o pedido de
+// parada esperaria esse tempo todo.
+const CONNECT_SLICE_MS: u64 = 200u64
+
+fn dial(norm: str, timeout_ms: u64, stop: std.tasks.CancelToken) -> Result<std.os.Fd, McpError>
+    needs { std.sys.Net, std.tasks.Tasks } {
+    let addr: std.sys.SocketAddr = match base_socket_addr(norm) {
+        .Ok(a) => a,
+        .Err(e) => return Result.Err(e),
+    }
+    let left_ms: u64 = if timeout_ms == 0u64 { 1u64 } else { timeout_ms }
+    while left_ms > 0u64 {
+        if stop.is_cancelled() { return Result.Err(McpError.new(ErrorKind.Cancelled, "cancelled")) }
+        let slice_ms: u64 = if left_ms < CONNECT_SLICE_MS { left_ms } else { CONNECT_SLICE_MS }
+        left_ms -= slice_ms
+        let nsec: u64 = slice_ms * 1_000_000u64
+        let ts: std.os.Timespec = std.os.Timespec { sec: 0i64, nsec: nsec.to_i64() }
+        let fd_opt: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Net.connect(addr, Option.Some(ts))?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if stop.is_cancelled() { return Result.Err(McpError.new(ErrorKind.Cancelled, "cancelled")) }
+                if !(kind is std.sys.IoKind.TimedOut) {
+                    return Result.Err(McpError.new(ErrorKind.Unreachable, "connect_failed"))
+                }
+                Option.None
+            },
+        }
+        match fd_opt {
+            .Some(fd) => {
+                if stop.is_cancelled() {
+                    std.sys.Net.close_quiet(move fd)
+                    return Result.Err(McpError.new(ErrorKind.Cancelled, "cancelled"))
+                }
+                return Result.Ok(fd)
+            },
+            .None => (),
+        }
+    }
+    Result.Err(McpError.new(ErrorKind.Unreachable, "connect_timeout"))
+}
+
+fn send_raw(fd: std.os.Fd, data: str) -> Result<(), McpError> needs { std.sys.Net } {
+    let b: [u8] = data
+    let r: Option<()> = try {
+        std.sys.Net.send(fd, b)?
+        Option.Some(())
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match r {
+        .Some(_) => Result.Ok(()),
+        .None => Result.Err(McpError.new(ErrorKind.Unreachable, "send_failed")),
+    }
+}
+
+fn wait_or_recv(fd: std.os.Fd, mut rx: std.bytes.Bytes, deadline_ms: u64, stop: std.tasks.CancelToken, cap: u64) -> Result<u64, McpError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let p_opt: Option<std.sys.Poller> = try { Option.Some(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => Option.None }
+    let p: std.sys.Poller = match p_opt { .Some(v) => v, .None => return Result.Err(McpError.new(ErrorKind.Unreachable, "poll_failed")) }
+    defer { let _ = std.sys.Poll.close(mut p) ?? () }
+    let reg_res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match reg_res {
+        .Ok(_) => (),
+        .Err(_) => return Result.Err(McpError.new(ErrorKind.Unreachable, "poll_failed")),
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    loop {
+        if stop.is_cancelled() { return Result.Err(McpError.new(ErrorKind.Cancelled, "cancelled")) }
+        let now: u64 = now_ms_u64()
+        if now >= deadline_ms { return Result.Err(McpError.new(ErrorKind.Timeout, "idle_timeout")) }
+        let rem: u64 = deadline_ms - now
+        let slice: u64 = if rem < 100u64 { rem } else { 100u64 }
+        let ns: u64 = std.u64.saturating_mul(slice, 1_000_000u64)
+        let w: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Poll.wait(mut p, mut events, Option.Some(ns))?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match w {
+            .Err(_) => return Result.Err(McpError.new(ErrorKind.Unreachable, "poll_failed")),
+            .Ok(n) => {
+                if stop.is_cancelled() { return Result.Err(McpError.new(ErrorKind.Cancelled, "cancelled")) }
+                if n == 0u64 { continue }
+                let recv_opt: Option<u64> = try {
+                    Option.Some(std.sys.Net.recv_upto(fd, mut rx, cap)?)
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        if kind is std.sys.IoKind.WouldBlock {
+                            Option.None
+                        } else if stop.is_cancelled() {
+                            return Result.Err(McpError.new(ErrorKind.Cancelled, "cancelled"))
+                        } else {
+                            return Result.Err(McpError.new(ErrorKind.Unreachable, "read_failed"))
+                        }
+                    },
+                }
+                match recv_opt {
+                    .Some(n) => return Result.Ok(n),
+                    .None => continue,
+                }
+            },
+        }
+    }
+}
+
+fn read_head(fd: std.os.Fd, mut rx: std.bytes.Bytes, headers_timeout_ms: u64, stop: std.tasks.CancelToken) -> Result<HeadInfo, McpError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let ms: u64 = if headers_timeout_ms == 0u64 { 1u64 } else { headers_timeout_ms }
+    let deadline: u64 = std.u64.saturating_add(now_ms_u64(), ms)
+    loop {
+        if stop.is_cancelled() { return Result.Err(McpError.new(ErrorKind.Cancelled, "cancelled")) }
+        let found: Option<(u64, u64)> = find_head_end(rx.view_of())
+        match found {
+            .Some(pair) => {
+                let hslice: [u8] = rx.view_range(0u64, pair.0)
+                let head_res: Result<HeadInfo, McpError> = parse_head(hslice)
+                let head: HeadInfo = match head_res { .Ok(h) => h, .Err(e) => return Result.Err(e) }
+                rx.consume(pair.1)
+                return Result.Ok(head)
+            },
+            .None => {
+                if rx.len() > 65_536u64 {
+                    return Result.Err(McpError.new(ErrorKind.ProtocolIncompatible, "head_too_large"))
+                }
+                let r: Result<u64, McpError> = wait_or_recv(fd, mut rx, deadline, stop, 4_096u64)
+                match r {
+                    .Err(e) => {
+                        if e.kind is ErrorKind.Timeout {
+                            return Result.Err(McpError.new(ErrorKind.Timeout, "headers_timeout"))
+                        }
+                        return Result.Err(e.clone())
+                    },
+                    .Ok(n) => {
+                        if n == 0u64 {
+                            return Result.Err(McpError.new(ErrorKind.Unreachable, "eof_before_head"))
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+fn build_raw_request(norm: str, token: Token, method: str, name: str, body: str) -> Result<str, McpError> {
+    if !token_valid(token) {
+        return Result.Err(McpError.new(ErrorKind.TokenRefused, "token_invalid"))
+    }
+    let b: [u8] = norm
+    let host: str = match bytes_slice_str(b, 7u64, b.len) {
+        .Some(h) => h,
+        .None => return Result.Err(McpError.new(ErrorKind.InvalidBase, "base_not_loopback")),
+    }
+    let auth: str = Token.reveal(token)
+    let req: str = "POST /mcp HTTP/1.1\r\nHost: ${host}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nMCP-Protocol-Version: ${PROTOCOL_VERSION}\r\nMcp-Method: ${method}\r\nMcp-Name: ${name}\r\nAuthorization: Bearer ${auth}\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}"
+    Result.Ok(req)
+}
+
+fn error_for_status(status: u16) -> McpError {
+    if status == 401u16 { return McpError.new(ErrorKind.TokenRefused, "http_401") }
+    if status == 403u16 { return McpError.new(ErrorKind.InsufficientScope, "http_403") }
+    if status == 503u16 { return McpError.new(ErrorKind.ServerStarting, "http_503") }
+    if status >= 300u16 && status < 400u16 { return McpError.new(ErrorKind.ProtocolIncompatible, "redirect_refused") }
+    if status >= 400u16 && status < 500u16 { return McpError.new(ErrorKind.ProtocolIncompatible, "http_status_${status}") }
+    if status >= 500u16 { return McpError.new(ErrorKind.Unreachable, "http_status_${status}") }
+    McpError.new(ErrorKind.ProtocolIncompatible, "http_status_${status}")
+}
+
+// POST JSON-RPC e devolve o texto do corpo 200 (limitado por max_response_bytes).
+fn post_query(norm: str, token: Token, method: str, name: str, body: str, opts: ClientOptions, cancel: std.tasks.CancelToken) -> Result<str, McpError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if cancel.is_cancelled() {
+        return Result.Err(McpError.new(ErrorKind.Cancelled, "cancelled"))
+    }
+    let fd_res: Result<std.os.Fd, McpError> = dial(norm, opts.connect_timeout_ms, cancel)
+    let fd: std.os.Fd = match fd_res {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let nb: Option<()> = try { std.sys.Net.set_nonblocking(fd, true)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    if nb is Option.None { return Result.Err(McpError.new(ErrorKind.Unreachable, "socket_setup")) }
+    let req_res: Result<str, McpError> = build_raw_request(norm, token, method, name, body)
+    let req: str = match req_res {
+        .Ok(r) => r,
+        .Err(e) => return Result.Err(e),
+    }
+    match send_raw(fd, req) {
+        .Ok(_) => (),
+        .Err(e) => return Result.Err(e),
+    }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8_192u64)
+    let head_res: Result<HeadInfo, McpError> = read_head(fd, mut rx, opts.headers_timeout_ms, cancel)
+    let head: HeadInfo = match head_res {
+        .Ok(h) => h,
+        .Err(e) => return Result.Err(e),
+    }
+    if head.status != 200u16 {
+        return Result.Err(error_for_status(head.status))
+    }
+    let deadline: u64 = std.u64.saturating_add(now_ms_u64(), if opts.query_timeout_ms == 0u64 { 1u64 } else { opts.query_timeout_ms })
+    let max_body: u64 = opts.max_response_bytes
+    let body_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4_096u64)
+    let dec: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    let rem: u64 = match head.content_length { .Some(n) => n, .None => 0u64 }
+    if head.content_length is Option.Some(n) && n > max_body {
+        return Result.Err(McpError.new(ErrorKind.ResponseTooLarge, "response_too_large"))
+    }
+    if !head.chunked && head.content_length is Option.None {
+        rem = std.u64.MAX
+    }
+    loop {
+        if head.chunked {
+            if rx.len() > 0u64 {
+                let feed_res: Result<u64, std.Malformed> = try {
+                    Result.Ok(dec.feed_bounded(rx.view_of(), mut body_bytes, max_body)?)
+                } catch {
+                    http.BadReply { .. } => Result.Err(std.Malformed { at: 0u64 }),
+                    http.BodyTooLarge { .. } => Result.Err(std.Malformed { at: 1u64 }),
+                }
+                let used: u64 = match feed_res {
+                    .Ok(u) => u,
+                    .Err(m) => {
+                        if m.at == 1u64 { return Result.Err(McpError.new(ErrorKind.ResponseTooLarge, "response_too_large")) }
+                        return Result.Err(McpError.new(ErrorKind.MalformedResponse, "bad_chunk"))
+                    },
+                }
+                rx.consume(used)
+            }
+            if dec.is_done() { break }
+            let r: Result<u64, McpError> = wait_or_recv(fd, mut rx, deadline, cancel, 8_192u64)
+            match r {
+                .Err(e) => {
+                    if e.kind is ErrorKind.Timeout { return Result.Err(McpError.new(ErrorKind.Timeout, "query_timeout")) }
+                    return Result.Err(e.clone())
+                },
+                .Ok(0u64) => {
+                    let fin: Option<()> = try { dec.finish()?; Option.Some(()) } catch { http.BadReply { .. } => Option.None }
+                    if fin is Option.None { return Result.Err(McpError.new(ErrorKind.MalformedResponse, "truncated_chunked")) }
+                    break
+                },
+                .Ok(_) => (),
+            }
+        } else if head.content_length is Option.Some(_) {
+            if rx.len() > 0u64 && rem > 0u64 {
+                let take: u64 = if rem < rx.len() { rem } else { rx.len() }
+                body_bytes.push_bytes(rx.view_range(0u64, take))
+                rx.consume(take)
+                rem -= take
+            }
+            if rem == 0u64 { break }
+            let r: Result<u64, McpError> = wait_or_recv(fd, mut rx, deadline, cancel, 8_192u64)
+            match r {
+                .Err(e) => {
+                    if e.kind is ErrorKind.Timeout { return Result.Err(McpError.new(ErrorKind.Timeout, "query_timeout")) }
+                    return Result.Err(e.clone())
+                },
+                .Ok(0u64) => return Result.Err(McpError.new(ErrorKind.MalformedResponse, "truncated_body")),
+                .Ok(_) => (),
+            }
+        } else {
+            if rx.len() > 0u64 {
+                if std.u64.saturating_add(body_bytes.len(), rx.len()) > max_body {
+                    return Result.Err(McpError.new(ErrorKind.ResponseTooLarge, "response_too_large"))
+                }
+                body_bytes.push_bytes(rx.view_of())
+                rx.clear()
+            }
+            let r: Result<u64, McpError> = wait_or_recv(fd, mut rx, deadline, cancel, 8_192u64)
+            match r {
+                .Err(e) => {
+                    if e.kind is ErrorKind.Timeout { return Result.Err(McpError.new(ErrorKind.Timeout, "query_timeout")) }
+                    return Result.Err(e.clone())
+                },
+                .Ok(0u64) => break,
+                .Ok(_) => (),
+            }
+        }
+    }
+    if body_bytes.len() > max_body {
+        return Result.Err(McpError.new(ErrorKind.ResponseTooLarge, "response_too_large"))
+    }
+    let bv: Vec<u8> = body_bytes.into_vec()
+    let text_opt: Option<str> = try {
+        Option.Some(std.text.from_utf8(bv)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    match text_opt {
+        .Some(t) => Result.Ok(t),
+        .None => Result.Err(McpError.new(ErrorKind.MalformedResponse, "invalid_utf8")),
+    }
+}
+
+fn error_code_kind(code: i64, message_has_revoked: bool) -> McpError {
+    if code == -32022i64 || code == -32020i64 || code == -32601i64 || code == -32023i64 || code == -32026i64 {
+        return McpError.new(ErrorKind.ProtocolIncompatible, "jsonrpc_${code}")
+    }
+    if code == -32024i64 {
+        if message_has_revoked { return McpError.new(ErrorKind.TokenRefused, "revoked") }
+        return McpError.new(ErrorKind.InsufficientScope, "forbidden")
+    }
+    if code == -32025i64 { return McpError.new(ErrorKind.ResponseTooLarge, "resource_exhausted") }
+    McpError.new(ErrorKind.ToolError, "jsonrpc_${code}")
+}
+
+fn contains_revoked(obj: std.json.Value) -> bool {
+    match get_field(obj, "message") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => {
+                let b: [u8] = s
+                let needle: str = "revoked"
+                let nb: [u8] = needle
+                if nb.len == 0u64 || b.len < nb.len { return false }
+                let i: u64 = 0u64
+                while i + nb.len <= b.len {
+                    let j: u64 = 0u64
+                    let ok: bool = true
+                    while j < nb.len && ok {
+                        if b[i + j] != nb[j] { ok = false }
+                        j += 1u64
+                    }
+                    if ok { return true }
+                    i += 1u64
+                }
+                false
+            },
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+// Extrai o objeto "result" de uma resposta JSON-RPC, ou classifica o "error".
+fn rpc_result(body: str, max_bytes: u64) -> Result<std.json.Value, McpError> {
+    let parsed: Result<std.json.Value, McpError> = parse_json(body, max_bytes)
+    let root: std.json.Value = match parsed {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    if !root.is_object() {
+        return Result.Err(McpError.new(ErrorKind.MalformedResponse, "rpc_not_object"))
+    }
+    match get_field(root, "error") {
+        .Some(errv) => {
+            if !errv.is_object() { return Result.Err(McpError.new(ErrorKind.MalformedResponse, "rpc_error_object")) }
+            let code_res: Result<i64, McpError> = field_i64(errv, "code", "rpc_error_code")
+            match code_res {
+                .Err(e) => Result.Err(e),
+                .Ok(code) => Result.Err(error_code_kind(code, contains_revoked(errv))),
+            }
+        },
+        .None => match get_field(root, "result") {
+            .Some(r) => {
+                if !r.is_object() {
+                    Result.Err(McpError.new(ErrorKind.MalformedResponse, "rpc_result_object"))
+                } else {
+                    Result.Ok(r)
+                }
+            },
+            .None => Result.Err(McpError.new(ErrorKind.MalformedResponse, "rpc_no_result")),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------
+// Parsing de eventos e mensagens SSE
+// ---------------------------------------------------------------------
+
+fn parse_event_data(name_req: str, ev: std.json.Value, cursor: Option<str>) -> Result<Event, McpError> {
+    if !ev.is_object() { return Result.Err(McpError.new(ErrorKind.MalformedResponse, "event_not_object")) }
+    let event_id: str = match field_str(ev, "eventId", "event_missing_eventId") {
+        .Ok(s) => s, .Err(e) => return Result.Err(e),
+    }
+    let name: str = match field_str(ev, "name", "event_missing_name") {
+        .Ok(s) => s, .Err(e) => return Result.Err(e),
+    }
+    if name != name_req {
+        return Result.Err(McpError.new(ErrorKind.MalformedResponse, "event_name_mismatch"))
+    }
+    let timestamp: str = match field_str(ev, "timestamp", "event_missing_timestamp") {
+        .Ok(s) => s, .Err(e) => return Result.Err(e),
+    }
+    let data: std.json.Value = match need_field(ev, "data", "event_missing_data") {
+        .Ok(v) => v, .Err(e) => return Result.Err(e),
+    }
+    if !data.is_object() { return Result.Err(McpError.new(ErrorKind.MalformedResponse, "data_not_object")) }
+    let id: str = match field_str(data, "id", "data_missing_id") { .Ok(s) => s, .Err(e) => return Result.Err(e) }
+    let occurred_at: str = match field_str(data, "occurredAt", "data_missing_occurredAt") { .Ok(s) => s, .Err(e) => return Result.Err(e) }
+    let event_type: str = match field_str(data, "type", "data_missing_type") { .Ok(s) => s, .Err(e) => return Result.Err(e) }
+    if event_type != name_req {
+        return Result.Err(McpError.new(ErrorKind.MalformedResponse, "data_type_mismatch"))
+    }
+    let project_id: Option<str> = match field_nullable_str(data, "projectId", "data_missing_projectId") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+    let thread_id: Option<str> = match field_nullable_str(data, "threadId", "data_missing_threadId") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+    let parent_thread_id: Option<str> = match field_nullable_str(data, "parentThreadId", "data_missing_parentThreadId") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+    let is_subagent_child: bool = match field_bool(data, "isSubagentChild", "data_missing_isSubagentChild") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+    let run_id: Option<str> = Option.None
+    let outcome: Option<str> = Option.None
+    let request_id: Option<str> = Option.None
+    let kind: Option<str> = Option.None
+    let resolution: Option<str> = Option.None
+    if event_type == EVENT_RUN_SETTLED {
+        run_id = match field_str(data, "runId", "data_missing_runId") { .Ok(s) => Option.Some(s), .Err(e) => return Result.Err(e) }
+        outcome = match field_str(data, "outcome", "data_missing_outcome") { .Ok(s) => Option.Some(s), .Err(e) => return Result.Err(e) }
+    } else if event_type == EVENT_NEEDS_INPUT {
+        request_id = match field_str(data, "requestId", "data_missing_requestId") { .Ok(s) => Option.Some(s), .Err(e) => return Result.Err(e) }
+        kind = match field_str(data, "kind", "data_missing_kind") { .Ok(s) => Option.Some(s), .Err(e) => return Result.Err(e) }
+    } else if event_type == EVENT_INPUT_RESOLVED {
+        request_id = match field_str(data, "requestId", "data_missing_requestId") { .Ok(s) => Option.Some(s), .Err(e) => return Result.Err(e) }
+        kind = match field_str(data, "kind", "data_missing_kind") { .Ok(s) => Option.Some(s), .Err(e) => return Result.Err(e) }
+        resolution = match field_str(data, "resolution", "data_missing_resolution") { .Ok(s) => Option.Some(s), .Err(e) => return Result.Err(e) }
+    }
+    Result.Ok(Event {
+        event_id: event_id,
+        name: name,
+        timestamp: timestamp,
+        cursor: cursor.clone(),
+        id: id,
+        event_type: event_type,
+        occurred_at: occurred_at,
+        project_id: project_id,
+        thread_id: thread_id,
+        parent_thread_id: parent_thread_id,
+        is_subagent_child: is_subagent_child,
+        run_id: run_id,
+        outcome: outcome,
+        request_id: request_id,
+        kind: kind,
+        resolution: resolution,
+    })
+}
+
+enum StreamMessage {
+    Active { cursor: Option<str>, truncated: bool, heartbeat_ms: u64 },
+    Event { event: Event },
+    Rejected { cursor: str, detail: str },
+    Heartbeat { cursor: Option<str> },
+    Terminated { code: i64 },
+    Error { code: i64 },
+    Ignore,
+}
+
+fn parse_error_object(obj: std.json.Value) -> Result<i64, McpError> {
+    let errv: std.json.Value = match need_field(obj, "error", "missing_error") {
+        .Ok(v) => v, .Err(e) => return Result.Err(e),
+    }
+    if !errv.is_object() { return Result.Err(McpError.new(ErrorKind.MalformedResponse, "error_not_object")) }
+    field_i64(errv, "code", "missing_error_code")
+}
+
+fn parse_stream_data(data: str, name_req: str, max_event_bytes: u64) -> Result<StreamMessage, McpError> {
+    if data.len > max_event_bytes {
+        return Result.Err(McpError.new(ErrorKind.ResponseTooLarge, "event_too_large"))
+    }
+    let parsed: Result<std.json.Value, McpError> = parse_json(data, max_event_bytes)
+    let root: std.json.Value = match parsed {
+        .Ok(v) => v, .Err(e) => return Result.Err(e),
+    }
+    if !root.is_object() { return Result.Err(McpError.new(ErrorKind.MalformedResponse, "message_not_object")) }
+    let method_opt: Option<str> = match get_field(root, "method") {
+        .None => Option.None,
+        .Some(v) => match v.as_str() {
+            .Some(s) => Option.Some(s),
+            .None => return Result.Err(McpError.new(ErrorKind.MalformedResponse, "method_not_string")),
+        },
+    }
+    let method: str = match method_opt {
+        .Some(m) => m,
+        .None => {
+            if has_field(root, "error") {
+                let code_res: Result<i64, McpError> = parse_error_object(root)
+                match code_res {
+                    .Ok(code) => return Result.Ok(StreamMessage.Error { code: code }),
+                    .Err(e) => return Result.Err(e),
+                }
+            }
+            if has_field(root, "result") { return Result.Ok(StreamMessage.Ignore) }
+            return Result.Err(McpError.new(ErrorKind.MalformedResponse, "missing_method"))
+        },
+    }
+    if method == "notifications/events/active" {
+        let params: std.json.Value = match need_field(root, "params", "active_missing_params") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+        if !params.is_object() { return Result.Err(McpError.new(ErrorKind.MalformedResponse, "active_params_not_object")) }
+        let cur: Option<str> = match field_nullable_str(params, "cursor", "active_missing_cursor") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+        let trunc: bool = match field_bool(params, "truncated", "active_missing_truncated") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+        let hb: u64 = match field_u64(params, "heartbeatMs", "active_missing_heartbeatMs") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+        if hb == 0u64 || hb > MAX_HEARTBEAT_MS {
+            return Result.Err(McpError.new(ErrorKind.MalformedResponse, "active_bad_heartbeat"))
+        }
+        return Result.Ok(StreamMessage.Active { cursor: cur, truncated: trunc, heartbeat_ms: hb })
+    }
+    if method == "notifications/events/event" {
+        let params: std.json.Value = match need_field(root, "params", "event_missing_params") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+        if !params.is_object() { return Result.Err(McpError.new(ErrorKind.MalformedResponse, "event_params_not_object")) }
+        let cur: str = match field_str(params, "cursor", "event_missing_cursor") { .Ok(s) => s, .Err(e) => return Result.Err(e) }
+        if !cursor_ok(cur) { return Result.Err(McpError.new(ErrorKind.MalformedResponse, "event_cursor_too_long")) }
+        let ev_res: Result<Event, McpError> = parse_event_data(name_req, params, Option.Some(cur.clone()))
+        match ev_res {
+            .Ok(ev) => return Result.Ok(StreamMessage.Event { event: ev }),
+            .Err(e) => return Result.Ok(StreamMessage.Rejected { cursor: cur, detail: e.detail }),
+        }
+    }
+    if method == "notifications/events/heartbeat" {
+        let params: std.json.Value = match need_field(root, "params", "heartbeat_missing_params") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+        if !params.is_object() { return Result.Err(McpError.new(ErrorKind.MalformedResponse, "heartbeat_params_not_object")) }
+        let cur: Option<str> = match field_nullable_str(params, "cursor", "heartbeat_missing_cursor") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+        return Result.Ok(StreamMessage.Heartbeat { cursor: cur })
+    }
+    if method == "notifications/events/terminated" {
+        let params: std.json.Value = match need_field(root, "params", "terminated_missing_params") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+        if !params.is_object() { return Result.Err(McpError.new(ErrorKind.MalformedResponse, "terminated_params_not_object")) }
+        let code_res: Result<i64, McpError> = parse_error_object(params)
+        match code_res {
+            .Ok(code) => return Result.Ok(StreamMessage.Terminated { code: code }),
+            .Err(e) => return Result.Err(e),
+        }
+    }
+    if method == "notifications/events/error" {
+        let params: std.json.Value = match need_field(root, "params", "error_missing_params") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+        if !params.is_object() { return Result.Err(McpError.new(ErrorKind.MalformedResponse, "error_params_not_object")) }
+        let code_res: Result<i64, McpError> = parse_error_object(params)
+        match code_res {
+            .Ok(code) => return Result.Ok(StreamMessage.Error { code: code }),
+            .Err(e) => return Result.Err(e),
+        }
+    }
+    Result.Ok(StreamMessage.Ignore)
+}
+
+// Entrada determinística para provas de entrada hostil: alimenta bytes ao
+// parser SSE em pedaços (1 byte até 2 KiB, depois 1 KiB) e valida cada evento.
+pub fn parse_stream_bytes(move bytes: Vec<u8>, event_name: str, max_event_bytes: u64) -> Result<u64, McpError> {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.from_vec(move bytes)
+    let len: u64 = raw.len()
+    if len > 4_194_304u64 {
+        return Result.Err(McpError.new(ErrorKind.ResponseTooLarge, "input_too_large"))
+    }
+    let chunk: u64 = if len <= 2_048u64 { 1u64 } else { 1_024u64 }
+    let parser: http.SseParser = http.SseParser.new()
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < len {
+        let end: u64 = if pos + chunk < len { pos + chunk } else { len }
+        let piece: [u8] = raw.view_range(pos, end)
+        let at: u64 = 0u64
+        let more: bool = true
+        while more {
+            let step_res: Result<Option<http.SseEvent>, http.BadReply> = try {
+                Result.Ok(parser.step(piece, mut at)?)
+            } catch {
+                http.BadReply { .. } => Result.Err(http.BadReply { at: 0u64 }),
+            }
+            match step_res {
+                .Err(_) => return Result.Err(McpError.new(ErrorKind.MalformedResponse, "bad_sse")),
+                .Ok(.None) => more = false,
+                .Ok(.Some(ev)) => {
+                    if ev.data.len > max_event_bytes {
+                        return Result.Err(McpError.new(ErrorKind.ResponseTooLarge, "event_too_large"))
+                    }
+                    let msg_res: Result<StreamMessage, McpError> = parse_stream_data(ev.data, event_name, max_event_bytes)
+                    match msg_res {
+                        .Err(e) => return Result.Err(e),
+                        .Ok(StreamMessage.Rejected { detail, .. }) => return Result.Err(McpError.new(ErrorKind.MalformedResponse, detail)),
+                        .Ok(_) => count += 1u64,
+                    }
+                },
+            }
+        }
+        pos = end
+    }
+    Result.Ok(count)
+}
+
+// ---------------------------------------------------------------------
+// Consultas tipadas
+// ---------------------------------------------------------------------
+
+fn current_token() -> Result<Token, McpError> needs { TokenSource } {
+    match TokenSource.token() {
+        .None => Result.Err(McpError.new(ErrorKind.NoToken, "no_token")),
+        .Some(t) => {
+            if token_valid(t) { Result.Ok(t) } else { Result.Err(McpError.new(ErrorKind.TokenRefused, "token_invalid")) }
+        },
+    }
+}
+
+fn clamp_page_limit(n: u64) -> u64 {
+    if n == 0u64 { 10u64 } else if n > 100u64 { 100u64 } else { n }
+}
+
+fn build_list_body(cursor: u64, limit: u64) -> str {
+    let meta: str = META_JSON()
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"t3_thread_list\",\"arguments\":{\"allProjects\":true,\"includeSubagents\":true,\"limit\":${limit},\"cursor\":${cursor}},${meta}}}"
+}
+
+// Campo opcional: ausente ou null vira None; presente com tipo errado e malformado.
+fn field_optional_str(obj: std.json.Value, key: str, detail: str) -> Result<Option<str>, McpError> {
+    match get_field(obj, key) {
+        .None => Result.Ok(Option.None),
+        .Some(v) => {
+            if v.is_null() {
+                Result.Ok(Option.None)
+            } else {
+                match v.as_str() {
+                    .Some(s) => Result.Ok(Option.Some(s)),
+                    .None => Result.Err(McpError.new(ErrorKind.MalformedResponse, detail)),
+                }
+            }
+        },
+    }
+}
+
+fn field_optional_bool(obj: std.json.Value, key: str, detail: str) -> Result<bool, McpError> {
+    match get_field(obj, key) {
+        .None => Result.Ok(false),
+        .Some(v) => {
+            if v.is_null() {
+                Result.Ok(false)
+            } else {
+                match v.as_bool() {
+                    .Some(b) => Result.Ok(b),
+                    .None => Result.Err(McpError.new(ErrorKind.MalformedResponse, detail)),
+                }
+            }
+        },
+    }
+}
+
+fn field_optional_str_default(obj: std.json.Value, key: str, detail: str) -> Result<str, McpError> {
+    match field_optional_str(obj, key, detail) {
+        .Ok(.Some(s)) => Result.Ok(s),
+        .Ok(.None) => Result.Ok("".clone()),
+        .Err(e) => Result.Err(e),
+    }
+}
+
+fn parse_thread_summary(obj: std.json.Value) -> Result<ThreadSummary, McpError> {
+    if !obj.is_object() { return Result.Err(McpError.new(ErrorKind.MalformedResponse, "thread_not_object")) }
+    let id: str = match field_str(obj.clone(), "threadId", "thread_missing_threadId") { .Ok(s) => s, .Err(e) => return Result.Err(e) }
+    let title: str = match field_str(obj.clone(), "title", "thread_missing_title") { .Ok(s) => s, .Err(e) => return Result.Err(e) }
+    let status: str = match field_str(obj.clone(), "status", "thread_missing_status") { .Ok(s) => s, .Err(e) => return Result.Err(e) }
+    let latest_run_id: Option<str> = match field_optional_str(obj.clone(), "latestRunId", "thread_bad_latestRunId") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+    let waiting_for_input: bool = match field_optional_bool(obj.clone(), "waitingForInput", "thread_bad_waitingForInput") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+    let rel: Option<str> = match field_optional_str(obj.clone(), "relationshipToParent", "thread_bad_relationshipToParent") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+    let is_subagent: bool = match rel {
+        .Some(r) => r == "subagent",
+        .None => false,
+    }
+    let updated_at: str = match field_optional_str_default(obj.clone(), "updatedAt", "thread_bad_updatedAt") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+    let archived_at: Option<str> = match field_optional_str(obj, "archivedAt", "thread_bad_archivedAt") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+    Result.Ok(ThreadSummary {
+        thread_id: id,
+        title: title,
+        status: status,
+        latest_run_id: latest_run_id,
+        waiting_for_input: waiting_for_input,
+        is_subagent: is_subagent,
+        updated_at: updated_at,
+        archived_at: archived_at,
+    })
+}
+
+fn text_field_from_content(result: std.json.Value) -> Option<str> {
+    match get_field(result, "content") {
+        .Some(cv) => {
+            if !cv.is_array() { return Option.None }
+            match cv.at_view(0u64) {
+                .Some(item) => {
+                    if !item.is_object() { return Option.None }
+                    match get_field(item.to_owned(), "text") {
+                        .Some(tv) => match tv.as_str() {
+                            .Some(txt) => Option.Some(txt),
+                            .None => Option.None,
+                        },
+                        .None => Option.None,
+                    }
+                },
+                .None => Option.None,
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+fn classify_tool_error_text(txt: str, max_bytes: u64) -> McpError {
+    let parsed: Result<std.json.Value, McpError> = parse_json(txt, max_bytes)
+    match parsed {
+        .Ok(codev) => {
+            if codev.is_object() {
+                match get_field(codev, "code") {
+                    .Some(cv) => match cv.as_str() {
+                        .Some(c) => {
+                            if c == "thread_not_found" {
+                                return McpError.new(ErrorKind.NotFound, "thread_not_found")
+                            }
+                            if c == "capability_denied" || c == "read_only" || c == "scope_denied" {
+                                return McpError.new(ErrorKind.InsufficientScope, "capability_denied")
+                            }
+                            if code_safe(c) { return McpError.new(ErrorKind.ToolError, c) }
+                        },
+                        .None => (),
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .Err(_) => (),
+    }
+    McpError.new(ErrorKind.ToolError, "tool_error")
+}
+
+fn tool_payload(result: std.json.Value, max_bytes: u64) -> Result<std.json.Value, McpError> {
+    if !result.is_object() { return Result.Err(McpError.new(ErrorKind.MalformedResponse, "tool_result_not_object")) }
+    let is_error: bool = match field_bool(result, "isError", "tool_missing_isError") {
+        .Ok(b) => b,
+        .Err(e) => return Result.Err(e),
+    }
+    if is_error {
+        match text_field_from_content(result) {
+            .Some(txt) => return Result.Err(classify_tool_error_text(txt, max_bytes)),
+            .None => return Result.Err(McpError.new(ErrorKind.ToolError, "tool_error")),
+        }
+    }
+    match get_field(result, "structuredContent") {
+        .Some(sc) => {
+            if sc.is_object() { return Result.Ok(sc) }
+            return Result.Err(McpError.new(ErrorKind.MalformedResponse, "structured_not_object"))
+        },
+        .None => (),
+    }
+    match text_field_from_content(result) {
+        .Some(txt) => parse_json(txt, max_bytes),
+        .None => Result.Err(McpError.new(ErrorKind.MalformedResponse, "missing_structured_content")),
+    }
+}
+
+fn code_safe(s: str) -> bool {
+    if s.len == 0u64 || s.len > 64u64 { return false }
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 45u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+// "if let .Ok(x) = ..." acima pode não existir na linguagem; helper equivalente fica aqui.
+fn parse_json_or_err(text: str, max_bytes: u64) -> Result<std.json.Value, McpError> {
+    parse_json(text, max_bytes)
+}
+
+pub fn list_threads(base: str, opts: ClientOptions, stop: std.tasks.CancelToken) -> Result<ThreadList, McpError>
+    needs { TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let norm: str = match validate_base(base) {
+        .Some(b) => b,
+        .None => return Result.Err(McpError.new(ErrorKind.InvalidBase, "base_not_loopback")),
+    }
+    let token: Token = match current_token() {
+        .Ok(t) => t,
+        .Err(e) => return Result.Err(e),
+    }
+    let limit: u64 = clamp_page_limit(opts.page_limit)
+    let max_total: u64 = if opts.max_total == 0u64 { 1u64 } else { opts.max_total }
+    let max_pages: u64 = if opts.max_pages == 0u64 { 1u64 } else { opts.max_pages }
+    let out: Vec<ThreadSummary> = Vec.new()
+    let cursor: u64 = 0u64
+    let pages: u64 = 0u64
+    let total_reported: u64 = 0u64
+    let incomplete: bool = false
+    let done: bool = false
+    while !done {
+        if pages >= max_pages {
+            incomplete = true
+            break
+        }
+        let body: str = build_list_body(cursor, limit)
+        let resp_text: Result<str, McpError> = post_query(norm.clone(), token.clone(), "tools/call", "t3_thread_list", body, opts, stop)
+        let text: str = match resp_text {
+            .Ok(t) => t,
+            .Err(e) => return Result.Err(e),
+        }
+        let result: std.json.Value = match rpc_result(text, opts.max_response_bytes) {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err(e),
+        }
+        let payload: std.json.Value = match tool_payload(result, opts.max_response_bytes) {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err(e),
+        }
+        pages += 1u64
+        let total_res: Result<u64, McpError> = field_u64(payload, "total", "list_missing_total")
+        total_reported = match total_res { .Ok(n) => n, .Err(e) => return Result.Err(e) }
+        let next_res: Result<Option<u64>, McpError> = field_nullable_u64(payload, "nextCursor", "list_missing_nextCursor")
+        let next_cursor: Option<u64> = match next_res { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+        let threads_val: std.json.Value = match need_field(payload, "threads", "list_missing_threads") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+        if !threads_val.is_array() { return Result.Err(McpError.new(ErrorKind.MalformedResponse, "list_threads_not_array")) }
+        let n: u64 = threads_val.len()
+        let i: u64 = 0u64
+        while i < n {
+            let item: std.json.Value = match threads_val.at_view(i) {
+                .Some(v) => v.to_owned(),
+                .None => return Result.Err(McpError.new(ErrorKind.MalformedResponse, "list_item_missing")),
+            }
+            let summary: ThreadSummary = match parse_thread_summary(item) {
+                .Ok(v) => v,
+                .Err(e) => return Result.Err(e),
+            }
+            if out.len() < max_total {
+                out.push(summary)
+            } else {
+                incomplete = true
+            }
+            i += 1u64
+        }
+        match next_cursor {
+            .Some(nc) => {
+                if out.len() >= max_total {
+                    incomplete = true
+                    break
+                }
+                if nc <= cursor {
+                    incomplete = true
+                    break
+                }
+                cursor = nc
+            },
+            .None => done = true,
+        }
+    }
+    let complete: bool = done && !incomplete
+    Result.Ok(ThreadList { threads: out, complete: complete, total: total_reported, pages: pages })
+}
+
+pub fn read_thread(base: str, thread_id: str, opts: ClientOptions, stop: std.tasks.CancelToken) -> Result<ThreadInfo, McpError>
+    needs { TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let norm: str = match validate_base(base) {
+        .Some(b) => b,
+        .None => return Result.Err(McpError.new(ErrorKind.InvalidBase, "base_not_loopback")),
+    }
+    if !valid_thread_id(thread_id) {
+        return Result.Err(McpError.new(ErrorKind.InvalidArgument, "thread_id_invalid"))
+    }
+    let token: Token = match current_token() {
+        .Ok(t) => t,
+        .Err(e) => return Result.Err(e),
+    }
+    let q: str = json_quote(thread_id)
+    let meta: str = META_JSON()
+    let body: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"t3_thread_read\",\"arguments\":{\"threadId\":${q}},${meta}}}"
+    let resp_text: Result<str, McpError> = post_query(norm, token, "tools/call", "t3_thread_read", body, opts, stop)
+    let text: str = match resp_text {
+        .Ok(t) => t,
+        .Err(e) => return Result.Err(e),
+    }
+    let result: std.json.Value = match rpc_result(text, opts.max_response_bytes) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let payload: std.json.Value = match tool_payload(result, opts.max_response_bytes) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let thread: std.json.Value = match need_field(payload.clone(), "thread", "read_missing_thread") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+    if !thread.is_object() { return Result.Err(McpError.new(ErrorKind.MalformedResponse, "read_thread_not_object")) }
+    let tid: str = match field_str(thread.clone(), "threadId", "read_missing_threadId") { .Ok(s) => s, .Err(e) => return Result.Err(e) }
+    let title: str = match field_str(thread.clone(), "title", "read_missing_title") { .Ok(s) => s, .Err(e) => return Result.Err(e) }
+    let status: str = match field_str(thread.clone(), "status", "read_missing_status") { .Ok(s) => s, .Err(e) => return Result.Err(e) }
+    let found_err: Option<Option<str>> = match get_field(thread.clone(), "lastError") {
+        .Some(v) => {
+            if v.is_null() {
+                Option.Some(Option.None)
+            } else {
+                match v.as_str() {
+                    .Some(s) => Option.Some(Option.Some(s)),
+                    .None => return Result.Err(McpError.new(ErrorKind.MalformedResponse, "read_bad_lastError")),
+                }
+            }
+        },
+        .None => Option.None,
+    }
+    let last_error: Option<str> = match found_err {
+        .Some(v) => v,
+        .None => match get_field(thread, "lastErrorClass") {
+            .Some(v) => {
+                if v.is_null() {
+                    Option.None
+                } else {
+                    match v.as_str() {
+                        .Some(s) => Option.Some(s),
+                        .None => return Result.Err(McpError.new(ErrorKind.MalformedResponse, "read_bad_lastErrorClass")),
+                    }
+                }
+            },
+            .None => Option.None,
+        },
+    }
+    // recentRuns: opcional (ausente = lista vazia). Cada execução traz id, estado e datas opcionais.
+    let runs: Vec<ThreadRun> = Vec.new()
+    match get_field(payload, "recentRuns") {
+        .None => (),
+        .Some(rv) => {
+            if !rv.is_array() { return Result.Err(McpError.new(ErrorKind.MalformedResponse, "read_recentRuns_not_array")) }
+            let nr: u64 = rv.len()
+            let ri: u64 = 0u64
+            while ri < nr {
+                let item: std.json.Value = match rv.at_view(ri) {
+                    .Some(v) => v.to_owned(),
+                    .None => return Result.Err(McpError.new(ErrorKind.MalformedResponse, "run_item_missing")),
+                }
+                if !item.is_object() { return Result.Err(McpError.new(ErrorKind.MalformedResponse, "run_not_object")) }
+                let rid: str = match field_str(item.clone(), "runId", "run_missing_runId") { .Ok(s) => s, .Err(e) => return Result.Err(e) }
+                let rstatus: str = match field_str(item.clone(), "status", "run_missing_status") { .Ok(s) => s, .Err(e) => return Result.Err(e) }
+                let started: Option<str> = match field_optional_str(item.clone(), "startedAt", "run_bad_startedAt") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+                let completed: Option<str> = match field_optional_str(item, "completedAt", "run_bad_completedAt") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+                runs.push(ThreadRun { id: rid, status: rstatus, started_at: started, completed_at: completed })
+                ri += 1u64
+            }
+        },
+    }
+    Result.Ok(ThreadInfo { thread_id: tid, title: title, status: status, last_error: last_error, runs: runs })
+}
+
+pub fn poll_events(base: str, event_name: str, cursor: Option<str>, opts: ClientOptions, stop: std.tasks.CancelToken) -> Result<PollResult, McpError>
+    needs { TokenSource, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let norm: str = match validate_base(base) {
+        .Some(b) => b,
+        .None => return Result.Err(McpError.new(ErrorKind.InvalidBase, "base_not_loopback")),
+    }
+    if !valid_event_name(event_name) {
+        return Result.Err(McpError.new(ErrorKind.InvalidArgument, "event_name_invalid"))
+    }
+    match cursor {
+        .Some(c) => if !cursor_ok(c) { return Result.Err(McpError.new(ErrorKind.InvalidArgument, "cursor_too_long")) },
+        .None => (),
+    }
+    let token: Token = match current_token() {
+        .Ok(t) => t,
+        .Err(e) => return Result.Err(e),
+    }
+    let cur_json: str = match cursor {
+        .Some(c) => json_quote(c),
+        .None => "null".clone(),
+    }
+    let meta: str = META_JSON()
+    let body: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events/poll\",\"params\":{\"name\":\"${event_name}\",\"cursor\":${cur_json},\"arguments\":{\"includeSubagentChildren\":true},${meta}}}"
+    let resp_text: Result<str, McpError> = post_query(norm, token, "events/poll", event_name, body, opts, stop)
+    let text: str = match resp_text {
+        .Ok(t) => t,
+        .Err(e) => return Result.Err(e),
+    }
+    let result: std.json.Value = match rpc_result(text, opts.max_response_bytes) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    if !result.is_object() { return Result.Err(McpError.new(ErrorKind.MalformedResponse, "poll_not_object")) }
+    let events_val: std.json.Value = match need_field(result, "events", "poll_missing_events") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+    if !events_val.is_array() { return Result.Err(McpError.new(ErrorKind.MalformedResponse, "poll_events_not_array")) }
+    let cur: Option<str> = match field_nullable_str(result, "cursor", "poll_missing_cursor") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+    match cur {
+        .Some(c) => if !cursor_ok(c) { return Result.Err(McpError.new(ErrorKind.MalformedResponse, "poll_cursor_too_long")) },
+        .None => (),
+    }
+    let trunc: bool = match field_bool(result, "truncated", "poll_missing_truncated") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+    let has_more: bool = match field_bool(result, "hasMore", "poll_missing_hasMore") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+    let next_poll: u64 = match field_u64(result, "nextPollMs", "poll_missing_nextPollMs") { .Ok(v) => v, .Err(e) => return Result.Err(e) }
+    let events: Vec<Event> = Vec.new()
+    let n: u64 = events_val.len()
+    let i: u64 = 0u64
+    while i < n {
+        let item: std.json.Value = match events_val.at_view(i) {
+            .Some(v) => v.to_owned(),
+            .None => return Result.Err(McpError.new(ErrorKind.MalformedResponse, "poll_event_missing")),
+        }
+        let ev: Event = match parse_event_data(event_name, item, Option.None) {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err(e),
+        }
+        events.push(ev)
+        i += 1u64
+    }
+    Result.Ok(PollResult { events: events, cursor: cur, truncated: trunc, has_more: has_more, next_poll_ms: next_poll })
+}
+
+// ---------------------------------------------------------------------
+// Espera, backoff aleatório e encerramento
+// ---------------------------------------------------------------------
+
+pub fn backoff_delay_ms(attempt: u64, min_ms: u64, max_ms: u64, random_value: u64) -> u64 {
+    let lo: u64 = if min_ms == 0u64 { 1u64 } else { min_ms }
+    let hi: u64 = if max_ms < lo { lo } else { max_ms }
+    let base: u64 = lo
+    let i: u64 = 0u64
+    while i < attempt && base < hi {
+        if base > hi / 2u64 {
+            base = hi
+        } else {
+            base = base * 2u64
+        }
+        i += 1u64
+    }
+    if base > hi { base = hi }
+    let span: u64 = base / 4u64 + 1u64
+    let jitter: u64 = random_value % span
+    if jitter > hi - base { hi } else { base + jitter }
+}
+
+fn random_u64() -> u64 needs { std.sys.Random } {
+    let raw_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Random.bytes(4u64)?) } catch { std.os.Errno { .. } => Option.None }
+    let raw: Vec<u8> = match raw_opt {
+        .Some(v) => v,
+        .None => return 0u64,
+    }
+    let acc: u64 = 0u64
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n && i < 4u64 {
+        let b: u8 = raw.get(i) ?? 0u8
+        acc = (acc << 8u64) | b.to_u64()
+        i += 1u64
+    }
+    acc
+}
+
+fn stop_wait_ms(stop: std.tasks.CancelToken, ms: u64) -> bool needs { std.tasks.Tasks } {
+    if stop.is_cancelled() { return true }
+    let ns: u64 = std.u64.saturating_mul(ms, 1_000_000u64)
+    stop.wait_timeout(ns)
+}
+
+fn same_option_token(a: Option<Token>, b: Option<Token>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => Token.same(x, y),
+            .None => false,
+        },
+        .None => match b {
+            .Some(_) => false,
+            .None => true,
+        },
+    }
+}
+
+// Espera, sem fazer HTTP, até o TokenSource entregar um token válido e
+// diferente do recusado (None: qualquer token válido), ou até passar
+// retry_ms, quando o mesmo token pode ser tentado de novo. None no stop.
+fn wait_new_token(refused: Option<Token>, retry_ms: u64, stop: std.tasks.CancelToken) -> Option<Token>
+    needs { TokenSource, std.tasks.Tasks } {
+    let waited: u64 = 0u64
+    let limit: u64 = if retry_ms < 1_000u64 { 1_000u64 } else { retry_ms }
+    loop {
+        if stop.is_cancelled() { return Option.None }
+        match TokenSource.token() {
+            .Some(t) => {
+                let ok: bool = token_valid(t)
+                let different: bool = match refused.clone() {
+                    .Some(r) => !Token.same(r, t.clone()),
+                    .None => true,
+                }
+                if ok && (different || waited >= limit) { return Option.Some(t) }
+            },
+            .None => (),
+        }
+        if stop_wait_ms(stop, 200u64) { return Option.None }
+        waited = std.u64.saturating_add(waited, 200u64)
+    }
+}
+
+fn clamp_heartbeat(hb: u64) -> u64 {
+    if hb < MIN_HEARTBEAT_MS { MIN_HEARTBEAT_MS } else if hb > MAX_HEARTBEAT_MS { MAX_HEARTBEAT_MS } else { hb }
+}
+
+// ---------------------------------------------------------------------
+// Stream
+// ---------------------------------------------------------------------
+
+enum FailureKind {
+    TokenRefused,
+    InsufficientScope,
+    ServerStarting,
+    ProtocolIncompatible { detail: str },
+    Unreachable { detail: str },
+}
+
+enum SessionEnd {
+    Stopped { cursor: Option<str>, accepted: u64 },
+    SinkRetry { cursor: Option<str>, healthy: bool, accepted: u64 },
+    Disconnected { cursor: Option<str>, healthy: bool, accepted: u64 },
+    Failure { cursor: Option<str>, healthy: bool, kind: FailureKind, accepted: u64 },
+}
+
+fn failure_of_error(e: McpError, cursor: Option<str>, healthy: bool, accepted: u64) -> SessionEnd {
+    let kind: FailureKind = match e.kind {
+        ErrorKind.TokenRefused => FailureKind.TokenRefused,
+        ErrorKind.InsufficientScope => FailureKind.InsufficientScope,
+        ErrorKind.ServerStarting => FailureKind.ServerStarting,
+        ErrorKind.Unreachable => FailureKind.Unreachable { detail: e.detail.clone() },
+        ErrorKind.Timeout => FailureKind.Unreachable { detail: "timeout" },
+        ErrorKind.ResponseTooLarge => FailureKind.ProtocolIncompatible { detail: "response_too_large" },
+        ErrorKind.MalformedResponse => FailureKind.ProtocolIncompatible { detail: "malformed_response" },
+        _ => FailureKind.ProtocolIncompatible { detail: e.detail.clone() },
+    }
+    SessionEnd.Failure { cursor: cursor.clone(), healthy: healthy, kind: kind, accepted: accepted }
+}
+
+fn build_stream_body(name: str, cursor: Option<str>, heartbeat_ms: u64) -> str {
+    let cur_json: str = match cursor {
+        .Some(c) => json_quote(c),
+        .None => "null".clone(),
+    }
+    let meta: str = META_JSON()
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"events/stream\",\"params\":{\"name\":\"${name}\",\"cursor\":${cur_json},\"heartbeatMs\":${heartbeat_ms},\"arguments\":{\"includeSubagentChildren\":true},${meta}}}"
+}
+
+fn stream_session(base: str, event_name: str, cursor: Option<str>, token: Token, opts: ClientOptions, heartbeat_ms: u64, stop: std.tasks.CancelToken, max_events: u64) -> SessionEnd
+    needs { EventSink, NoticeSink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if stop.is_cancelled() {
+        return SessionEnd.Stopped { cursor: cursor.clone(), accepted: 0u64 }
+    }
+    let hb: u64 = clamp_heartbeat(heartbeat_ms)
+    let idle_ms: u64 = std.u64.saturating_mul(hb, 2u64)
+    let body_req: str = build_stream_body(event_name, cursor.clone(), hb)
+    let req_res: Result<str, McpError> = build_raw_request(base, token, "events/stream", event_name, body_req)
+    let req: str = match req_res {
+        .Ok(r) => r,
+        .Err(e) => return failure_of_error(e, cursor, false, 0u64),
+    }
+    let fd_res: Result<std.os.Fd, McpError> = dial(base, opts.connect_timeout_ms, stop)
+    let fd: std.os.Fd = match fd_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e.kind is ErrorKind.Cancelled { return SessionEnd.Stopped { cursor: cursor.clone(), accepted: 0u64 } }
+            return failure_of_error(e, cursor, false, 0u64)
+        },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let nb: Option<()> = try { std.sys.Net.set_nonblocking(fd, true)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    if nb is Option.None {
+        return failure_of_error(McpError.new(ErrorKind.Unreachable, "socket_setup"), cursor, false, 0u64)
+    }
+    match send_raw(fd, req) {
+        .Ok(_) => (),
+        .Err(e) => return failure_of_error(e, cursor, false, 0u64),
+    }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8_192u64)
+    let head_res: Result<HeadInfo, McpError> = read_head(fd, mut rx, opts.headers_timeout_ms, stop)
+    let head: HeadInfo = match head_res {
+        .Ok(h) => h,
+        .Err(e) => {
+            if e.kind is ErrorKind.Cancelled { return SessionEnd.Stopped { cursor: cursor.clone(), accepted: 0u64 } }
+            if e.kind is ErrorKind.Timeout { return failure_of_error(McpError.new(ErrorKind.Unreachable, "headers_timeout"), cursor, false, 0u64) }
+            return failure_of_error(e, cursor, false, 0u64)
+        },
+    }
+    if head.status != 200u16 {
+        return failure_of_error(error_for_status(head.status), cursor, false, 0u64)
+    }
+    let parser: http.SseParser = http.SseParser.new()
+    let body_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8_192u64)
+    let dec: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    let rem: u64 = match head.content_length { .Some(n) => n, .None => 0u64 }
+    if head.content_length is Option.Some(n) && n > opts.max_stream_bytes {
+        return SessionEnd.Failure {
+            cursor: cursor.clone(), healthy: false,
+            kind: FailureKind.ProtocolIncompatible { detail: "response_too_large" },
+            accepted: 0u64,
+        }
+    }
+    if !head.chunked && head.content_length is Option.None {
+        rem = std.u64.MAX
+    }
+    let total_decoded: u64 = 0u64
+    let deadline: u64 = std.u64.saturating_add(now_ms_u64(), idle_ms)
+    let local_cursor: Option<str> = cursor.clone()
+    let healthy: bool = false
+    let accepted: u64 = 0u64
+    loop {
+        if stop.is_cancelled() {
+            return SessionEnd.Stopped { cursor: local_cursor, accepted: accepted }
+        }
+        if head.chunked {
+            if rx.len() > 0u64 {
+                let feed_res: Result<u64, std.Malformed> = try {
+                    Result.Ok(dec.feed_bounded(rx.view_of(), mut body_bytes, opts.max_stream_bytes)?)
+                } catch {
+                    http.BadReply { .. } => Result.Err(std.Malformed { at: 0u64 }),
+                    http.BodyTooLarge { .. } => Result.Err(std.Malformed { at: 1u64 }),
+                }
+                let used: u64 = match feed_res {
+                    .Ok(u) => u,
+                    .Err(m) => {
+                        if m.at == 1u64 {
+                            return SessionEnd.Failure {
+                                cursor: local_cursor, healthy: healthy,
+                                kind: FailureKind.ProtocolIncompatible { detail: "response_too_large" },
+                                accepted: accepted,
+                            }
+                        }
+                        return SessionEnd.Failure {
+                            cursor: local_cursor, healthy: healthy,
+                            kind: FailureKind.ProtocolIncompatible { detail: "bad_chunk" },
+                            accepted: accepted,
+                        }
+                    },
+                }
+                rx.consume(used)
+            }
+            if std.u64.saturating_add(total_decoded, body_bytes.len()) > opts.max_stream_bytes {
+                return SessionEnd.Failure {
+                    cursor: local_cursor, healthy: healthy,
+                    kind: FailureKind.ProtocolIncompatible { detail: "response_too_large" },
+                    accepted: accepted,
+                }
+            }
+        } else if head.content_length is Option.Some(_) {
+            if rx.len() > 0u64 && rem > 0u64 {
+                let take: u64 = if rem < rx.len() { rem } else { rx.len() }
+                if std.u64.saturating_add(total_decoded, take) > opts.max_stream_bytes {
+                    return SessionEnd.Failure {
+                        cursor: local_cursor, healthy: healthy,
+                        kind: FailureKind.ProtocolIncompatible { detail: "response_too_large" },
+                        accepted: accepted,
+                    }
+                }
+                body_bytes.push_bytes(rx.view_range(0u64, take))
+                rx.consume(take)
+                rem -= take
+                total_decoded += take
+            }
+        } else {
+            // Sem teto acumulado: a conexão vive dias; cada leitura e cada evento já têm limite.
+            if rx.len() > 0u64 {
+                body_bytes.push_bytes(rx.view_of())
+                rx.clear()
+            }
+        }
+        if body_bytes.len() > 0u64 {
+            let events: Vec<http.SseEvent> = Vec.new()
+            let feed_ok: Option<()> = try {
+                parser.feed(body_bytes, 0u64, body_bytes.len(), |ev: http.SseEvent| -> bool {
+                    events.push(ev.clone())
+                    true
+                })?;
+                Option.Some(())
+            } catch {
+                http.BadReply { .. } => Option.None,
+            }
+            body_bytes.clear()
+            match feed_ok {
+                .None => {
+                    return SessionEnd.Failure {
+                        cursor: local_cursor, healthy: healthy,
+                        kind: FailureKind.ProtocolIncompatible { detail: "bad_sse" },
+                        accepted: accepted,
+                    }
+                },
+                .Some(_) => (),
+            }
+            let ne: u64 = events.len()
+            let j: u64 = 0u64
+            while j < ne {
+                if stop.is_cancelled() {
+                    return SessionEnd.Stopped { cursor: local_cursor, accepted: accepted }
+                }
+                let ev: http.SseEvent = events.get(j) ?? http.SseEvent {}
+                let oversized: bool = ev.data.len > opts.max_event_bytes
+                let msg_res: Result<StreamMessage, McpError> = parse_stream_data(ev.data, event_name, MAX_RESPONSE_BYTES_DEFAULT)
+                let msg: StreamMessage = match msg_res {
+                    // Grande demais: não entrega, mas aproveita o cursor para pular.
+                    .Ok(StreamMessage.Event { event: big }) if oversized => StreamMessage.Rejected { cursor: big.cursor ?? "", detail: "event_too_large" },
+                    .Ok(m) => m,
+                    .Err(e) => {
+                        let detail: str = if oversized || e.kind is ErrorKind.ResponseTooLarge { "event_too_large" } else { e.detail }
+                        return SessionEnd.Failure {
+                            cursor: local_cursor, healthy: healthy,
+                            kind: FailureKind.ProtocolIncompatible { detail: detail },
+                            accepted: accepted,
+                        }
+                    },
+                }
+                match msg {
+                    StreamMessage.Active { cursor: ac, truncated: trunc, heartbeat_ms: shb } => {
+                        match ac {
+                            .Some(c) => { local_cursor = Option.Some(c) },
+                            .None => (),
+                        }
+                        // O intervalo concedido vale já nesta conexão.
+                        idle_ms = std.u64.saturating_mul(clamp_heartbeat(shb), 2u64)
+                        // O T3 repete `active` quando há lacuna: não é nova conexão.
+                        if !healthy {
+                            NoticeSink.notify(Notice.Connected { name: event_name.clone() })
+                        }
+                        healthy = true
+                        if trunc {
+                            NoticeSink.notify(Notice.Truncated { name: event_name.clone(), cursor: local_cursor.clone() })
+                        }
+                    },
+                    StreamMessage.Event { event: evt } => {
+                        let res: SinkResult = EventSink.deliver(evt.clone())
+                        match res {
+                            SinkResult.Accepted => {
+                                accepted += 1u64
+                                local_cursor = evt.cursor.clone()
+                                if max_events > 0u64 && accepted >= max_events {
+                                    return SessionEnd.Stopped { cursor: local_cursor, accepted: accepted }
+                                }
+                            },
+                            SinkResult.Failed => {
+                                return SessionEnd.SinkRetry { cursor: local_cursor, healthy: healthy, accepted: accepted }
+                            },
+                        }
+                    },
+                    StreamMessage.Rejected { cursor: rc, detail } => {
+                        local_cursor = Option.Some(rc.clone())
+                        NoticeSink.notify(Notice.EventRejected { name: event_name.clone(), detail: detail, cursor: rc })
+                    },
+                    StreamMessage.Heartbeat { cursor: hc } => {
+                        match hc {
+                            .Some(c) => { local_cursor = Option.Some(c) },
+                            .None => (),
+                        }
+                    },
+                    StreamMessage.Terminated { code } => {
+                        if code == -32024i64 {
+                            return SessionEnd.Failure { cursor: local_cursor, healthy: healthy, kind: FailureKind.TokenRefused, accepted: accepted }
+                        }
+                        return SessionEnd.Failure {
+                            cursor: local_cursor, healthy: healthy,
+                            kind: FailureKind.ProtocolIncompatible { detail: "stream_terminated" },
+                            accepted: accepted,
+                        }
+                    },
+                    StreamMessage.Error { code } => {
+                        let _ = code
+                        return SessionEnd.Failure {
+                            cursor: local_cursor, healthy: healthy,
+                            kind: FailureKind.ProtocolIncompatible { detail: "stream_error" },
+                            accepted: accepted,
+                        }
+                    },
+                    StreamMessage.Ignore => (),
+                }
+                j += 1u64
+            }
+        }
+        if head.chunked {
+            if dec.is_done() {
+                return SessionEnd.Disconnected { cursor: local_cursor, healthy: healthy, accepted: accepted }
+            }
+        } else if head.content_length is Option.Some(_) && rem == 0u64 {
+            return SessionEnd.Disconnected { cursor: local_cursor, healthy: healthy, accepted: accepted }
+        }
+        let r: Result<u64, McpError> = wait_or_recv(fd, mut rx, deadline, stop, 8_192u64)
+        match r {
+            .Err(e) => {
+                if e.kind is ErrorKind.Cancelled {
+                    return SessionEnd.Stopped { cursor: local_cursor, accepted: accepted }
+                }
+                return SessionEnd.Disconnected { cursor: local_cursor, healthy: healthy, accepted: accepted }
+            },
+            .Ok(0u64) => {
+                return SessionEnd.Disconnected { cursor: local_cursor, healthy: healthy, accepted: accepted }
+            },
+            .Ok(_) => {
+                deadline = std.u64.saturating_add(now_ms_u64(), idle_ms)
+            },
+        }
+    }
+}
+
+fn backoff_and_notice(event_name: str, attempt: u64, opts: ClientOptions, stop: std.tasks.CancelToken) -> bool
+    needs { NoticeSink, std.sys.Random, std.tasks.Tasks } {
+    let rnd: u64 = random_u64()
+    let delay: u64 = backoff_delay_ms(attempt, opts.backoff_min_ms, opts.backoff_max_ms, rnd)
+    NoticeSink.notify(Notice.Reconnecting { name: event_name.clone(), attempt: attempt + 1u64, delay_ms: delay })
+    stop_wait_ms(stop, delay)
+}
+
+pub fn run_stream(base: str, event_name: str, cursor: Option<str>, opts: ClientOptions, stop: std.tasks.CancelToken) -> Result<StreamOutcome, McpError>
+    needs { TokenSource, EventSink, NoticeSink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let norm: str = match validate_base(base) {
+        .Some(b) => b,
+        .None => return Result.Err(McpError.new(ErrorKind.InvalidBase, "base_not_loopback")),
+    }
+    if !valid_event_name(event_name) {
+        return Result.Err(McpError.new(ErrorKind.InvalidArgument, "event_name_invalid"))
+    }
+    match cursor {
+        .Some(c) => if !cursor_ok(c) { return Result.Err(McpError.new(ErrorKind.InvalidArgument, "cursor_too_long")) },
+        .None => (),
+    }
+    let cur: Option<str> = cursor.clone()
+    let refused_seen: Option<Token> = Option.None
+    let attempt: u64 = 0u64
+    let delivered: u64 = 0u64
+    loop {
+        if stop.is_cancelled() {
+            return Result.Ok(StreamOutcome { cursor: cur.clone(), events_delivered: delivered, stopped: true })
+        }
+        let token_opt: Option<Token> = match TokenSource.token() {
+            .Some(t) => if token_valid(t) { Option.Some(t) } else { Option.None },
+            .None => Option.None,
+        }
+        let token: Token = match token_opt {
+            .Some(t) => t,
+            .None => {
+                NoticeSink.notify(Notice.TokenRefused { name: event_name.clone() })
+                match wait_new_token(Option.None, opts.refused_retry_ms, stop) {
+                    .Some(t) => {
+                        attempt = 0u64
+                        t
+                    },
+                    .None => {
+                        return Result.Ok(StreamOutcome { cursor: cur.clone(), events_delivered: delivered, stopped: true })
+                    },
+                }
+            },
+        };
+        let remaining: u64 = if opts.stop_after_events > 0u64 { std.u64.saturating_sub(opts.stop_after_events, delivered) } else { 0u64 }
+        let end: SessionEnd = stream_session(norm.clone(), event_name.clone(), cur.clone(), token.clone(), opts, opts.heartbeat_ms, stop, remaining)
+        match end {
+            SessionEnd.Stopped { cursor: c, accepted } => {
+                delivered += accepted
+                return Result.Ok(StreamOutcome { cursor: c, events_delivered: delivered, stopped: true })
+            },
+            SessionEnd.SinkRetry { cursor: c, healthy: h, accepted } => {
+                delivered += accepted
+                cur = c
+                if h { attempt = 0u64 }
+                if backoff_and_notice(event_name.clone(), attempt, opts, stop) {
+                    return Result.Ok(StreamOutcome { cursor: cur.clone(), events_delivered: delivered, stopped: true })
+                }
+                attempt = std.u64.saturating_add(attempt, 1u64)
+            },
+            SessionEnd.Disconnected { cursor: c, healthy: h, accepted } => {
+                delivered += accepted
+                cur = c
+                if h { attempt = 0u64 }
+                if backoff_and_notice(event_name.clone(), attempt, opts, stop) {
+                    return Result.Ok(StreamOutcome { cursor: cur.clone(), events_delivered: delivered, stopped: true })
+                }
+                attempt = std.u64.saturating_add(attempt, 1u64)
+            },
+            SessionEnd.Failure { cursor: c, healthy: h, kind: k, accepted } => {
+                delivered += accepted
+                cur = c
+                match k {
+                    FailureKind.TokenRefused => {
+                        // Um aviso por token recusado, não um por nova tentativa.
+                        if h || !same_option_token(refused_seen.clone(), Option.Some(token.clone())) {
+                            NoticeSink.notify(Notice.TokenRefused { name: event_name.clone() })
+                        }
+                        refused_seen = Option.Some(token.clone())
+                        match wait_new_token(Option.Some(token.clone()), opts.refused_retry_ms, stop) {
+                            .Some(_) => { attempt = 0u64 },
+                            .None => return Result.Ok(StreamOutcome { cursor: cur.clone(), events_delivered: delivered, stopped: true }),
+                        }
+                    },
+                    FailureKind.InsufficientScope => {
+                        // Um aviso por token recusado, não um por nova tentativa.
+                        if h || !same_option_token(refused_seen.clone(), Option.Some(token.clone())) {
+                            NoticeSink.notify(Notice.InsufficientScope { name: event_name.clone() })
+                        }
+                        refused_seen = Option.Some(token.clone())
+                        match wait_new_token(Option.Some(token.clone()), opts.refused_retry_ms, stop) {
+                            .Some(_) => { attempt = 0u64 },
+                            .None => return Result.Ok(StreamOutcome { cursor: cur.clone(), events_delivered: delivered, stopped: true }),
+                        }
+                    },
+                    FailureKind.ServerStarting => {
+                        if h { attempt = 0u64 }
+                        NoticeSink.notify(Notice.ServerStarting { name: event_name.clone() })
+                        if backoff_and_notice(event_name.clone(), attempt, opts, stop) {
+                            return Result.Ok(StreamOutcome { cursor: cur.clone(), events_delivered: delivered, stopped: true })
+                        }
+                        attempt = std.u64.saturating_add(attempt, 1u64)
+                    },
+                    FailureKind.ProtocolIncompatible { detail } => {
+                        // Só progresso zera: senão a mesma falha se repete a cada segundo.
+                        if accepted > 0u64 { attempt = 0u64 }
+                        NoticeSink.notify(Notice.ProtocolIncompatible { name: event_name.clone(), detail: detail })
+                        if backoff_and_notice(event_name.clone(), attempt, opts, stop) {
+                            return Result.Ok(StreamOutcome { cursor: cur.clone(), events_delivered: delivered, stopped: true })
+                        }
+                        attempt = std.u64.saturating_add(attempt, 1u64)
+                    },
+                    FailureKind.Unreachable { detail } => {
+                        if h { attempt = 0u64 }
+                        NoticeSink.notify(Notice.Unreachable { name: event_name.clone(), detail: detail })
+                        if backoff_and_notice(event_name.clone(), attempt, opts, stop) {
+                            return Result.Ok(StreamOutcome { cursor: cur.clone(), events_delivered: delivered, stopped: true })
+                        }
+                        attempt = std.u64.saturating_add(attempt, 1u64)
+                    },
+                }
+            },
+        }
+    }
+}

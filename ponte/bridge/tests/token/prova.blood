@@ -1,0 +1,688 @@
+namespace prova
+
+// Programa de teste do módulo token. A biblioteca está em token.blood; este
+// arquivo só contém a CLI de prova, o armazenamento simples em arquivo 0600
+// (com falha/pausa injetáveis) e as verificações de prova.
+
+@derive(std.Show)
+struct ErroProva {
+    msg: str,
+}
+
+@derive(std.Json)
+struct ArquivoReg {
+    nome: str,
+    segredo: str,
+    escopo: str,
+    emitido_em: i64,
+    expira_em: i64,
+    sessao: Option<str>,
+    issuer: str,
+}
+
+fn reg_para_arquivo(r: token.Registro) -> ArquivoReg {
+    ArquivoReg {
+        nome: r.nome.clone(),
+        segredo: token.Segredo.revele(r.segredo),
+        escopo: r.escopo.clone(),
+        emitido_em: r.emitido_em,
+        expira_em: r.expira_em,
+        sessao: r.sessao.clone(),
+        issuer: r.issuer.clone(),
+    }
+}
+
+fn arquivo_para_reg(a: ArquivoReg) -> token.Registro {
+    token.Registro.novo(a.nome, a.segredo, a.escopo, a.emitido_em, a.expira_em, a.sessao, a.issuer)
+}
+
+fn decodificar_arquivo(texto: str) -> Option<token.Registro> {
+    let a_opt: Option<ArquivoReg> = try {
+        Option.Some(std.json.decode<ArquivoReg>(texto)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    match a_opt {
+        .Some(a) => Option.Some(arquivo_para_reg(a)),
+        .None => Option.None,
+    }
+}
+
+fn tentar_remover(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+// Grava o registro em JSON 0600 de forma atômica (temp + rename).
+fn gravar_registro(path: str, reg: token.Registro) -> bool needs { std.sys.Fs } {
+    let arq: ArquivoReg = reg_para_arquivo(reg)
+    let texto: str = std.json.encode(arq)
+    let tmp: str = "${path}.tmp"
+    let _ = tentar_remover(tmp)
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.ReadWriteCreateNew, 384u32)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let fd: std.os.Fd = match fd_opt {
+        .Some(f) => f,
+        .None => return false,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let escrito: bool = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(texto).view_of())?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !escrito {
+        let _ = tentar_remover(tmp)
+        return false
+    }
+    let renomeado: bool = try {
+        std.sys.Fs.rename(tmp, path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !renomeado {
+        let _ = tentar_remover(tmp)
+        return false
+    }
+    true
+}
+
+fn ler_registro(path: str) -> Option<token.Registro> needs { std.sys.Fs } {
+    let texto_opt: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    match texto_opt {
+        .Some(t) => decodificar_arquivo(t),
+        .None => Option.None,
+    }
+}
+
+fn anexar_linha(path: str, linha: str) -> bool needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Append, 384u32)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let fd: std.os.Fd = match fd_opt {
+        .Some(f) => f,
+        .None => return false,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let ok: bool = try {
+        let conteudo: str = "${linha}\n"
+        std.sys.Fs.write_all(fd, std.bytes.of_str(conteudo).view_of())?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+fn anexar_inventario(dir: str, reg: token.Registro) -> bool needs { std.sys.Fs } {
+    anexar_linha("${dir}/inventario.txt", token.Segredo.revele(reg.segredo))
+}
+
+fn escrever_marco(dir: str, nome: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.write_text("${dir}/marco-${nome}", "1")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn copiar_anterior(dir: str, nome: str) -> bool needs { std.sys.Fs } {
+    let origem: str = "${dir}/armazem-${nome}.json"
+    match ler_registro(origem) {
+        .Some(r) => gravar_registro("${dir}/anterior-${nome}.json", r),
+        .None => false,
+    }
+}
+
+// Armazenamento de teste: um arquivo 0600 por nome, com inventário de segredos
+// (para a varredura), falha de gravação injetável e pausas entre passos.
+layer ArmazemArquivo(dir: str, falha_salvar: bool, pausa_antes_ms: u64, pausa_depois_ms: u64): token.Armazenamento needs { std.sys.Fs, std.sys.Clock } {
+    fn salvar(registro: token.Registro) fails { token.ErroArmazenamento } {
+        if !anexar_inventario(dir, registro) {
+            fail token.ErroArmazenamento { motivo: "inventario" }
+        }
+        if falha_salvar {
+            if registro.nome == token.NOME_MCP {
+                let _ = gravar_registro("${dir}/rejeitado-mcp-read.json", registro)
+            }
+            fail token.ErroArmazenamento { motivo: "falha injetada" }
+        }
+        if pausa_antes_ms > 0u64 {
+            let _ = escrever_marco(dir, "antes")
+            std.time.sleep(std.time.millis(pausa_antes_ms.to_i64()))
+        }
+        let path: str = "${dir}/armazem-${registro.nome}.json"
+        if !gravar_registro(path, registro) {
+            fail token.ErroArmazenamento { motivo: "gravacao" }
+        }
+        if pausa_depois_ms > 0u64 {
+            let _ = escrever_marco(dir, "depois")
+            std.time.sleep(std.time.millis(pausa_depois_ms.to_i64()))
+        }
+    }
+
+    fn carregar(nome: str) -> Option<token.Registro> fails { token.ErroArmazenamento } {
+        let path: str = "${dir}/armazem-${nome}.json"
+        let texto_opt: Option<str> = try {
+            Option.Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                std.sys.IoKind.NotFound => Option.None,
+                _ => fail token.ErroArmazenamento { motivo: "io" },
+            },
+            std.Malformed { .. } => fail token.ErroArmazenamento { motivo: "malformado" },
+        }
+        match texto_opt {
+            .Some(t) => match decodificar_arquivo(t) {
+                .Some(r) => Option.Some(r),
+                .None => fail token.ErroArmazenamento { motivo: "json invalido" },
+            },
+            .None => Option.None,
+        }
+    }
+}
+
+// Camada de avisos do login MCP: reproduz as linhas do protótipo no stdout.
+layer AvisoStdout: token.AvisoMcp needs { std.sys.Stdio } {
+    fn mostrar_url(url: str) {
+        let _ = std.sys.Stdio.write_out("AUTH_URL ${url}\n") ?? ()
+    }
+    fn evento(nome: str, detalhe: str) {
+        let linha: str = if detalhe.len > 0u64 { "${nome} ${detalhe}\n" } else { "${nome}\n" }
+        let _ = std.sys.Stdio.write_out(linha) ?? ()
+    }
+}
+
+// Camada que grava os avisos em arquivo (prova de controle do chamador).
+layer AvisoArquivo(path: str): token.AvisoMcp needs { std.sys.Fs } {
+    fn mostrar_url(url: str) {
+        let _ = anexar_linha(path, "AUTH_URL ${url}")
+    }
+    fn evento(nome: str, detalhe: str) {
+        let linha: str = if detalhe.len > 0u64 { "${nome} ${detalhe}" } else { nome.clone() }
+        let _ = anexar_linha(path, linha)
+    }
+}
+
+// ---------------------------------------------------------------------
+// CLI de prova
+// ---------------------------------------------------------------------
+
+fn out(s: str) needs { std.sys.Stdio } fails { ErroProva } {
+    try {
+        std.sys.Stdio.write_out(s)?
+    } catch {
+        std.sys.IoError { .. } => fail ErroProva { msg: "falha de escrita" },
+    }
+}
+
+fn val_arg(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i + 1u64 < n {
+        if args[i] == flag { return Option.Some(args[i + 1u64].clone()) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn tem_flag(args: Vec<str>, flag: str) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        if args[i] == flag { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn u64_arg(args: Vec<str>, flag: str, padrao: u64) -> u64 {
+    match val_arg(args, flag) {
+        .Some(v) => std.num.parse_u64(v) ?? padrao,
+        .None => padrao,
+    }
+}
+
+fn str_arg(args: Vec<str>, flag: str) -> str {
+    match val_arg(args, flag) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+fn nome_sessao_arg(args: Vec<str>) -> str {
+    match val_arg(args, "--nome-sessao") {
+        .Some(v) => v,
+        .None => token.NOME_SESSAO_PADRAO.clone(),
+    }
+}
+
+fn cfg_cli(args: Vec<str>) -> token.ConfigCli {
+    let prazo: u64 = u64_arg(args, "--prazo-ms", 30_000u64)
+    token.ConfigCli {
+        caminho: str_arg(args, "--cli"),
+        home: str_arg(args, "--home"),
+        t3_home: str_arg(args, "--t3-home"),
+        tmp: str_arg(args, "--tmp"),
+        prazo_ms: prazo,
+        nome_sessao: nome_sessao_arg(args),
+    }
+}
+
+fn cmd_login(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Client, token.AvisoMcp } fails { ErroProva } {
+    let base: str = str_arg(args, "--base")
+    let out_path: str = str_arg(args, "--out")
+    let timeout_ms: u64 = u64_arg(args, "--timeout-ms", 300_000u64)
+    let grace_ms: u64 = u64_arg(args, "--repeat-grace-ms", 600u64)
+    let client_id: Option<str> = val_arg(args, "--client-id")
+    let inv_dir: str = str_arg(args, "--inv-dir")
+    let nome_sessao: str = nome_sessao_arg(args)
+    let op: token.OpcoesMcp = token.OpcoesMcp { base, timeout_ms, grace_ms, client_id, nome_sessao }
+    let res: Result<token.Registro, token.ErroToken> = try {
+        Result.Ok(token.login_mcp(op)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match res {
+        .Ok(reg) => {
+            if !gravar_registro(out_path, reg) {
+                fail ErroProva { msg: "falha ao gravar token de login" }
+            }
+            if inv_dir.len > 0u64 {
+                let _ = anexar_inventario(inv_dir, reg)
+            }
+            let bytes: u64 = match ler_tamanho(out_path) {
+                .Some(n) => n,
+                .None => 0u64,
+            }
+            out("TOKEN_FILE path=${out_path} mode=0600 bytes=${bytes}\n")?
+            0u8
+        },
+        .Err(e) => {
+            if e.tipo == "timeout" { return 3u8 }
+            if e.tipo == "access_denied" { return 6u8 }
+            out("LOGIN_ERR ${e.tipo} ${e.detalhe}\n")?
+            9u8
+        },
+    }
+}
+
+fn ler_tamanho(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        Option.Some(st.len)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+}
+
+fn cmd_issue_operate(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ErroProva } {
+    let cfg: token.ConfigCli = cfg_cli(args)
+    let base: str = str_arg(args, "--base")
+    let dir: str = str_arg(args, "--estado-dir")
+    let inv_dir: str = str_arg(args, "--inv-dir")
+    let res: Result<token.Registro, token.ErroToken> = try {
+        Result.Ok(token.issue_operate(cfg, base)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match res {
+        .Ok(reg) => {
+            if !gravar_registro("${dir}/armazem-t3-operate.json", reg) {
+                fail ErroProva { msg: "falha ao gravar token de operacao" }
+            }
+            if inv_dir.len > 0u64 {
+                let _ = anexar_inventario(inv_dir, reg)
+            }
+            out("ISSUE_OK ${reg}\nJSON ${std.json.encode(reg)}\n")?
+            0u8
+        },
+        .Err(e) => {
+            out("ISSUE_ERR tipo=${e.tipo} detalhe=${e.detalhe}\n")?
+            1u8
+        },
+    }
+}
+
+fn cmd_renew_operate(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { ErroProva } {
+    let cfg: token.ConfigCli = cfg_cli(args)
+    let base: str = str_arg(args, "--base")
+    let dir: str = str_arg(args, "--estado-dir")
+    let falha: bool = tem_flag(args, "--falha-salvar")
+    let pausa_antes: u64 = u64_arg(args, "--pausa-antes-ms", 0u64)
+    let pausa_depois: u64 = u64_arg(args, "--pausa-depois-ms", 0u64)
+    let _ = copiar_anterior(dir, token.NOME_OPERATE)
+    let res: Result<token.ResultadoRenovacao, ErroProva> = provide {
+        ArmazemArquivo(dir, falha, pausa_antes, pausa_depois)
+    } {
+        try {
+            Result.Ok(token.renew_operate(cfg, base)?)
+        } catch {
+            token.ErroToken { tipo, detalhe } => Result.Err(ErroProva { msg: "RENEW_ERR tipo=${tipo} detalhe=${detalhe}" }),
+            token.ErroArmazenamento { motivo } => Result.Err(ErroProva { msg: "RENEW_ERR tipo=armazenamento detalhe=${motivo}" }),
+        }
+    }
+    match res {
+        .Ok(r) => {
+            out("RENEW_OK revogacao=${token.Revogacao.nome(r.revogacao)} aviso=[${r.aviso}] registro=${r.registro}\nJSON ${std.json.encode(r.registro)}\n")?
+            0u8
+        },
+        .Err(e) => {
+            out("${e.msg}\n")?
+            1u8
+        },
+    }
+}
+
+fn cmd_renew_mcp(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Client, token.AvisoMcp } fails { ErroProva } {
+    let base: str = str_arg(args, "--base")
+    let dir: str = str_arg(args, "--estado-dir")
+    let timeout_ms: u64 = u64_arg(args, "--timeout-ms", 300_000u64)
+    let grace_ms: u64 = u64_arg(args, "--repeat-grace-ms", 600u64)
+    let falha: bool = tem_flag(args, "--falha-salvar")
+    let pausa_antes: u64 = u64_arg(args, "--pausa-antes-ms", 0u64)
+    let pausa_depois: u64 = u64_arg(args, "--pausa-depois-ms", 0u64)
+    let _ = copiar_anterior(dir, token.NOME_MCP)
+    let nome_sessao: str = nome_sessao_arg(args)
+    let op: token.OpcoesMcp = token.OpcoesMcp { base, timeout_ms, grace_ms, client_id: Option.None, nome_sessao }
+    let res: Result<token.ResultadoRenovacao, ErroProva> = provide {
+        ArmazemArquivo(dir, falha, pausa_antes, pausa_depois)
+    } {
+        try {
+            Result.Ok(token.renew_mcp(op)?)
+        } catch {
+            token.ErroToken { tipo, detalhe } => Result.Err(ErroProva { msg: "RENEW_ERR tipo=${tipo} detalhe=${detalhe}" }),
+            token.ErroArmazenamento { motivo } => Result.Err(ErroProva { msg: "RENEW_ERR tipo=armazenamento detalhe=${motivo}" }),
+        }
+    }
+    match res {
+        .Ok(r) => {
+            out("RENEW_OK revogacao=${token.Revogacao.nome(r.revogacao)} aviso=[${r.aviso}] registro=${r.registro}\nJSON ${std.json.encode(r.registro)}\n")?
+            0u8
+        },
+        .Err(e) => {
+            out("${e.msg}\n")?
+            1u8
+        },
+    }
+}
+
+fn cmd_verify_file(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Client, http.HostLookup } fails { ErroProva } {
+    let arquivo: str = str_arg(args, "--arquivo")
+    let reg_opt: Option<token.Registro> = ler_registro(arquivo)
+    match reg_opt {
+        .None => {
+            out("VERIFY erro=arquivo_invalido\n")?
+            1u8
+        },
+        .Some(reg) => {
+            let v: token.Verificacao = token.verify(reg)
+            out("VERIFY nome=${reg.nome} resultado=${token.Verificacao.nome(v)}\n")?
+            0u8
+        },
+    }
+}
+
+fn cmd_verify_ws_file(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { ErroProva } {
+    let arquivo: str = str_arg(args, "--arquivo")
+    match ler_registro(arquivo) {
+        .None => {
+            out("VERIFY_WS erro=arquivo_invalido\n")?
+            1u8
+        },
+        .Some(reg) => {
+            let v: token.Verificacao = token.verificar_ws(reg.issuer, reg.segredo)
+            out("VERIFY_WS nome=${reg.nome} resultado=${token.Verificacao.nome(v)}\n")?
+            0u8
+        },
+    }
+}
+
+fn cmd_ler_ws_file(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { ErroProva } {
+    let arquivo: str = str_arg(args, "--arquivo")
+    match ler_registro(arquivo) {
+        .None => {
+            out("LER_WS resultado=arquivo_invalido\n")?
+            1u8
+        },
+        .Some(reg) => {
+            let ok: bool = token.ler_ws_operate(reg.issuer, reg.segredo)
+            if ok {
+                out("LER_WS resultado=ok\n")?
+                0u8
+            } else {
+                out("LER_WS resultado=falha\n")?
+                2u8
+            }
+        },
+    }
+}
+
+fn cmd_mostrar_file(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { ErroProva } {
+    let arquivo: str = str_arg(args, "--arquivo")
+    match ler_registro(arquivo) {
+        .None => {
+            out("MOSTRAR erro=arquivo_invalido\n")?
+            1u8
+        },
+        .Some(reg) => {
+            out("SHOW ${reg}\nJSON ${std.json.encode(reg)}\nSEGREDO_TAMANHO=${token.Segredo.tamanho(reg.segredo)}\n")?
+            0u8
+        },
+    }
+}
+
+fn cmd_status_limites() -> u8 needs { std.sys.Stdio } fails { ErroProva } {
+    let exp: i64 = 10_000_000_000_000i64
+    let reg: token.Registro = token.Registro.novo("mcp-read", "sintetico", "orchestration:read", exp - 1i64, exp, Option.None, "http://127.0.0.1:1")
+    let exato: token.Validade = token.status(reg, exp - token.AVISO_MS)
+    let antes: token.Validade = token.status(reg, exp - token.AVISO_MS - 1i64)
+    let depois: token.Validade = token.status(reg, exp - token.AVISO_MS + 1i64)
+    let expirado: token.Validade = token.status(reg, exp)
+    let passado: token.Validade = token.status(reg, exp + 1i64)
+    out("STATUS exato_7d=${token.Validade.nome(exato)} 1ms_antes=${token.Validade.nome(antes)} 1ms_depois=${token.Validade.nome(depois)} expirado=${token.Validade.nome(expirado)} passado=${token.Validade.nome(passado)}\n")?
+    0u8
+}
+
+fn cmd_sessions(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { ErroProva } {
+    let cfg: token.ConfigCli = cfg_cli(args)
+    let res: Result<Vec<str>, token.ErroToken> = try {
+        Result.Ok(token.sessoes_operate(cfg)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match res {
+        .Ok(ids) => {
+            out("SESSOES_ATIVAS n=${ids.len()}\n")?
+            let i: u64 = 0u64
+            while i < ids.len() {
+                out("SESSAO id=${ids[i]}\n")?
+                i += 1u64
+            }
+            0u8
+        },
+        .Err(e) => {
+            out("SESSOES_ERR tipo=${e.tipo} detalhe=${e.detalhe}\n")?
+            1u8
+        },
+    }
+}
+
+fn cmd_login_captura(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Client } fails { ErroProva } {
+    let base: str = str_arg(args, "--base")
+    let out_path: str = str_arg(args, "--out")
+    let eventos_path: str = str_arg(args, "--eventos")
+    let timeout_ms: u64 = u64_arg(args, "--timeout-ms", 300_000u64)
+    let grace_ms: u64 = u64_arg(args, "--repeat-grace-ms", 600u64)
+    let inv_dir: str = str_arg(args, "--inv-dir")
+    let nome_sessao: str = nome_sessao_arg(args)
+    let op: token.OpcoesMcp = token.OpcoesMcp { base, timeout_ms, grace_ms, client_id: Option.None, nome_sessao }
+    let _ = tentar_remover(eventos_path)
+    let res: Result<token.Registro, token.ErroToken> = provide { AvisoArquivo(eventos_path) } {
+        try {
+            Result.Ok(token.login_mcp(op)?)
+        } catch {
+            e => Result.Err(e)
+        }
+    }
+    match res {
+        .Ok(reg) => {
+            if !gravar_registro(out_path, reg) {
+                fail ErroProva { msg: "falha ao gravar token de login capturado" }
+            }
+            if inv_dir.len > 0u64 {
+                let _ = anexar_inventario(inv_dir, reg)
+            }
+            out("CAPTURA_CONCLUIDA\n")?
+            0u8
+        },
+        .Err(e) => {
+            out("CAPTURA_ERR tipo=${e.tipo}\n")?
+            if e.tipo == "timeout" { return 3u8 }
+            if e.tipo == "access_denied" { return 6u8 }
+            9u8
+        },
+    }
+}
+
+fn cmd_orfas(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ErroProva } {
+    let cfg: token.ConfigCli = cfg_cli(args)
+    let dir: str = str_arg(args, "--estado-dir")
+    let ids: Vec<str> = provide { ArmazemArquivo(dir, false, 0u64, 0u64) } {
+        token.orfas_operate(cfg)
+    }
+    out("ORFAS n=${ids.len()}\n")?
+    let i: u64 = 0u64
+    while i < ids.len() {
+        out("ORFA id=${ids[i]}\n")?
+        i += 1u64
+    }
+    0u8
+}
+
+fn cmd_revogar_orfas(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ErroProva } {
+    let cfg: token.ConfigCli = cfg_cli(args)
+    let dir: str = str_arg(args, "--estado-dir")
+    let ids: Vec<str> = provide { ArmazemArquivo(dir, false, 0u64, 0u64) } {
+        token.revogar_orfas(cfg)
+    }
+    out("REVOGAR_ORFAS n=${ids.len()}\n")?
+    let i: u64 = 0u64
+    while i < ids.len() {
+        out("REVOGADA_ORFA id=${ids[i]}\n")?
+        i += 1u64
+    }
+    0u8
+}
+
+fn cmd_orphans(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ErroProva } {
+    let cfg: token.ConfigCli = cfg_cli(args)
+    let dir: str = str_arg(args, "--estado-dir")
+    let rel: token.OrphanReport = provide { ArmazemArquivo(dir, false, 0u64, 0u64) } {
+        token.operate_orphans(cfg)
+    }
+    match rel {
+        token.OrphanReport.Listed { orphans } => {
+            out("ORPHANS status=listed count=${orphans.len()}\n")?
+            0u8
+        },
+        token.OrphanReport.ListFailed { reason } => {
+            out("ORPHANS status=list_failed reason=${reason}\n")?
+            0u8
+        },
+        token.OrphanReport.NoSavedRecord => {
+            out("ORPHANS status=no_saved_record\n")?
+            0u8
+        },
+    }
+}
+
+fn cmd_medir_lista(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { ErroProva } {
+    let cfg: token.ConfigCli = cfg_cli(args)
+    let n: u64 = u64_arg(args, "--iteracoes", 1u64)
+    let i: u64 = 0u64
+    while i < n {
+        let t0: u64 = std.sys.Clock.now()
+        let res: Result<Vec<str>, token.ErroToken> = try {
+            Result.Ok(token.sessoes_operate(cfg)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        let dt: u64 = std.sys.Clock.now()
+        let ms: u64 = if dt > t0 { (dt - t0) / 1_000_000u64 } else { 0u64 }
+        match res {
+            .Ok(ids) => out("LISTA ok=1 ms=${ms} n=${ids.len()}\n")?,
+            .Err(e) => out("LISTA ok=0 ms=${ms} tipo=${e.tipo} detalhe=${e.detalhe}\n")?,
+        }
+        i += 1u64
+    }
+    0u8
+}
+
+fn cmd_io_reason() -> u8 needs { std.sys.Stdio } fails { ErroProva } {
+    let outros: std.sys.IoKind = std.sys.IoKind.Other { code: 5i32 }
+    out("IO_REASON timedout=${token.io_failure_reason(std.sys.IoKind.TimedOut)} other=${token.io_failure_reason(outros)} brokenpipe=${token.io_failure_reason(std.sys.IoKind.BrokenPipe)} invalid=${token.io_failure_reason(std.sys.IoKind.Invalid)}\n")?
+    0u8
+}
+
+fn executar() -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.TlsRoots, http.Client, http.HostLookup, token.AvisoMcp }
+    fails { ErroProva } {
+    let args: Vec<str> = std.os.args()
+    if args.len() == 0u64 { fail ErroProva { msg: "sem subcomando" } }
+    let cmd: str = args[0].clone()
+    if cmd == "login" { return cmd_login(args)? }
+    if cmd == "login-captura" { return cmd_login_captura(args)? }
+    if cmd == "orfas" { return cmd_orfas(args)? }
+    if cmd == "orphans" { return cmd_orphans(args)? }
+    if cmd == "revogar-orfas" { return cmd_revogar_orfas(args)? }
+    if cmd == "issue-operate" { return cmd_issue_operate(args)? }
+    if cmd == "renew-operate" { return cmd_renew_operate(args)? }
+    if cmd == "renew-mcp" { return cmd_renew_mcp(args)? }
+    if cmd == "verify-file" { return cmd_verify_file(args)? }
+    if cmd == "verify-ws-file" { return cmd_verify_ws_file(args)? }
+    if cmd == "ler-ws-file" { return cmd_ler_ws_file(args)? }
+    if cmd == "mostrar-file" { return cmd_mostrar_file(args)? }
+    if cmd == "status-limites" { return cmd_status_limites()? }
+    if cmd == "io-reason" { return cmd_io_reason()? }
+    if cmd == "medir-lista" { return cmd_medir_lista(args)? }
+    if cmd == "sessions" { return cmd_sessions(args)? }
+    fail ErroProva { msg: "subcomando desconhecido" }
+}
+
+pub fn main() -> u8 {
+    let cfg: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(cfg), http.TlsNone, AvisoStdout } {
+        let res: Result<u8, ErroProva> = try {
+            Result.Ok(executar()?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match res {
+            .Ok(rc) => rc,
+            .Err(e) => {
+                let _ = std.sys.Stdio.write_out("ERRO ${e.msg}\n") ?? ()
+                1u8
+            },
+        }
+    }
+}

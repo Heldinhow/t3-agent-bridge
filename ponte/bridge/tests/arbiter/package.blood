@@ -1,0 +1,15 @@
+Package {
+    name: "arbiter_tests"
+    entry: "arbiter_prova.main"
+    ffi: Ffi { symbols: [] }
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "arbiter", source: .Path { path: "../../lib/arbiter" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "ws_t3", source: .Path { path: "../../lib/ws_t3" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "events", source: .Path { path: "../../lib/events" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "store", source: .Path { path: "../../lib/store" }, caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "cfg", source: .Path { path: "../../lib/cfg" }, caps: [.Clock, .Fs], allow_ffi: true }
+        Dep { name: "mcp", source: .Path { path: "../../lib/mcp" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

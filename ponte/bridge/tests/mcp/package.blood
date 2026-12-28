@@ -1,0 +1,8 @@
+Package {
+    name: "mcp_tests"
+    entry: "mcp_prova.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "mcp", source: .Path { path: "../../lib/mcp" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

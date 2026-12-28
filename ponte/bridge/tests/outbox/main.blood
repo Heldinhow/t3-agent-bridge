@@ -1,0 +1,920 @@
+// Programa de prova do outbox/http_out. Nao imprime segredos nem caminhos pessoais.
+namespace outbox_prova
+
+fn out_line(s: str) needs { std.sys.Stdio } {
+    let line: str = "${s}\n"
+    let _ = std.sys.Stdio.write_out(line) ?? ()
+}
+
+fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let r: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    r
+}
+
+fn clean(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c < 0x20u8 || c == 0x7fu8 { out.push_byte(63u8) } else { out.push_byte(c) }
+        i += 1u64
+    }
+    let r: Option<str> = try { Option.Some(out.into_str()?) } catch { std.Malformed { .. } => Option.None }
+    match r {
+        Option.Some(v) => v,
+        Option.None => "?".clone(),
+    }
+}
+
+fn val_arg(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i + 1u64 < n {
+        if args[i] == flag { return Option.Some(args[i + 1u64].clone()) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn str_arg(args: Vec<str>, flag: str, fallback: str) -> str {
+    match val_arg(args, flag) {
+        Option.Some(v) => v,
+        Option.None => fallback.clone(),
+    }
+}
+
+fn u64_arg(args: Vec<str>, flag: str, fallback: u64) -> u64 {
+    match val_arg(args, flag) {
+        Option.Some(v) => {
+            let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(v)?) } catch { _ => Option.None }
+            match parsed { Option.Some(n) => n, Option.None => fallback }
+        },
+        Option.None => fallback,
+    }
+}
+
+fn all_args(args: Vec<str>, flag: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        if args[i] == flag && i + 1u64 < n {
+            out.push(args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+fn error_name(e: store.StoreError) -> str {
+    match e {
+        store.StoreError.Corrupt => "corrupt",
+        store.StoreError.SchemaTooNew => "schema_too_new",
+        store.StoreError.Missing => "missing",
+        store.StoreError.AlreadyExists => "already_exists",
+        store.StoreError.InvalidInput => "invalid_input",
+        store.StoreError.Busy => "busy",
+        store.StoreError.Full => "full",
+        store.StoreError.Io => "io",
+    }
+}
+
+fn bsqlite_short(e: bsqlite.Error) -> str {
+    match e {
+        bsqlite.Error.Busy => "busy",
+        bsqlite.Error.Io => "io",
+        bsqlite.Error.Corrupt => "corrupt",
+        bsqlite.Error.Constraint => "constraint",
+        bsqlite.Error.Transaction => "transaction",
+        bsqlite.Error.Sql { .. } => "sql",
+        bsqlite.Error.Full => "full",
+        _ => "other",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// unit: funcoes puras
+// ---------------------------------------------------------------------------
+
+fn show_url(label: str, url: str) needs { std.sys.Stdio } {
+    let ok: bool = http_out.validate_url(url.clone())
+    out_line("URL ${label} ${bool_n(ok)}")
+}
+
+fn bool_n(b: bool) -> u64 { if b { 1u64 } else { 0u64 } }
+
+fn show_class_status(auth: str, status: u16) needs { std.sys.Stdio } {
+    let r: http_out.SendResult = http_out.SendResult.Status { code: status }
+    let c: outbox.Classification = outbox.classify_response(auth.clone(), r)
+    out_line("CLASS ${auth} status_${status} ${class_name(c)}")
+}
+
+fn show_class_fail(auth: str, reason: str) needs { std.sys.Stdio } {
+    let r: http_out.SendResult = http_out.SendResult.Failed { reason: reason.clone() }
+    let c: outbox.Classification = outbox.classify_response(auth.clone(), r)
+    out_line("CLASS ${auth} fail_${reason} ${class_name(c)}")
+}
+
+fn class_name(c: outbox.Classification) -> str {
+    match c {
+        outbox.Classification.Success => "success",
+        outbox.Classification.Retry => "retry",
+        outbox.Classification.Pause => "pause",
+    }
+}
+
+fn decode_candidate(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len() + 8u64)
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c == 92u8 && i + 1u64 < b.len {
+            let nx: u8 = b[i + 1u64]
+            if nx == 110u8 {
+                out.push_byte(10u8); i += 2u64
+            } else if nx == 114u8 {
+                out.push_byte(13u8); i += 2u64
+            } else if nx == 92u8 {
+                out.push_byte(92u8); i += 2u64
+            } else {
+                out.push_byte(c); i += 1u64
+            }
+        } else {
+            out.push_byte(c); i += 1u64
+        }
+    }
+    let r: Option<str> = try { Option.Some(out.into_str()?) } catch { std.Malformed { .. } => Option.None }
+    match r {
+        Option.Some(v) => v,
+        Option.None => "".clone(),
+    }
+}
+
+fn show_candidates(path: str) needs { std.sys.Stdio, std.sys.Fs } {
+    let txt: str = match read_text_opt(path.clone()) { Option.Some(v) => v, Option.None => return () }
+    let lines: Vec<str> = std.text.split(txt, "\n")
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = lines[i].trim()
+        if line.len > 0u64 {
+            let parts: Vec<str> = std.text.split(line.clone(), "|")
+            if parts.len() >= 3u64 {
+                let label: str = parts[0].trim()
+                let auth: str = parts[1].trim()
+                let raw: str = decode_candidate(parts[2].clone())
+                match outbox.validate_secret(auth.clone(), raw) {
+                    Result.Ok(m) => {
+                        let kind: str = match m {
+                            outbox.SecretMaterial.Bearer { .. } => "bearer",
+                            outbox.SecretMaterial.StandardWebhooks { .. } => "webhooks",
+                        }
+                        out_line("SECRET ${label} ok ${kind}")
+                    },
+                    Result.Err(e) => out_line("SECRET ${label} err ${outbox.secret_error_name(e)}"),
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+fn show_format_case(
+    case: str, fact_id: str, nt: events.NoticeType, title: Option<str>, kind: Option<str>, text: str,
+) needs { std.sys.Stdio } {
+    let occurred: str = "2026-12-27T12:34:56.789Z".clone()
+    let canon: str = events.payload_json(fact_id.clone(), nt, occurred.clone(), title.clone(), kind.clone(), text.clone())
+    out_line("FMT ${case} canonical ${canon}")
+    match outbox.format_payload("canonical".clone(), canon.clone()) {
+        outbox.FormatOutcome.Ok { body, event_id } => {
+            out_line("CANON_EQ ${case} ${bool_n(body == canon)}")
+            out_line("FMT_ID ${case} ${event_id}")
+        },
+        outbox.FormatOutcome.Err { reason } => out_line("CANON_ERR ${case} ${reason}"),
+    }
+    match outbox.format_payload("muse".clone(), canon.clone()) {
+        outbox.FormatOutcome.Ok { body, event_id } => out_line("FMT ${case} muse ${body}"),
+        outbox.FormatOutcome.Err { reason } => out_line("FMT_ERR ${case} muse ${reason}"),
+    }
+    match outbox.format_payload("max".clone(), canon.clone()) {
+        outbox.FormatOutcome.Ok { body, event_id } => out_line("FMT ${case} max ${body}"),
+        outbox.FormatOutcome.Err { reason } => out_line("FMT_ERR ${case} max ${reason}"),
+    }
+}
+
+fn show_formats() needs { std.sys.Stdio } {
+    let title: Option<str> = Option.Some("Relatório \"ação\"\nlinha — café".clone())
+    let text: str = "Texto com \"aspas\", barra \\ e ação\nsegunda linha"
+    show_format_case("run_completed", "fmt-run-completed", events.NoticeType.RunCompleted, title.clone(), Option.None, text.clone())
+    show_format_case("run_failed", "fmt-run-failed", events.NoticeType.RunFailed, title.clone(), Option.None, text.clone())
+    show_format_case("run_cancelled", "fmt-run-cancelled", events.NoticeType.RunCancelled, Option.None, Option.None, text.clone())
+    show_format_case("req_open_approval", "fmt-open-approval", events.NoticeType.RequestOpened, title.clone(), Option.Some("approval".clone()), text.clone())
+    show_format_case("req_open_question", "fmt-open-question", events.NoticeType.RequestOpened, title.clone(), Option.Some("question".clone()), text.clone())
+    show_format_case("req_resolved", "fmt-resolved", events.NoticeType.RequestResolved, Option.None, Option.Some("approval".clone()), text.clone())
+    show_format_case("bridge_alert", "fmt-alert", events.NoticeType.BridgeAlert, Option.None, Option.None, text.clone())
+    // payload invalido e formato desconhecido
+    match outbox.format_payload("canonical".clone(), "{nao-json".clone()) {
+        outbox.FormatOutcome.Err { reason } => out_line("FMT_BAD_JSON ${reason}"),
+        outbox.FormatOutcome.Ok { .. } => out_line("FMT_BAD_JSON ok"),
+    }
+    match outbox.format_payload("legacy".clone(), "{}".clone()) {
+        outbox.FormatOutcome.Err { reason } => out_line("FMT_BAD_FORMAT ${reason}"),
+        outbox.FormatOutcome.Ok { .. } => out_line("FMT_BAD_FORMAT ok"),
+    }
+    match outbox.format_payload("muse".clone(), "{\"id\":\"abc\",\"type\":\"desconhecido\",\"text\":\"x\",\"occurred_at\":\"x\"}".clone()) {
+        outbox.FormatOutcome.Err { reason } => out_line("FMT_BAD_MUSE_TYPE ${reason}"),
+        outbox.FormatOutcome.Ok { .. } => out_line("FMT_BAD_MUSE_TYPE ok"),
+    }
+    // request.opened canonico com ref/code do canal: max leva em tags; muse nao vaza.
+    let title_req: Option<str> = Option.Some("Título".clone())
+    let text_req: str = "Aprovação pedida"
+    let req_json: str = events.request_payload_json("fmt-open-ref", "2026-12-27T12:34:56.789Z".clone(), title_req, "approval".clone(), text_req, "r_1234abcd".clone(), "ABCD2345".clone(), "2026-12-28T12:34:56.789Z".clone())
+    match outbox.format_payload("canonical".clone(), req_json.clone()) {
+        outbox.FormatOutcome.Ok { body, .. } => out_line("FMT_REQ canonical ${body}"),
+        outbox.FormatOutcome.Err { reason } => out_line("FMT_REQ_ERR canonical ${reason}"),
+    }
+    match outbox.format_payload("muse".clone(), req_json.clone()) {
+        outbox.FormatOutcome.Ok { body, .. } => out_line("FMT_REQ muse ${body}"),
+        outbox.FormatOutcome.Err { reason } => out_line("FMT_REQ_ERR muse ${reason}"),
+    }
+    match outbox.format_payload("max".clone(), req_json.clone()) {
+        outbox.FormatOutcome.Ok { body, .. } => out_line("FMT_REQ max ${body}"),
+        outbox.FormatOutcome.Err { reason } => out_line("FMT_REQ_ERR max ${reason}"),
+    }
+}
+
+fn cmd_unit(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    // URLs
+    show_url("https_ok", "https://example.invalid/hook")
+    show_url("https_port_query", "https://example.invalid:8443/v1/hook?x=1")
+    show_url("http_loopback", "http://127.0.0.1:8080/hook")
+    show_url("http_loopback_sem_porta", "http://127.0.0.1")
+    show_url("http_ipv6", "http://[::1]:9090/hook")
+    show_url("http_remoto", "http://example.invalid/hook")
+    show_url("https_userinfo", "https://user@example.invalid/hook")
+    show_url("http_userinfo", "http://user:pass@127.0.0.1:8080/hook")
+    show_url("fragmento", "https://example.invalid/hook#frag")
+    show_url("crlf", "https://example.invalid/hook\r\nX: y")
+    show_url("sem_host", "https:///hook")
+    show_url("porta_zero", "https://example.invalid:0/hook")
+    show_url("porta_alta", "https://example.invalid:65536/hook")
+    show_url("host_mentira", "http://127.0.0.1.evil/hook")
+    show_url("ftp", "ftp://example.invalid/hook")
+    show_url("vazia", "")
+    show_url("espaco", "https://example.invalid/ho ok")
+    show_url("localhost_http", "http://localhost:8080/hook")
+    // curl config: CR/LF/NUL recusados; escape aceito
+    let h_crlf: Vec<http_out.Header> = Vec.new()
+    h_crlf.push(http_out.Header { name: "X-Test".clone(), value: "a\r\nb".clone() })
+    match http_out.curl_config_text(h_crlf) {
+        Option.Some(_) => out_line("CURLCFG_CRLF 0"),
+        Option.None => out_line("CURLCFG_CRLF 1"),
+    }
+    let h_lf: Vec<http_out.Header> = Vec.new()
+    h_lf.push(http_out.Header { name: "X-Test".clone(), value: "a\nb".clone() })
+    match http_out.curl_config_text(h_lf) {
+        Option.Some(_) => out_line("CURLCFG_LF 0"),
+        Option.None => out_line("CURLCFG_LF 1"),
+    }
+    let h_nul: Vec<http_out.Header> = Vec.new()
+    let nul_val: str = "a"
+    nul_val.push_byte(0u8)
+    nul_val.push("b")
+    h_nul.push(http_out.Header { name: "X-Test".clone(), value: nul_val })
+    match http_out.curl_config_text(h_nul) {
+        Option.Some(_) => out_line("CURLCFG_NUL 0"),
+        Option.None => out_line("CURLCFG_NUL 1"),
+    }
+    let h_ok: Vec<http_out.Header> = Vec.new()
+    h_ok.push(http_out.Header { name: "X-Test".clone(), value: "a\"b\\c".clone() })
+    match http_out.curl_config_text(h_ok) {
+        Option.Some(t) => {
+            let has_ct: bool = std.text.contains(t.clone(), "Content-Type: application/json")
+            let has_esc: bool = std.text.contains(t.clone(), "a\\\"b\\\\c")
+            out_line("CURLCFG_ESCAPE ${bool_n(has_ct && has_esc)}")
+        },
+        Option.None => out_line("CURLCFG_ESCAPE 0"),
+    }
+    // segredos
+    if args.len() > 0u64 { show_candidates(args[0].clone()) }
+    // backoff
+    let b1: [u64; 8] = [1_000u64, 2_000u64, 4_000u64, 8_000u64, 16_000u64, 32_000u64, 60_000u64, 60_000u64]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let d: u64 = outbox.backoff_delay_ms(i.to_i64(), 1_000u64, 60_000u64)
+        out_line("BACKOFF base1000_max60000 a=${i} d=${d} ok=${bool_n(d == b1[i])}")
+        i += 1u64
+    }
+    let b2: [u64; 5] = [100u64, 200u64, 400u64, 400u64, 400u64]
+    let j: u64 = 0u64
+    while j < 5u64 {
+        let d: u64 = outbox.backoff_delay_ms(j.to_i64(), 100u64, 400u64)
+        out_line("BACKOFF base100_max400 a=${j} d=${d} ok=${bool_n(d == b2[j])}")
+        j += 1u64
+    }
+    // classificacao
+    let codes: [u16; 15] = [200u16, 201u16, 202u16, 204u16, 301u16, 302u16, 400u16, 401u16, 403u16, 404u16, 408u16, 422u16, 429u16, 500u16, 503u16]
+    let ci: u64 = 0u64
+    while ci < 15u64 {
+        show_class_status("bearer".clone(), codes[ci])
+        show_class_status("standard-webhooks".clone(), codes[ci])
+        ci += 1u64
+    }
+    show_class_fail("bearer".clone(), "timeout".clone())
+    show_class_fail("bearer".clone(), "spawn".clone())
+    show_class_fail("bearer".clone(), "no_status".clone())
+    show_class_fail("standard-webhooks".clone(), "curl_exit_7".clone())
+    show_class_fail("bearer".clone(), "bad_url".clone())
+    show_class_fail("bearer".clone(), "body_too_large".clone())
+    show_class_fail("bearer".clone(), "temp_error".clone())
+    show_formats()
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// pastas, segredos, banco
+// ---------------------------------------------------------------------------
+
+fn cmd_prepare_dir(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, cfg.secure_fs.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let p: str = if args.len() > 0u64 { args[0].clone() } else { "".clone() }
+    let r: Result<str, cfg.secure_fs.SecureError> = try { Result.Ok(cfg.secure_fs.prepare_root(p)?) } catch { e => Result.Err(e) }
+    match r {
+        Result.Ok(v) => { out_line("OK:${v}"); 0u8 },
+        Result.Err(e) => { out_line("REFUSED code=${e.code} msg=${e.message()}"); 1u8 },
+    }
+}
+
+fn cmd_write_secret(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    if args.len() < 3u64 { out_line("ERROR uso=write-secret root rel src"); return 2u8 }
+    let root: str = args[0].clone()
+    let rel: str = args[1].clone()
+    let src: str = args[2].clone()
+    let txt: str = match read_text_opt(src) { Option.Some(v) => v, Option.None => { out_line("REFUSED code=src"); return 1u8 } }
+    let r: Result<(), cfg.secure_fs.SecureError> = try { cfg.secure_fs.write_secret(root, rel, txt)?; Result<(), cfg.secure_fs.SecureError>.Ok(()) } catch { e => Result.Err(e) }
+    match r {
+        Result.Ok(_) => { out_line("OK"); 0u8 },
+        Result.Err(e) => { out_line("REFUSED code=${e.code} msg=${e.message()}"); 1u8 },
+    }
+}
+
+fn open_store_new_or_existing(path: str) -> Result<store.Store, store.StoreError>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    let exists: bool = std.sys.Fs.exists(path.clone()) ?? false
+    if exists {
+        let r: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(path)?) } catch { e => Result.Err(e) }
+        r
+    } else {
+        let r: Result<store.Store, store.StoreError> = try { Result.Ok(store.create_store(path)?) } catch { e => Result.Err(e) }
+        r
+    }
+}
+
+fn cmd_init(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    if args.len() < 2u64 { out_line("ERROR uso=init db channels_csv"); return 2u8 }
+    let db: str = args[0].clone()
+    let csv: str = args[1].clone()
+    let sr: Result<store.Store, store.StoreError> = open_store_new_or_existing(db)
+    let st: store.Store = match sr { Result.Ok(v) => v, Result.Err(e) => { out_line("INIT ok=0 error=${error_name(e)}"); return 1u8 } }
+    let ids: Vec<str> = Vec.new()
+    if csv.len > 0u64 {
+        for part in std.text.split(csv, ",") {
+            let x: str = part.trim()
+            if x.len > 0u64 { ids.push(x) }
+        }
+    }
+    let sc: Result<store.SyncChannelsResult, store.StoreError> = try { Result<store.SyncChannelsResult, store.StoreError>.Ok(store.sync_channels(mut st, ids)?) } catch { e => Result.Err(e) }
+    store.close_store(move st)
+    match sc {
+        Result.Ok(v) => { out_line("INIT ok=1 novos=${v.novos} ativados=${v.ativados} desativados=${v.desativados}"); 0u8 },
+        Result.Err(e) => { out_line("INIT ok=0 error=${error_name(e)}"); 1u8 },
+    }
+}
+
+fn cmd_sync_config(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    if args.len() < 2u64 { out_line("ERROR uso=sync-config root db"); return 2u8 }
+    let root: str = args[0].clone()
+    let db: str = args[1].clone()
+    let cr: Result<cfg.config.Config, cfg.config.ConfigError> = try { Result.Ok(cfg.config.load_config(root.clone())?) } catch { e => Result.Err(e) }
+    let config: cfg.config.Config = match cr { Result.Ok(v) => v, Result.Err(e) => { out_line("SYNC error=config ${e.message()}"); return 1u8 } }
+    let chans: Vec<outbox.ChannelSend> = outbox.config_channels(config, root.clone())
+    let ids: Vec<str> = Vec.new()
+    let csv: str = ""
+    let i: u64 = 0u64
+    while i < chans.len() {
+        let ch: outbox.ChannelSend = chans.get(i) ?? outbox.ChannelSend { id: "".clone(), url: "".clone(), auth: "".clone(), format: "".clone(), root: "".clone() }
+        ids.push(ch.id.clone())
+        if i > 0u64 { csv.push(",") }
+        csv.push(ch.id.clone())
+        i += 1u64
+    }
+    let sr: Result<store.Store, store.StoreError> = open_store_new_or_existing(db)
+    let st: store.Store = match sr { Result.Ok(v) => v, Result.Err(e) => { out_line("SYNC error=${error_name(e)}"); return 1u8 } }
+    let sc: Result<store.SyncChannelsResult, store.StoreError> = try { Result<store.SyncChannelsResult, store.StoreError>.Ok(store.sync_channels(mut st, ids)?) } catch { e => Result.Err(e) }
+    store.close_store(move st)
+    match sc {
+        Result.Ok(_) => { out_line("SYNC count=${chans.len()} ids=${csv}"); 0u8 },
+        Result.Err(e) => { out_line("SYNC error=${error_name(e)}"); 1u8 },
+    }
+}
+
+fn tag_to_type(tag: str) -> Option<events.NoticeType> {
+    if tag == "run.completed" { return Option.Some(events.NoticeType.RunCompleted) }
+    if tag == "run.failed" { return Option.Some(events.NoticeType.RunFailed) }
+    if tag == "run.cancelled" { return Option.Some(events.NoticeType.RunCancelled) }
+    if tag == "request.opened" { return Option.Some(events.NoticeType.RequestOpened) }
+    if tag == "request.resolved" { return Option.Some(events.NoticeType.RequestResolved) }
+    if tag == "bridge.alert" { return Option.Some(events.NoticeType.BridgeAlert) }
+    Option.None
+}
+
+fn split_line(s: str, parts: u64) -> Vec<str> {
+    // divide por '|' preservando os campos e o ultimo com o resto
+    let out: Vec<str> = Vec.new()
+    let b: [u8] = s
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= b.len {
+        if (i == b.len || b[i] == 124u8) && out.len() + 1u64 < parts {
+            out.push(slice_str(s, start, i))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(slice_str(s, start, s.len))
+    out
+}
+
+fn slice_str(s: str, from: u64, to: u64) -> str {
+    if from >= to || to > s.len { return "".clone() }
+    let b: [u8] = s
+    std.text.from_utf8_slice(b[from..to]) ?? "".clone()
+}
+
+fn cmd_seed(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    if args.len() < 2u64 { out_line("ERROR uso=seed db specfile"); return 2u8 }
+    let db: str = args[0].clone()
+    let spec: str = args[1].clone()
+    let txt: str = match read_text_opt(spec) { Option.Some(v) => v, Option.None => { out_line("SEED error=read"); return 1u8 } }
+    let sr: Result<store.Store, store.StoreError> = open_store_new_or_existing(db)
+    let st: store.Store = match sr { Result.Ok(v) => v, Result.Err(e) => { out_line("SEED error=${error_name(e)}"); return 1u8 } }
+    let lines: Vec<str> = std.text.split(txt, "\n")
+    let n: u64 = 0u64
+    let failures: u64 = 0u64
+    let occurred: str = "2026-12-27T12:34:56.789Z".clone()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = lines[i].trim()
+        if line.len > 0u64 {
+            let parts: Vec<str> = split_line(line.clone(), 6u64)
+            if parts.len() == 6u64 {
+                let fact_id: str = parts[0].trim()
+                let tag: str = parts[1].trim()
+                let title_s: str = parts[2].trim()
+                let kind_s: str = parts[3].trim()
+                let text: str = parts[4].clone()
+                let chans_s: str = parts[5].trim()
+                let nt_opt: Option<events.NoticeType> = tag_to_type(tag.clone())
+                match nt_opt {
+                    Option.Some(nt) => {
+                        let title_opt: Option<str> = if title_s.len > 0u64 { Option.Some(title_s.clone()) } else { Option.None }
+                        let kind_opt: Option<str> = if kind_s.len > 0u64 { Option.Some(kind_s.clone()) } else { Option.None }
+                        let canon: str = events.payload_json(fact_id.clone(), nt, occurred.clone(), title_opt, kind_opt, text)
+                        let payloads: Vec<store.ChannelPayload> = Vec.new()
+                        if chans_s.len > 0u64 {
+                            for part in std.text.split(chans_s.clone(), ",") {
+                                let c: str = part.trim()
+                                if c.len > 0u64 {
+                                    payloads.push(store.ChannelPayload { canal: c.clone(), payload: canon.clone() })
+                                }
+                            }
+                        }
+                        let rec: Result<store.RecordResult, store.StoreError> = try {
+                            Result<store.RecordResult, store.StoreError>.Ok(store.record_event(mut st, fact_id.clone(), tag.clone(), payloads, Option.None, Option.None, wall_ms())?)
+                        } catch { e => Result.Err(e) }
+                        match rec {
+                            Result.Ok(_) => { out_line("PAYLOAD ${fact_id} ${canon}"); n += 1u64 },
+                            Result.Err(e) => { out_line("SEED_ERR fact=${fact_id} error=${error_name(e)}"); failures += 1u64 },
+                        }
+                    },
+                    Option.None => { out_line("SEED_ERR fact=${fact_id} error=type"); failures += 1u64 },
+                }
+            }
+        }
+        i += 1u64
+    }
+    store.close_store(move st)
+    out_line("SEEDED n=${n} failures=${failures}")
+    if failures == 0u64 { 0u8 } else { 1u8 }
+}
+
+fn cfg_level(s: str) -> events.Level {
+    if s == "all" { events.Level.All }
+    else if s == "requests" { events.Level.Requests }
+    else { events.Level.Important }
+}
+
+fn seed_one_level_event(
+    mut st: store.Store, config: cfg.config.Config, fact_id: str, tag: str, nt: events.NoticeType,
+    title: Option<str>, kind: Option<str>, text: str,
+) -> (u64, str) needs { std.sys.Fs, std.sys.Clock } fails { store.StoreError } {
+    let canon: str = events.payload_json(fact_id.clone(), nt, "2026-12-27T12:34:56.789Z".clone(), title, kind, text)
+    let payloads: Vec<store.ChannelPayload> = Vec.new()
+    let csv: str = ""
+    let i: u64 = 0u64
+    while i < config.channels.len() {
+        let ch: cfg.config.Channel = config.channels.get(i) ?? cfg.config.Channel {
+            id: "".clone(), enabled: false, level: "important".clone(), authenticator: true,
+            output: Option.None, input: Option.None,
+        }
+        if ch.enabled {
+            match ch.output {
+                Option.Some(_) => {
+                    if events.allowed(cfg_level(ch.level.clone()), nt) {
+                        payloads.push(store.ChannelPayload { canal: ch.id.clone(), payload: canon.clone() })
+                        if csv.len > 0u64 { csv.push(",") }
+                        csv.push(ch.id.clone())
+                    }
+                },
+                Option.None => (),
+            }
+        }
+        i += 1u64
+    }
+    let rows: u64 = payloads.len()
+    let _ = store.record_event(mut st, fact_id.clone(), tag.clone(), payloads, Option.None, Option.None, wall_ms())?
+    (rows, csv)
+}
+
+fn cmd_seed_levels(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, store.UmaskSys, std.os.Libc, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    if args.len() < 2u64 { out_line("ERROR uso=seed-levels root db"); return 2u8 }
+    let root: str = args[0].clone()
+    let db: str = args[1].clone()
+    let cr: Result<cfg.config.Config, cfg.config.ConfigError> = try { Result.Ok(cfg.config.load_config(root.clone())?) } catch { e => Result.Err(e) }
+    let config: cfg.config.Config = match cr { Result.Ok(v) => v, Result.Err(e) => { out_line("SEED_LEVELS error=config ${e.message()}"); return 1u8 } }
+    let sr: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(db.clone())?) } catch { e => Result.Err(e) }
+    let st: store.Store = match sr { Result.Ok(v) => v, Result.Err(e) => { out_line("SEED_LEVELS error=${error_name(e)}"); return 1u8 } }
+    let total_rows: u64 = 0u64
+    let t1: Option<str> = Option.Some("Título de teste".clone())
+    let r1: Result<(u64, str), store.StoreError> = try {
+        Result.Ok(seed_one_level_event(mut st, config.clone(), "lvl-run-completed".clone(), "run.completed".clone(), events.NoticeType.RunCompleted, t1.clone(), Option.None, "Execução concluída".clone())?)
+    } catch { e => Result.Err(e) }
+    match r1 { Result.Ok(v) => { total_rows += v.0; out_line("LEVEL fact=lvl-run-completed type=run.completed channels=${v.1}") }, Result.Err(e) => { out_line("SEED_LEVELS error=${error_name(e)}"); store.close_store(move st); return 1u8 } }
+    let r2: Result<(u64, str), store.StoreError> = try {
+        Result.Ok(seed_one_level_event(mut st, config.clone(), "lvl-run-failed".clone(), "run.failed".clone(), events.NoticeType.RunFailed, t1.clone(), Option.None, "Execução falhou".clone())?)
+    } catch { e => Result.Err(e) }
+    match r2 { Result.Ok(v) => { total_rows += v.0; out_line("LEVEL fact=lvl-run-failed type=run.failed channels=${v.1}") }, Result.Err(e) => { out_line("SEED_LEVELS error=${error_name(e)}"); store.close_store(move st); return 1u8 } }
+    let r3: Result<(u64, str), store.StoreError> = try {
+        Result.Ok(seed_one_level_event(mut st, config.clone(), "lvl-run-cancelled".clone(), "run.cancelled".clone(), events.NoticeType.RunCancelled, Option.None, Option.None, "Execução cancelada".clone())?)
+    } catch { e => Result.Err(e) }
+    match r3 { Result.Ok(v) => { total_rows += v.0; out_line("LEVEL fact=lvl-run-cancelled type=run.cancelled channels=${v.1}") }, Result.Err(e) => { out_line("SEED_LEVELS error=${error_name(e)}"); store.close_store(move st); return 1u8 } }
+    let r4: Result<(u64, str), store.StoreError> = try {
+        Result.Ok(seed_one_level_event(mut st, config.clone(), "lvl-request-opened".clone(), "request.opened".clone(), events.NoticeType.RequestOpened, t1.clone(), Option.Some("question".clone()), "Pergunta aberta".clone())?)
+    } catch { e => Result.Err(e) }
+    match r4 { Result.Ok(v) => { total_rows += v.0; out_line("LEVEL fact=lvl-request-opened type=request.opened channels=${v.1}") }, Result.Err(e) => { out_line("SEED_LEVELS error=${error_name(e)}"); store.close_store(move st); return 1u8 } }
+    let r5: Result<(u64, str), store.StoreError> = try {
+        Result.Ok(seed_one_level_event(mut st, config.clone(), "lvl-request-resolved".clone(), "request.resolved".clone(), events.NoticeType.RequestResolved, t1.clone(), Option.Some("approval".clone()), "Pedido resolvido".clone())?)
+    } catch { e => Result.Err(e) }
+    match r5 { Result.Ok(v) => { total_rows += v.0; out_line("LEVEL fact=lvl-request-resolved type=request.resolved channels=${v.1}") }, Result.Err(e) => { out_line("SEED_LEVELS error=${error_name(e)}"); store.close_store(move st); return 1u8 } }
+    let r6: Result<(u64, str), store.StoreError> = try {
+        Result.Ok(seed_one_level_event(mut st, config.clone(), "lvl-bridge-alert".clone(), "bridge.alert".clone(), events.NoticeType.BridgeAlert, Option.None, Option.None, "Alerta crítico da ponte".clone())?)
+    } catch { e => Result.Err(e) }
+    match r6 { Result.Ok(v) => { total_rows += v.0; out_line("LEVEL fact=lvl-bridge-alert type=bridge.alert channels=${v.1}") }, Result.Err(e) => { out_line("SEED_LEVELS error=${error_name(e)}"); store.close_store(move st); return 1u8 } }
+    store.close_store(move st)
+    out_line("LEVELS_SEEDED facts=6 rows=${total_rows}")
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// inspecao do banco em teste (bsqlite direto, chave zero; so depois do outbox parado)
+// ---------------------------------------------------------------------------
+
+fn open_rw_wait(path: str) -> Option<bsqlite.Database> needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([0u8; 16])
+    let tent: u64 = 0u64
+    while tent < 300u64 {
+        let r: Result<bsqlite.Database, bsqlite.Error> = try { Result<bsqlite.Database, bsqlite.Error>.Ok(bsqlite.Database.open_rw_with_key(path.clone(), key.clone())?) } catch { e => Result.Err(e) }
+        match r {
+            Result.Ok(d) => return Option.Some(move d),
+            Result.Err(e) => {
+                if e is bsqlite.Error.Busy {
+                    tent += 1u64
+                    std.time.sleep(std.time.millis(10i64))
+                } else {
+                    out_line("DB_OPEN_ERR kind=${bsqlite_short(e)}")
+                    return Option.None
+                }
+            },
+        }
+    }
+    Option.None
+}
+
+fn cell_i64(rs: bsqlite.RowSet, r: u64, c: u64) -> i64 {
+    match rs.cell(r, c) {
+        Option.Some(v) => v.as_i64() ?? 0i64,
+        Option.None => 0i64,
+    }
+}
+
+fn cell_str(rs: bsqlite.RowSet, r: u64, c: u64) -> str {
+    match rs.cell(r, c) {
+        Option.Some(v) => v.as_str() ?? "",
+        Option.None => "",
+    }
+}
+
+fn cmd_db_summary(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if args.len() < 2u64 { out_line("ERROR uso=db-summary db channel"); return 2u8 }
+    let dbp: str = args[0].clone()
+    let ch: str = args[1].clone()
+    let db_opt: Option<bsqlite.Database> = open_rw_wait(dbp)
+    let db: bsqlite.Database = match db_opt { Option.Some(d) => d, Option.None => return 1u8 }
+    defer bsqlite.Database.close(move db)
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(ch.clone())]
+    let qc: Result<bsqlite.RowSet, bsqlite.Error> = try { Result.Ok(db.query_params("SELECT ativo, pausado FROM channels WHERE canal=?", p.view_of())?) } catch { e => Result.Err(e) }
+    let ativo: i64 = 0i64
+    let pausado: i64 = 0i64
+    match qc {
+        Result.Ok(q) => {
+            if q.len() > 0u64 { ativo = cell_i64(q, 0u64, 0u64); pausado = cell_i64(q, 0u64, 1u64) }
+        },
+        Result.Err(e) => { out_line("DB_ERR kind=${bsqlite_short(e)}"); return 1u8 },
+    }
+    let qp: Result<bsqlite.RowSet, bsqlite.Error> = try { Result.Ok(db.query_params("SELECT count(*) FROM outbox WHERE canal=? AND estado='pendente'", p.view_of())?) } catch { e => Result.Err(e) }
+    let qd: Result<bsqlite.RowSet, bsqlite.Error> = try { Result.Ok(db.query_params("SELECT count(*) FROM outbox WHERE canal=? AND estado='entregue'", p.view_of())?) } catch { e => Result.Err(e) }
+    let pend: i64 = match qp { Result.Ok(q) => if q.len() > 0u64 { cell_i64(q, 0u64, 0u64) } else { 0i64 }, Result.Err(_) => 0i64 }
+    let entreg: i64 = match qd { Result.Ok(q) => if q.len() > 0u64 { cell_i64(q, 0u64, 0u64) } else { 0i64 }, Result.Err(_) => 0i64 }
+    let qh: Result<bsqlite.RowSet, bsqlite.Error> = try { Result.Ok(db.query_params("SELECT fato_id, tentativas, proxima_tentativa FROM outbox WHERE canal=? AND estado='pendente' ORDER BY id LIMIT 1", p.view_of())?) } catch { e => Result.Err(e) }
+    let head_fact: str = "".clone()
+    let head_att: i64 = 0i64
+    let head_due: i64 = 0i64
+    match qh {
+        Result.Ok(q) => {
+            if q.len() > 0u64 {
+                head_fact = cell_str(q, 0u64, 0u64)
+                head_att = cell_i64(q, 0u64, 1u64)
+                head_due = cell_i64(q, 0u64, 2u64)
+            }
+        },
+        Result.Err(_) => (),
+    }
+    let now: i64 = wall_ms()
+    let diff: i64 = head_due - now
+    out_line("DB channel=${ch} ativo=${ativo} pausado=${pausado} pendentes=${pend} entregues=${entreg} head_fact=${head_fact} head_attempts=${head_att} head_due_ms=${head_due} now_ms=${now} head_in_ms=${diff}")
+    0u8
+}
+
+fn cmd_advance_due(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if args.len() < 2u64 { out_line("ERROR uso=advance-due db channel"); return 2u8 }
+    let dbp: str = args[0].clone()
+    let ch: str = args[1].clone()
+    let db_opt: Option<bsqlite.Database> = open_rw_wait(dbp)
+    let db: bsqlite.Database = match db_opt { Option.Some(d) => d, Option.None => return 1u8 }
+    defer bsqlite.Database.close(move db)
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(ch.clone())]
+    let er: Result<i64, bsqlite.Error> = try { Result.Ok(db.exec_params("UPDATE outbox SET proxima_tentativa=0 WHERE canal=? AND estado='pendente'", p.view_of())?) } catch { e => Result.Err(e) }
+    match er {
+        Result.Ok(rows) => { out_line("ADVANCED channel=${ch} rows=${rows}"); 0u8 },
+        Result.Err(e) => { out_line("ADVANCE_ERR kind=${bsqlite_short(e)}"); 1u8 },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// http-send
+// ---------------------------------------------------------------------------
+
+fn parse_header_line(s: str) -> Option<http_out.Header> {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] == 58u8 {
+            return Option.Some(http_out.Header {
+                name: slice_str(s, 0u64, i).trim(),
+                value: slice_str(s, i + 1u64, b.len).trim(),
+            })
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn cmd_http_send(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.ProcSys, std.sys.Env,
+    std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+} {
+    let url: str = str_arg(args.clone(), "--url", "")
+    let mut_body: str = str_arg(args.clone(), "--body", "")
+    let body_file: str = str_arg(args.clone(), "--body-file", "")
+    let body_text: str = mut_body.clone()
+    if body_file.len > 0u64 {
+        match read_text_opt(body_file.clone()) { Option.Some(v) => body_text = v, Option.None => () }
+    }
+    let headers: Vec<http_out.Header> = Vec.new()
+    for hline in all_args(args.clone(), "--header") {
+        match parse_header_line(hline.clone()) {
+            Option.Some(h) => headers.push(h),
+            Option.None => (),
+        }
+    }
+    let max_body: u64 = u64_arg(args.clone(), "--max-body", 1_048_576u64)
+    let connect_s: u64 = u64_arg(args.clone(), "--connect-timeout", 10u64)
+    let max_s: u64 = u64_arg(args.clone(), "--max-time", 30u64)
+    let curl_path: str = str_arg(args.clone(), "--curl-path", "")
+    let tmp_base: str = str_arg(args.clone(), "--tmp-base", "")
+    let base_res: Result<str, str> = http_out.prepare_private_base(tmp_base.clone())
+    let base: str = match base_res {
+        Result.Ok(v) => v,
+        Result.Err(reason) => { out_line("SEND error=${reason}"); return 1u8 }
+    }
+    let opts: http_out.Options = http_out.Options {
+        curl_path: curl_path,
+        tmp_base: base.clone(),
+        connect_timeout_s: connect_s,
+        max_time_s: max_s,
+        max_body: max_body,
+    }
+    let req: http_out.Request = http_out.Request { url: url, body: body_text, headers: headers }
+    let t0: u64 = std.sys.Clock.now()
+    let res: http_out.SendResult = http_out.send(req, opts)
+    let ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+    let _ = std.sys.Fs.remove_tree(base) ?? ()
+    match res {
+        http_out.SendResult.Status { code } => { out_line("SEND status=${code} ms=${ms}"); 0u8 },
+        http_out.SendResult.Failed { reason } => { out_line("SEND error=${reason} ms=${ms}"); 0u8 },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// run: outbox completo dirigido pela config
+// ---------------------------------------------------------------------------
+
+fn watch_stop(duration_ms: u64, stop_file: str, start_ns: u64, move src: std.tasks.CancelSource)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    defer std.tasks.CancelSource.close(move src)
+    let dur_ns: u64 = std.u64.saturating_mul(duration_ms, 1_000_000u64)
+    let done: bool = false
+    while !done {
+        if duration_ms > 0u64 {
+            let now: u64 = std.sys.Clock.now()
+            if now >= start_ns && now - start_ns >= dur_ns { done = true }
+        }
+        if !done && stop_file.len > 0u64 {
+            if std.sys.Fs.exists(stop_file.clone()) ?? false { done = true }
+        }
+        if !done {
+            let sr: Result<(), std.tasks.Cancelled> = try {
+                std.tasks.sleep(std.time.millis(10i64))?;
+                Result<(), std.tasks.Cancelled>.Ok(())
+            } catch {
+                e => Result<(), std.tasks.Cancelled>.Err(e),
+            }
+            match sr { Result.Ok(_) => (), Result.Err(_) => done = true }
+        }
+    }
+    out_line("STOP_REQUEST ms=${wall_ms()}")
+    std.tasks.CancelSource.cancel(src)
+}
+
+fn cmd_run(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.ProcSys, std.sys.Env,
+    std.os.Libc, store.UmaskSys, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks
+} {
+    let root: str = str_arg(args.clone(), "--root", "")
+    let db: str = str_arg(args.clone(), "--db", "")
+    let stop_file: str = str_arg(args.clone(), "--stop-file", "")
+    let duration_ms: u64 = u64_arg(args.clone(), "--duration-ms", 0u64)
+    if root.len == 0u64 || db.len == 0u64 { out_line("ERROR uso=run --root R --db D"); return 2u8 }
+    let cr: Result<cfg.config.Config, cfg.config.ConfigError> = try { Result.Ok(cfg.config.load_config(root.clone())?) } catch { e => Result.Err(e) }
+    let config: cfg.config.Config = match cr { Result.Ok(v) => v, Result.Err(e) => { out_line("RUN_CONFIG_ERR ${e.message()}"); return 1u8 } }
+    let channels: Vec<outbox.ChannelSend> = outbox.config_channels(config.clone(), root.clone())
+    let defaults: outbox.OutboxOptions = outbox.options_for_config(config)
+    let opts: outbox.OutboxOptions = outbox.OutboxOptions {
+        poll_ms: u64_arg(args.clone(), "--poll-ms", defaults.poll_ms),
+        backoff_base_ms: u64_arg(args.clone(), "--backoff-base-ms", defaults.backoff_base_ms),
+        backoff_max_ms: u64_arg(args.clone(), "--backoff-max-ms", defaults.backoff_max_ms),
+        max_body: u64_arg(args.clone(), "--max-body", defaults.max_body),
+        connect_timeout_s: u64_arg(args.clone(), "--connect-timeout", defaults.connect_timeout_s),
+        max_time_s: u64_arg(args.clone(), "--max-time", defaults.max_time_s),
+        curl_path: str_arg(args.clone(), "--curl-path", ""),
+        tmp_base: str_arg(args.clone(), "--tmp-base", ""),
+    }
+    let sr: Result<store.Store, store.StoreError> = try { Result.Ok(store.open_store(db.clone())?) } catch { e => Result.Err(e) }
+    let st0: store.Store = match sr { Result.Ok(v) => v, Result.Err(e) => { out_line("RUN_OPEN_ERROR error=${error_name(e)}"); return 1u8 } }
+    let ids: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < channels.len() {
+        let ch: outbox.ChannelSend = channels.get(i) ?? outbox.ChannelSend { id: "".clone(), url: "".clone(), auth: "".clone(), format: "".clone(), root: "".clone() }
+        ids.push(ch.id.clone())
+        i += 1u64
+    }
+    let syncr: Result<store.SyncChannelsResult, store.StoreError> = try { Result<store.SyncChannelsResult, store.StoreError>.Ok(store.sync_channels(mut st0, ids)?) } catch { e => Result.Err(e) }
+    match syncr {
+        Result.Ok(_) => (),
+        Result.Err(e) => { store.close_store(move st0); out_line("RUN_SYNC_ERR error=${error_name(e)}"); return 1u8 },
+    }
+    let shared: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st0)
+    let basic: bool = str_arg(args.clone(), "--basic", "") == "1"
+    let stats: std.sync.Shared<std.sync.Mutex<outbox.OutboxStats>> = std.sync.Shared.new_mutex<outbox.OutboxStats>(outbox.new_stats(channels.clone()))
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let start_ns: u64 = std.sys.Clock.now()
+    out_line("RUN_START ms=${wall_ms()} channels=${channels.len()}")
+    scope {
+        let timer: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let ts: std.tasks.CancelSource = src.share()
+            watch_stop(duration_ms, stop_file.clone(), start_ns, move ts)
+        }
+        let tok: std.tasks.CancelToken = src.token()
+        if basic {
+            outbox.run_outbox(move shared, channels, opts, tok)
+        } else {
+            let stats_run: std.sync.Shared<std.sync.Mutex<outbox.OutboxStats>> = stats.share()
+            outbox.run_outbox_stats(move shared, channels, opts, tok, move stats_run)
+        }
+        let _ = std.tasks.Task.join_ok(move timer)
+    }
+    let _ = std.tasks.CancelSource.close(move src)
+    let stat_lines: Vec<str> = std.sync.Shared.with_mutex<outbox.OutboxStats, Vec<str>>(stats, |mut s: outbox.OutboxStats| -> Vec<str> {
+        let lines: Vec<str> = Vec.new()
+        let k: u64 = 0u64
+        while k < s.channels.len() {
+            let c: outbox.ChannelStats = s.channels[k].clone()
+            let p: u64 = if c.paused { 1u64 } else { 0u64 }
+            lines.push("STATS id=${c.id} delivered=${c.delivered} failed=${c.failed} paused=${p} reason=${clean(c.last_reason.clone())}")
+            k += 1u64
+        }
+        lines
+    })
+    let l: u64 = 0u64
+    while l < stat_lines.len() {
+        out_line(stat_lines[l].clone())
+        l += 1u64
+    }
+    std.sync.Shared.release_mutex<outbox.OutboxStats>(move stats)
+    out_line("STOPPED ms=${wall_ms()}")
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// dispatch
+// ---------------------------------------------------------------------------
+
+fn dispatch(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.ProcSys, std.sys.Env,
+    std.os.Libc, store.UmaskSys, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe, std.tasks.Tasks
+} {
+    if args.len() == 0u64 { out_line("ERROR usage=no_command"); return 2u8 }
+    let cmd: str = args[0].clone()
+    let rest: Vec<str> = Vec.new()
+    let i: u64 = 1u64
+    while i < args.len() { rest.push(args[i].clone()); i += 1u64 }
+    if cmd == "unit" { return cmd_unit(rest) }
+    if cmd == "prepare-dir" { return cmd_prepare_dir(rest) }
+    if cmd == "write-secret" { return cmd_write_secret(rest) }
+    if cmd == "init" { return cmd_init(rest) }
+    if cmd == "sync-config" { return cmd_sync_config(rest) }
+    if cmd == "seed" { return cmd_seed(rest) }
+    if cmd == "seed-levels" { return cmd_seed_levels(rest) }
+    if cmd == "db-summary" { return cmd_db_summary(rest) }
+    if cmd == "advance-due" { return cmd_advance_due(rest) }
+    if cmd == "http-send" { return cmd_http_send(rest) }
+    if cmd == "run" { return cmd_run(rest) }
+    out_line("ERROR usage=unknown_command cmd=${clean(cmd)}")
+    2u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            std.tasks.PoolTasks,
+            std.os.Libc,
+            std.sys.ProcSys,
+            store.UmaskSys,
+            cfg.secure_fs.UmaskSys,
+            cfg.secure_fs.AclSys,
+            cfg.secure_fs.WinSecSys,
+        } {
+            match runner.adopt_process_tree() {
+                Result.Ok(_) => (),
+                Result.Err(why) => {
+                    out_line("ERROR kind=process_group detail=${why}")
+                    return 1u8
+                },
+            }
+            let args: Vec<str> = std.os.args()
+            dispatch(args)
+        }
+    }
+}

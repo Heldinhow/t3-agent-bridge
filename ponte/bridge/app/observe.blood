@@ -1,0 +1,529 @@
+namespace app
+
+// Comandos de observacao e relatorio: um unico Store compartilhado entre o
+// events.run_events (que fecha o banco ao soltar o ultimo handle) e a fonte
+// do token MCP (que le o banco a cada conexao); nenhum envio e nenhum filho.
+
+pub struct ChannelPlan {
+    pub sync_ids: Vec<str>,
+    pub rules: Vec<events.ChannelRule>,
+    pub locale: events.Locale,
+}
+
+fn level_from_name(s: str) -> events.Level {
+    if s == "all" { events.Level.All }
+    else if s == "requests" { events.Level.Requests }
+    else { events.Level.Important }
+}
+
+pub fn channel_plan(config: cfg.config.Config) -> ChannelPlan {
+    let ids: Vec<str> = Vec.new()
+    let rules: Vec<events.ChannelRule> = Vec.new()
+    let i: u64 = 0u64
+    while i < config.channels.len() {
+        let ch: cfg.config.Channel = config.channels.get(i) ?? cfg.config.Channel {
+            id: "".clone(), enabled: false, level: "important".clone(), authenticator: true,
+            output: Option.None, input: Option.None,
+        }
+        if ch.enabled {
+            ids.push(ch.id.clone())
+            rules.push(events.ChannelRule { id: ch.id.clone(), level: level_from_name(ch.level.clone()) })
+        }
+        i += 1u64
+    }
+    let loc: events.Locale = if config.locale == "en" { events.Locale.En } else { events.Locale.PtBr }
+    ChannelPlan { sync_ids: ids, rules: rules, locale: loc }
+}
+
+fn oerr(kind: str, detail: str) -> AppError {
+    AppError { kind: kind.clone(), detail: detail.clone() }
+}
+
+fn store_app_error(e: store.StoreError) -> AppError {
+    match e {
+        store.StoreError.Missing => oerr("database_missing", "ponte.sqlite"),
+        store.StoreError.Corrupt => oerr("database_corrupt", "ponte.sqlite"),
+        store.StoreError.SchemaTooNew => oerr("database_schema", "versao futura"),
+        store.StoreError.AlreadyExists => oerr("database_exists", "ponte.sqlite"),
+        store.StoreError.InvalidInput => oerr("store_error", "invalid_input"),
+        store.StoreError.Busy => oerr("store_error", "busy"),
+        store.StoreError.Full => oerr("store_error", "full"),
+        store.StoreError.Io => oerr("store_error", "io"),
+    }
+}
+
+pub fn release_shared_store(move db: std.sync.Shared<std.sync.Mutex<store.Store>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with<store.Store>(move db) { move v => store.close_store(move v) }
+}
+
+fn close_store_owned(move st: store.Store) needs { std.sys.Fs } {
+    store.close_store(move st)
+}
+
+// Fonte do token MCP: le do banco a cada chamada, entao um login refeito e
+// percebido na proxima conexao/consulta sem reiniciar o processo.
+pub layer StoreTokenSource(move db: std.sync.Shared<std.sync.Mutex<store.Store>>): mcp.TokenSource
+    needs { std.sys.Fs, std.sys.Clock } {
+    defer release_shared_store(move db)
+    fn token() -> Option<mcp.Token> {
+        let now: i64 = now_ms()
+        let res: Result<Option<mcp.Token>, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<Option<mcp.Token>, store.StoreError>>(db, |mut st: store.Store| -> Result<Option<mcp.Token>, store.StoreError> {
+            let r: Result<store.TokenResult, store.StoreError> = try {
+                Result.Ok(store.get_token(mut st, token.NOME_MCP.clone(), now)?)
+            } catch { e => Result.Err(e) }
+            match r {
+                .Ok(store.TokenResult.Found { value, .. }) => {
+                    if value.len() == 0u64 { Result.Ok(Option.None) }
+                    else { Result.Ok(Option.Some(mcp.Token.from_str(value))) }
+                },
+                _ => Result.Ok(Option.None),
+            }
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(_) => Option.None,
+        }
+    }
+}
+
+fn shared_sync(db: view std.sync.Shared<std.sync.Mutex<store.Store>>, ids: Vec<str>) -> Result<store.SyncChannelsResult, AppError>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<store.SyncChannelsResult, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<store.SyncChannelsResult, store.StoreError>>(db, |mut st: store.Store| -> Result<store.SyncChannelsResult, store.StoreError> {
+        let r: Result<store.SyncChannelsResult, store.StoreError> = try {
+            Result.Ok(store.sync_channels(mut st, ids.clone())?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+    match res {
+        .Ok(v) => Result.Ok(v),
+        .Err(e) => Result.Err(store_app_error(e)),
+    }
+}
+
+fn shared_mcp_token(db: view std.sync.Shared<std.sync.Mutex<store.Store>>) -> Result<store.TokenResult, AppError>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let now: i64 = now_ms()
+    let res: Result<store.TokenResult, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<store.TokenResult, store.StoreError>>(db, |mut st: store.Store| -> Result<store.TokenResult, store.StoreError> {
+        let r: Result<store.TokenResult, store.StoreError> = try {
+            Result.Ok(store.get_token(mut st, token.NOME_MCP.clone(), now)?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+    match res {
+        .Ok(v) => Result.Ok(v),
+        .Err(e) => Result.Err(store_app_error(e)),
+    }
+}
+
+fn shared_cleanup(db: view std.sync.Shared<std.sync.Mutex<store.Store>>, now: i64)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let res: Result<store.CleanupResult, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<store.CleanupResult, store.StoreError>>(db, |mut st: store.Store| -> Result<store.CleanupResult, store.StoreError> {
+        let r: Result<store.CleanupResult, store.StoreError> = try {
+            Result.Ok(store.cleanup(mut st, now)?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+    match res {
+        .Ok(_) => (),
+        .Err(e) => {
+            let ae: AppError = store_app_error(e)
+            print_line("OBSERVE status=cleanup_error kind=${ae.kind} detail=${ae.detail}\n")
+        },
+    }
+}
+
+fn shared_totals(db: view std.sync.Shared<std.sync.Mutex<store.Store>>) -> Result<store.Totals, AppError>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<store.Totals, store.StoreError> = std.sync.Shared.with_mutex<store.Store, Result<store.Totals, store.StoreError>>(db, |mut st: store.Store| -> Result<store.Totals, store.StoreError> {
+        let r: Result<store.Totals, store.StoreError> = try {
+            Result.Ok(store.totals(mut st)?)
+        } catch { e => Result.Err(e) }
+        r
+    })
+    match res {
+        .Ok(v) => Result.Ok(v),
+        .Err(e) => Result.Err(store_app_error(e)),
+    }
+}
+
+fn shared_connected(stats: view std.sync.Shared<std.sync.Mutex<events.StreamCounters>>) -> u64 {
+    let count: u64 = std.sync.Shared.with_mutex<events.StreamCounters, u64>(stats, |mut c: events.StreamCounters| -> u64 {
+        c.connected
+    })
+    if count > 3u64 { 3u64 } else { count }
+}
+
+fn observe_report_loop(
+    move db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    move stats: std.sync.Shared<std.sync.Mutex<events.StreamCounters>>,
+    tok: std.tasks.CancelToken,
+    start_ns: u64,
+    report_ms: u64,
+    cleanup_ms: u64,
+) -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    defer release_shared_store(move db)
+    defer std.sync.Shared.release_mutex<events.StreamCounters>(move stats)
+    let rep_ms: u64 = if report_ms < 50u64 { 50u64 } else { report_ms }
+    let cln_ms: u64 = if cleanup_ms < 50u64 { 50u64 } else { cleanup_ms }
+    let rep_ns: u64 = std.u64.saturating_mul(rep_ms, 1_000_000u64)
+    let cln_ns: u64 = std.u64.saturating_mul(cln_ms, 1_000_000u64)
+    let next_rep: u64 = std.u64.saturating_add(start_ns, rep_ns)
+    let next_cln: u64 = std.u64.saturating_add(start_ns, cln_ns)
+    let done: bool = false
+    while !done {
+        if tok.is_cancelled() { break }
+        let now: u64 = std.sys.Clock.now()
+        if now >= next_rep {
+            let tot_res: Result<store.Totals, AppError> = shared_totals(db)
+            let conn: u64 = shared_connected(stats)
+            let up_s: u64 = if now > start_ns { (now - start_ns) / 1_000_000_000u64 } else { 0u64 }
+            // Falha do banco nunca vira contagem zero: numa observacao longa, zero pareceria "sem avisos".
+            match tot_res {
+                .Ok(tot) => print_line("OBSERVE facts=${tot.facts} queued=${tot.queued} streams=${conn} uptime_s=${up_s}\n"),
+                .Err(e) => print_line("OBSERVE status=store_error kind=${e.kind} detail=${e.detail} streams=${conn} uptime_s=${up_s}\n"),
+            }
+            next_rep = std.u64.saturating_add(next_rep, rep_ns)
+            if next_rep <= now { next_rep = std.u64.saturating_add(now, rep_ns) }
+        }
+        let now2: u64 = std.sys.Clock.now()
+        if now2 >= next_cln {
+            shared_cleanup(db, now_ms())
+            next_cln = std.u64.saturating_add(next_cln, cln_ns)
+            if next_cln <= now2 { next_cln = std.u64.saturating_add(now2, cln_ns) }
+        }
+        let now3: u64 = std.sys.Clock.now()
+        let target: u64 = if next_rep < next_cln { next_rep } else { next_cln }
+        let wait0: u64 = if target > now3 { target - now3 } else { 1_000_000u64 }
+        let wait_ns: u64 = if wait0 > 100_000_000u64 { 100_000_000u64 } else { wait0 }
+        if tok.wait_timeout(wait_ns) { break }
+    }
+}
+
+fn observe_watch_signals(
+    move ws: std.tasks.CancelSource,
+    move watch_state: std.sync.Shared<std.sync.Mutex<u64>>,
+) -> ()
+    needs { std.sys.Signals, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    defer std.tasks.CancelSource.close(move ws)
+    defer std.sync.Shared.release_mutex<u64>(move watch_state)
+    let watcher_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+        let sigs: Vec<std.sys.Signal> = [std.sys.Signal.Term, std.sys.Signal.Int]
+        if std.os.target_os() == 2u8 { sigs.push(std.sys.Signal.Quit) }
+        Result.Ok(std.sys.Signals.open(sigs)?)
+    } catch { e => Result.Err(e) }
+    let watcher: std.sys.SignalWatcher = match watcher_res {
+        .Ok(w) => w,
+        .Err(_) => {
+            let _ = std.sync.Shared.with_mutex<u64, ()>(watch_state, |mut v: u64| -> () { v = 1u64 })
+            std.tasks.CancelSource.cancel(ws)
+            return ()
+        },
+    }
+    defer std.sys.Signals.close(move watcher) ?? ()
+    let stop: bool = false
+    while !stop {
+        if std.tasks.CancelSource.is_cancelled(ws) { break }
+        let r: Result<Option<std.sys.Signal>, std.sys.IoError> = try {
+            Result.Ok(std.sys.Signals.try_recv(watcher)?)
+        } catch { e => Result.Err(e) }
+        match move r {
+            .Ok(v) => match v {
+                Option.Some(_) => {
+                    std.tasks.CancelSource.cancel(ws)
+                    stop = true
+                },
+                Option.None => (),
+            },
+            .Err(_) => (),
+        }
+        if !stop {
+            let t: std.tasks.CancelToken = ws.token()
+            if t.wait_timeout(20_000_000u64) { break }
+        }
+    }
+}
+
+pub fn observe_session(config: cfg.config.Config, opts: AppOptions, move st: store.Store) -> Result<(), AppError>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
+    let shared: std.sync.Shared<std.sync.Mutex<store.Store>> = std.sync.Shared.new_mutex<store.Store>(move st)
+    defer release_shared_store(move shared)
+
+    let plan: ChannelPlan = channel_plan(config.clone())
+    let sync_res: Result<store.SyncChannelsResult, AppError> = shared_sync(shared, plan.sync_ids.clone())
+    match sync_res {
+        .Ok(_) => (),
+        .Err(e) => return Result.Err(e.clone()),
+    }
+    let token_res: Result<store.TokenResult, AppError> = shared_mcp_token(shared)
+    match token_res {
+        .Ok(store.TokenResult.Found { .. }) => (),
+        .Ok(_) => return Result.Err(oerr("mcp_token_missing", "token MCP ausente ou vencido; rode login-mcp")),
+        .Err(e) => return Result.Err(e.clone()),
+    }
+
+    let watch_state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    shared_cleanup(shared, now_ms())
+    let reconcile_ms: u64 = if opts.event_reconcile_ms > 0u64 {
+        opts.event_reconcile_ms
+    } else {
+        std.u64.saturating_mul(config.intervals.reconcile_s, 1000u64)
+    }
+    let ev_opts: events.EventOptions = events.EventOptions {
+        base: config.t3_address.clone(),
+        rules: plan.rules.clone(),
+        locale: plan.locale,
+        reconcile_ms: reconcile_ms,
+        retry_ms: opts.event_retry_ms,
+        unreachable_alert_ms: opts.event_alert_ms,
+        request_ttl_ms: opts.event_request_ttl_ms,
+        tick_ms: opts.event_tick_ms,
+    }
+    let client: mcp.ClientOptions = mcp.ClientOptions {}
+    let start_ns: u64 = std.sys.Clock.now()
+    let stop_src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let stats: std.sync.Shared<std.sync.Mutex<events.StreamCounters>> = std.sync.Shared.new_mutex<events.StreamCounters>(events.new_stream_counters())
+    print_line("OBSERVE_OK channels=${plan.sync_ids.len()}\n")
+
+    let run_res: Result<(), AppError> = provide { StoreTokenSource(shared.share()) } {
+        scope {
+            let watch_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let ws: std.tasks.CancelSource = stop_src.share()
+                let wst: std.sync.Shared<std.sync.Mutex<u64>> = watch_state.share()
+                observe_watch_signals(move ws, move wst)
+            }
+            let rep_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let rs: std.tasks.CancelSource = stop_src.share()
+                defer std.tasks.CancelSource.close(move rs)
+                let rdb: std.sync.Shared<std.sync.Mutex<store.Store>> = shared.share()
+                let rst: std.sync.Shared<std.sync.Mutex<events.StreamCounters>> = stats.share()
+                observe_report_loop(move rdb, move rst, rs.token(), start_ns, opts.report_ms, opts.cleanup_ms)
+            }
+            let tok: std.tasks.CancelToken = stop_src.token()
+            let stats_run: std.sync.Shared<std.sync.Mutex<events.StreamCounters>> = stats.share()
+            events.run_events_stats(shared.share(), ev_opts, client, tok, move stats_run)
+            std.tasks.CancelSource.cancel(stop_src)
+            let _ = std.tasks.Task.join_ok(move rep_task)
+            let _ = std.tasks.Task.join_ok(move watch_task)
+        }
+        Result.Ok(())
+    }
+    std.tasks.CancelSource.close(move stop_src)
+    std.sync.Shared.release_mutex<events.StreamCounters>(move stats)
+    let watch_failed: u64 = std.sync.Shared.with_mutex<u64, u64>(watch_state, |mut v: u64| -> u64 { v })
+    std.sync.Shared.release_mutex<u64>(move watch_state)
+    match run_res {
+        .Ok(_) => {
+            if watch_failed != 0u64 { Result.Err(oerr("signal_error", "nao foi possivel escutar sinais")) } else { Result.Ok(()) }
+        },
+        .Err(e) => Result.Err(e.clone()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// report: leitura paginada do banco, uma linha JSON por fato
+// ---------------------------------------------------------------------------
+
+fn json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0u64
+            while i < n {
+                if keys.get(i) == key { return Option.Some(values.get(i).clone()) }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+fn json_parse(s: str) -> Option<std.json.Value> {
+    let r: Result<std.json.Value, std.json.Bad> = try {
+        Result.Ok(std.json.Value.parse(s)?)
+    } catch { e => Result.Err(e) }
+    match r {
+        .Ok(v) => Option.Some(v),
+        .Err(_) => Option.None,
+    }
+}
+
+fn payload_occurred(payload: Option<str>) -> Option<str> {
+    let text: str = match payload {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let root: std.json.Value = match json_parse(text) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    match json_get(root, "occurred_at") {
+        .Some(v) => match v {
+            std.json.Value.Str { value } => Option.Some(value),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+fn payload_title(payload: Option<str>) -> Option<str> {
+    let text: str = match payload {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let root: std.json.Value = match json_parse(text) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let thread: std.json.Value = match json_get(root, "thread") {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    match json_get(thread, "title") {
+        .Some(v) => match v {
+            std.json.Value.Str { value } => Option.Some(value),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+fn is_notice_type(t: str) -> bool {
+    t == events.TAG_RUN_COMPLETED || t == events.TAG_RUN_FAILED || t == events.TAG_RUN_CANCELLED
+        || t == events.TAG_REQUEST_OPENED || t == events.TAG_REQUEST_RESOLVED || t == events.TAG_BRIDGE_ALERT
+}
+
+fn report_line(it: store.FactListing) -> str {
+    let silent: bool = !is_notice_type(it.tipo.clone())
+    let occurred: Option<str> = if silent { Option.None } else { payload_occurred(it.payload.clone()) }
+    let title: Option<str> = if silent { Option.None } else { payload_title(it.payload.clone()) }
+    let obj = std.json.object()
+    obj.push("type", std.json.Value.Str { value: it.tipo.clone() })
+    obj.push("recorded_at", std.json.Value.Str { value: events.iso_from_ms(it.criado_em) })
+    match occurred {
+        .Some(v) => obj.push("occurred_at", std.json.Value.Str { value: v }),
+        .None => obj.push("occurred_at", std.json.Value.Null),
+    }
+    match title {
+        .Some(v) => obj.push("title", std.json.Value.Str { value: v }),
+        .None => obj.push("title", std.json.Value.Null),
+    }
+    let chans: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if !silent {
+        let i: u64 = 0u64
+        while i < it.canais.len() {
+            let c: str = it.canais.get(i) ?? "".clone()
+            chans.push(std.json.Value.Str { value: c.clone() })
+            i += 1u64
+        }
+    }
+    obj.push("channels", std.json.Value.List { items: move chans })
+    obj.push("silent", std.json.Value.Bool { value: silent })
+    obj.finish().encode()
+}
+
+pub fn report_session(move st: store.Store, since_ms: i64) -> Result<(), AppError>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    defer close_store_owned(move st)
+    let after: i64 = 0i64
+    let done: bool = false
+    while !done {
+        let page_res: Result<store.FactPage, store.StoreError> = try {
+            Result.Ok(store.list_facts_since(mut st, since_ms, after, 100u64)?)
+        } catch { e => Result.Err(e) }
+        let page: store.FactPage = match page_res {
+            .Ok(p) => p,
+            .Err(e) => return Result.Err(store_app_error(e)),
+        }
+        let n: u64 = page.itens.len()
+        let i: u64 = 0u64
+        while i < n {
+            let it: store.FactListing = page.itens.get(i) ?? store.FactListing {
+                id: "".clone(), tipo: "".clone(), criado_em: 0i64, payload: Option.None, canais: Vec.new(),
+            }
+            print_line("${report_line(it)}\n")
+            i += 1u64
+        }
+        match page.proximo {
+            .Some(p) => {
+                after = p
+                if n == 0u64 { done = true }
+            },
+            .None => done = true,
+        }
+    }
+    Result.Ok(())
+}
+
+fn iso_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+fn iso_num2(s: str, at: u64) -> Option<u64> {
+    if s.len < at + 2u64 { return Option.None }
+    let a: u8 = s.byte(at)
+    let b: u8 = s.byte(at + 1u64)
+    if !iso_digit(a) || !iso_digit(b) { return Option.None }
+    Option.Some((a - 48u8).to_u64() * 10u64 + (b - 48u8).to_u64())
+}
+
+fn iso_days_in_month(y: i64, m: i64) -> i64 {
+    if m == 1i64 || m == 3i64 || m == 5i64 || m == 7i64 || m == 8i64 || m == 10i64 || m == 12i64 { 31i64 }
+    else if m == 4i64 || m == 6i64 || m == 9i64 || m == 11i64 { 30i64 }
+    else {
+        let leap: bool = (y % 4i64 == 0i64 && y % 100i64 != 0i64) || (y % 400i64 == 0i64)
+        if leap { 29i64 } else { 28i64 }
+    }
+}
+
+fn iso_days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y: i64 = y0 - (if m <= 2i64 { 1i64 } else { 0i64 })
+    let era: i64 = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe: i64 = y - era * 400i64
+    let mp: i64 = m + (if m > 2i64 { -3i64 } else { 9i64 })
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+// Aceita ISO UTC AAAA-MM-DDTHH:MM:SSZ ou com milissegundos .mmmZ.
+pub fn parse_iso_ms(s: str) -> Option<i64> {
+    if s.len != 20u64 && s.len != 24u64 { return Option.None }
+    if s.byte(4u64) != 45u8 || s.byte(7u64) != 45u8 || s.byte(10u64) != 84u8 { return Option.None }
+    if s.byte(13u64) != 58u8 || s.byte(16u64) != 58u8 { return Option.None }
+    let (yr, mo, dy, hh, mm, ss, mil): (u64, u64, u64, u64, u64, u64, u64) = if s.len == 24u64 {
+        if s.byte(19u64) != 46u8 || s.byte(23u64) != 90u8 { return Option.None }
+        let y4: u64 = match iso_num2(s, 0u64) { .Some(v) => v, .None => return Option.None }
+        let y2: u64 = match iso_num2(s, 2u64) { .Some(v) => v, .None => return Option.None }
+        let year: u64 = (y4 * 100u64) + y2
+        let mo0: u64 = match iso_num2(s, 5u64) { .Some(v) => v, .None => return Option.None }
+        let dy0: u64 = match iso_num2(s, 8u64) { .Some(v) => v, .None => return Option.None }
+        let hh0: u64 = match iso_num2(s, 11u64) { .Some(v) => v, .None => return Option.None }
+        let mm0: u64 = match iso_num2(s, 14u64) { .Some(v) => v, .None => return Option.None }
+        let ss0: u64 = match iso_num2(s, 17u64) { .Some(v) => v, .None => return Option.None }
+        if !iso_digit(s.byte(20u64)) || !iso_digit(s.byte(21u64)) || !iso_digit(s.byte(22u64)) { return Option.None }
+        let mil0: u64 = (s.byte(20u64) - 48u8).to_u64() * 100u64 + (s.byte(21u64) - 48u8).to_u64() * 10u64 + (s.byte(22u64) - 48u8).to_u64()
+        (year, mo0, dy0, hh0, mm0, ss0, mil0)
+    } else {
+        if s.byte(19u64) != 90u8 { return Option.None }
+        let y4: u64 = match iso_num2(s, 0u64) { .Some(v) => v, .None => return Option.None }
+        let y2: u64 = match iso_num2(s, 2u64) { .Some(v) => v, .None => return Option.None }
+        let year: u64 = (y4 * 100u64) + y2
+        let mo0: u64 = match iso_num2(s, 5u64) { .Some(v) => v, .None => return Option.None }
+        let dy0: u64 = match iso_num2(s, 8u64) { .Some(v) => v, .None => return Option.None }
+        let hh0: u64 = match iso_num2(s, 11u64) { .Some(v) => v, .None => return Option.None }
+        let mm0: u64 = match iso_num2(s, 14u64) { .Some(v) => v, .None => return Option.None }
+        let ss0: u64 = match iso_num2(s, 17u64) { .Some(v) => v, .None => return Option.None }
+        (year, mo0, dy0, hh0, mm0, ss0, 0u64)
+    };
+    if yr < 1u64 || yr > 9999u64 || mo < 1u64 || mo > 12u64 { return Option.None }
+    let y: i64 = yr.to_i64()
+    let m: i64 = mo.to_i64()
+    let d: i64 = dy.to_i64()
+    if d < 1i64 || d > iso_days_in_month(y, m) { return Option.None }
+    if hh > 23u64 || mm > 59u64 || ss > 59u64 { return Option.None }
+    let days: i64 = iso_days_from_civil(y, m, d)
+    let total: i64 = days * 86_400_000i64 + hh.to_i64() * 3_600_000i64 + mm.to_i64() * 60_000i64 + ss.to_i64() * 1_000i64 + mil.to_i64()
+    if total < 0i64 { return Option.None }
+    Option.Some(total)
+}

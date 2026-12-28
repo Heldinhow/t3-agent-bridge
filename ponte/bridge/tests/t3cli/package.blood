@@ -1,0 +1,11 @@
+Package {
+    name: "t3cli_tests"
+    entry: "t3cli_prova.main"
+    ffi: Ffi { symbols: [] }
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "t3cli", source: .Path { path: "../../lib/t3cli" }, caps: [.Process, .Clock, .Fs, .Stdio, .Scheduler], allow_ffi: true }
+        Dep { name: "runner", source: .Path { path: "../../lib/runner" }, caps: [.Process, .Clock, .Fs], allow_ffi: true }
+        Dep { name: "mailbox", source: .Path { path: "../../lib/mailbox" }, caps: [.Fs, .Clock, .Process, .Stdio, .Scheduler], allow_ffi: true }
+    ]
+}
