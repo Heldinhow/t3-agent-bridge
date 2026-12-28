@@ -625,18 +625,24 @@ def parte_status(c):
     }]
     srv = FakeMcp(tok, threads)
     srv_base = srv.base
-    mb = plain(os.path.join(WORK, "status-case", "raiz", "mb-alpha"))
+    mb = plain(os.path.join(WORK, "status-case", "raiz", "commands", "alpha"))
     canais = [{"id": "alpha", "enabled": True, "level": "important", "authenticator": False,
                "input": {"adapter": "command_folder", "path": mb}}]
     p = None
     try:
         sc = criar_raiz(WORK, "status-case", srv.port, canais,
                         [("mcp-read", tok, "orchestration:read")])
+        preparar_pasta(os.path.dirname(mb))
         p = iniciar_daemon(sc)
         okrun = wait_until(lambda: "RUN_OK channels=1 command_folder=1 inbox=0" in ler(sc["log"]), 15.0)
         c.check("folder.status_daemon_sobe", bool(okrun), ler(sc["log"])[-300:])
         if not okrun:
             return
+        c.check("folder.journal_fora_da_pasta_de_comandos",
+                pasta_privada(os.path.join(sc["root"], "journal"))
+                and pasta_privada(os.path.join(sc["root"], "journal", "alpha"))
+                and not os.path.exists(os.path.join(sc["root"], "commands", "journal")),
+                str(os.listdir(sc["root"])))
         # caminho antigo argv: bytes, resposta e auditoria iguais aos de hoje
         raw_old = b'{"id": "old1", "argv": ["bridge-ping"]}\n'
         r_old = pedido(mb, "old1", raw_old)
@@ -646,7 +652,7 @@ def parte_status(c):
                 and "result" not in r_old and "error" not in r_old
                 and set(["ok", "exit_code", "stdout", "stderr", "truncated", "id", "finished_at"]).issubset(set(r_old.keys())),
                 str(r_old))
-        req_audit = open(os.path.join(sc["root"], "mb-alpha", "done", "old1.request.json"), "rb").read()
+        req_audit = open(os.path.join(mb, "done", "old1.request.json"), "rb").read()
         c.check("folder.argv_antigo_pedido_cru", req_audit == raw_old, repr(req_audit[:120]))
         # status novo pelo protocolo
         raw_st = '{"id":"new-status","type":"t3.status"}'
@@ -656,20 +662,20 @@ def parte_status(c):
                 and isinstance(r_st.get("result"), dict) and r_st["result"].get("source") == "mcp"
                 and any(t.get("thread_id") == "t01" for t in r_st["result"].get("threads", [])),
                 str(r_st)[:400])
-        meta_path = os.path.join(sc["root"], "mb-alpha", "done", "new-status.request.json")
+        meta_path = os.path.join(mb, "done", "new-status.request.json")
         meta = json.loads(open(meta_path, encoding="utf-8").read())
         c.check("folder.novo_meta_so_id_type_hash_horario",
                 set(meta.keys()) == {"id", "type", "hash", "accepted_at"}
                 and meta["id"] == "new-status" and meta["type"] == "t3.status"
                 and meta["hash"] == hashlib.sha256(raw_st.encode()).hexdigest(),
                 str(meta))
-        audit_path = os.path.join(sc["root"], "mb-alpha", "done", "new-status.result.json")
+        audit_path = os.path.join(mb, "done", "new-status.result.json")
         audit = json.loads(open(audit_path, encoding="utf-8").read())
         c.check("folder.auditoria_nova_sem_resultado",
                 set(audit.keys()) == {"id", "type", "hash", "ok", "finished_at"}
                 and audit["ok"] is True and "result" not in audit and "code" not in audit,
                 str(audit))
-        for pth in (meta_path, audit_path, os.path.join(sc["root"], "mb-alpha", "outbox", "new-status.json")):
+        for pth in (meta_path, audit_path, os.path.join(mb, "outbox", "new-status.json")):
             c.check("folder.arquivo_privado_" + os.path.basename(pth), arq_privado(pth), pth)
         # campo desconhecido com Bearer: recusado e segredo fora de auditoria/log/registro
         bearer = "Bearer SUPERSECRETBEARER123"
@@ -680,8 +686,8 @@ def parte_status(c):
                 isinstance(r_bad, dict) and r_bad.get("ok") is False
                 and r_bad.get("error", {}).get("code") == "invalid_request", str(r_bad))
         done_txt = b""
-        for n in os.listdir(os.path.join(sc["root"], "mb-alpha", "done")):
-            done_txt += open(os.path.join(sc["root"], "mb-alpha", "done", n), "rb").read()
+        for n in os.listdir(os.path.join(mb, "done")):
+            done_txt += open(os.path.join(mb, "done", n), "rb").read()
         c.check("folder.sem_bearer_em_auditoria",
                 bearer.encode() not in done_txt and b"authorization" not in done_txt,
                 done_txt[-200:].decode("utf-8", "replace"))
@@ -692,7 +698,7 @@ def parte_status(c):
                 isinstance(r_both, dict) and r_both.get("ok") is False
                 and r_both.get("error", {}).get("code") == "invalid_request"
                 and "stdout" not in r_both, str(r_both))
-        both_meta = open(os.path.join(sc["root"], "mb-alpha", "done", "both1.request.json"), "rb").read()
+        both_meta = open(os.path.join(mb, "done", "both1.request.json"), "rb").read()
         c.check("folder.argv_e_type_sem_cru",
                 b"bridge-ping" not in both_meta and b"argv" not in both_meta
                 and json.loads(both_meta.decode()).get("type") == "t3.status", both_meta[:200].decode("utf-8", "replace"))
@@ -710,10 +716,10 @@ def parte_status(c):
                 and r_mal.get("error", {}).get("code") == "invalid_json", str(r_mal))
         segredos_ans = b"ANSCODE77", b"112233", b"MALFORMEDCODE", b"SEGREDO123", raw_ans.encode(), raw_mal.encode()
         txt_ans = b""
-        for n in os.listdir(os.path.join(sc["root"], "mb-alpha", "done")):
-            txt_ans += open(os.path.join(sc["root"], "mb-alpha", "done", n), "rb").read()
+        for n in os.listdir(os.path.join(mb, "done")):
+            txt_ans += open(os.path.join(mb, "done", n), "rb").read()
         for n in ("ans-sec", "badjson"):
-            op = os.path.join(sc["root"], "mb-alpha", "outbox", n + ".json")
+            op = os.path.join(mb, "outbox", n + ".json")
             if os.path.exists(op):
                 txt_ans += open(op, "rb").read()
         c.check("folder.answer_metadata_sem_segredo",
@@ -880,13 +886,13 @@ def parte_pending(c):
                 and sem_par(itens.get("rid-deliv")) and sem_par(itens.get("rid-other")),
                 str({k: {"ref": v.get("ref"), "code": v.get("code")} for k, v in itens.items()}))
         # resultado de pending com code so pode ir ao outbox; auditoria/log/registro sem code
-        base_alpha = os.path.join(sc["root"], "mb-alpha")
+        base_alpha = mb
         audit_txt = ""
         for n in os.listdir(os.path.join(base_alpha, "done")):
             audit_txt += ler(os.path.join(base_alpha, "done", n))
         log_txt = ler(sc["log"])
         journal_txt = ""
-        jr = os.path.join(sc["root"], "commands")
+        jr = os.path.join(sc["root"], "journal")
         if os.path.isdir(jr):
             for dp, _, fs in os.walk(jr):
                 for n in fs:
@@ -897,7 +903,7 @@ def parte_pending(c):
                 f"audit={code_ok in audit_txt} log={code_ok in log_txt} journal={code_ok in journal_txt}")
         # leitura sempre executa de novo: mesmo id reenvia e consulta o T3 outra vez
         antes = srv.shell_calls
-        out_p = os.path.join(sc["root"], "mb-alpha", "outbox", "pend-ok.json")
+        out_p = os.path.join(mb, "outbox", "pend-ok.json")
         os.unlink(out_p)
         r_p2 = pedido(mb, "pend-ok", raw_p, timeout=30)
         c.check("folder.pending_leitura_repete_mesmo_id",

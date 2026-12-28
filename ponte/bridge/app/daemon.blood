@@ -15,9 +15,9 @@ fn d_err(kind: str, detail: str) -> AppError {
 
 fn d_journal_root(root: str) -> str {
     if root.ends_with("/") || root.ends_with("\\") {
-        "${root}commands"
+        "${root}journal"
     } else {
-        "${root}/commands"
+        "${root}/journal"
     }
 }
 
