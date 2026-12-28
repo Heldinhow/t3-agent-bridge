@@ -1,17 +1,17 @@
 // Protocolo JSON de comandos, independente de transporte.
 // Interface para os adaptadores (command_folder, http_api):
-//   protocol.process(journal_root, channel, raw, fallback_id) -> Outcome
-//   protocol.process_expected(journal_root, channel, raw, expected_id) -> Outcome
+//   protocol.process(journal_root, channel, raw, fallback_id, stop) -> Outcome
+//   protocol.process_expected(journal_root, channel, raw, expected_id, stop) -> Outcome
 // Recebe o canal e os bytes crus do pedido e devolve Outcome.response, o texto
 // JSON completo de {"id","ok":true,"result":...} ou {"id","ok":false,"error":...}.
 // process_expected exige que o id do envelope seja expected_id (pasta); process
 // usa fallback_id quando o envelope nao traz id valido. journal_root deve ser
 // preparado com prepare_journal na thread principal. A execucao dos tipos vem
 // de protocol.Executor (o app fornece ProtocolRunner; o default Unsupported
-// responde unsupported_command). Tipos novos entram em seus proprios arquivos
-// no app e ligam em Executor.implemented; o registro duravel de efeitos fica
-// em protocol.run_effect/journal.blood e e aplicado por process para os tipos
-// t3.answer/t3.start/t3.send quando Executor.implemented os aceita.
+// responde unsupported_command). Os tipos t3.status/t3.pending/t3.answer/
+// t3.start/t3.send ligam em Executor.implemented; o registro duravel de efeitos
+// fica em protocol/journal.blood e e aplicado por process quando Executor.implemented
+// aceita o tipo.
 namespace protocol
 
 pub const TYPE_STATUS: str = "t3.status"
@@ -71,8 +71,9 @@ pub struct Outcome {
 }
 
 // Cada tipo implementado no app responde por estas operacoes. implemented()
-// separa tipos ativos de tipos ainda nao implementados (unsupported_command).
-// O protocolo nunca imprime comandos, respostas ou campos secretos.
+// indica se o Executor wired trata o tipo; sem Executor (default Unsupported)
+// a resposta e unsupported_command. O protocolo nunca imprime comandos,
+// respostas ou campos secretos.
 pub service Executor default Unsupported {
     fn implemented(kind: str) -> bool;
     fn status(channel: str, id: str, stop: std.tasks.CancelToken) -> Reply;

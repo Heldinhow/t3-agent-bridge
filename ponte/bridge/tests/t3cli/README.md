@@ -40,8 +40,8 @@ de argv antigo aceito pelo command_folder.
   T3CODE_HOME/SystemRoot/windir/SystemDrive/OS/ComSpec/PATHEXT/PATH/
   XDG_CACHE_HOME`; POSIX: `HOME/T3CODE_HOME/PATH=/usr/bin:/bin/TMPDIR/LANG=C`).
   Nada do ambiente do usuário é herdado.
-- `t3cli.run_call(call, timeout_ms, cfg) -> command_folder.CommandResult`
-  (`needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys }`):
+- `t3cli.run_call(call, timeout_ms, cfg, stop) -> command_folder.CommandResult`
+  (`needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks }`):
   executa por caminho absoluto, sem shell, via `runner.run`; `stdin` recebe só
   a mensagem de `start/send` (devnull nos demais); `cwd` é `cfg.cwd` ou `cfg.tmp`;
   prazo efetivo é `min(timeout_ms, cfg.timeout_ms)` (0 usa `cfg.timeout_ms`,
@@ -50,12 +50,12 @@ de argv antigo aceito pelo command_folder.
   timeout -> `Ran { ok:false, error:"T3CLI_TIMEOUT: timeout after ...s" }`;
   falha ao iniciar -> `Failed { error:"T3CLI_NOT_FOUND: ..." }`; caminho
   inválido/.cmd -> `Failed { error:"T3CLI_REFUSED: ..." }`.
-- `t3cli.run_argv(argv, timeout_ms, cfg) -> command_folder.CommandResult`: aceita o
+- `t3cli.run_argv(argv, timeout_ms, cfg, stop) -> command_folder.CommandResult`: aceita o
   argv antigo completo `["python3","hellt3w.py", ...]` e chama `run_call`.
 
 ## Limites e decisões
 
-- O limite de saída vem da command_folder (`max_output_bytes`); aqui só é capturado pelo
+- O limite de saída vem de `limits.command_output_bytes` (recebido em `Config.max_output_bytes`); aqui só é capturado pelo
   `runner` com o limite configurado, sem truncar em argv/stdin.
 - O prazo padrão é 560 s (constante `t3cli.TIMEOUT_MS`). O chamador pode passar o
   timeout do pedido da command_folder; vale o menor entre os dois, reproduzindo o prazo

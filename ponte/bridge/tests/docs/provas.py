@@ -28,7 +28,7 @@ COMMAND_TYPES = {"t3.status", "t3.pending", "t3.answer", "t3.start", "t3.send"}
 
 ERROR_CODES = """unauthorized forbidden_host forbidden_origin not_found method_not_allowed
 unsupported_media_type payload_too_large too_many_commands shutting_down invalid_json
-invalid_request unsupported_command id_conflict in_progress interrupted journal_error
+invalid_request id_conflict in_progress interrupted journal_error
 no_token token_rejected token_scope transport_error t3_protocol_error invalid_t3_address
 server_rejected command_failed t3_unreachable t3_timeout t3_cancelled t3_server_starting
 t3_protocol_incompatible t3_response_too_large t3_malformed_response t3_not_found

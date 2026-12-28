@@ -216,7 +216,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8173/v1/commands" -Headers
 
 Erros de gateway (sem `id`): `unauthorized`, `forbidden_host`, `forbidden_origin`, `not_found`, `method_not_allowed`, `unsupported_media_type`, `payload_too_large`, `too_many_commands`, `shutting_down`.
 
-Protocolo/envelope: `invalid_json`, `invalid_request`, `unsupported_command`, `id_conflict`, `in_progress`, `interrupted`, `journal_error`.
+Protocolo/envelope: `invalid_json`, `invalid_request`, `id_conflict`, `in_progress`, `interrupted`, `journal_error`.
 
 Token e conectividade com o T3: `no_token`, `token_rejected`, `token_scope`, `transport_error`, `t3_protocol_error`, `invalid_t3_address`, `server_rejected`, `command_failed`, `t3_unreachable`, `t3_timeout`, `t3_cancelled`, `t3_server_starting`, `t3_protocol_incompatible`, `t3_response_too_large`, `t3_malformed_response`, `t3_not_found`, `t3_tool_error`, `t3_invalid_base`, `t3_invalid_argument`.
 
