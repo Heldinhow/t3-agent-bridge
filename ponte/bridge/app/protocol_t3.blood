@@ -153,7 +153,6 @@ fn t3_failed_reply(code: str, message: str) -> protocol.Reply {
 fn t3_success_json(id: str, sent: bool) -> str {
     let o = std.json.object()
     o.push("thread_id", std.json.Value.Str { value: id.clone() })
-    o.push("threadId", std.json.Value.Str { value: id.clone() })
     if sent { o.push("sent", std.json.Value.Bool { value: true }) }
     o.finish().encode()
 }

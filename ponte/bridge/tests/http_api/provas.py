@@ -1944,7 +1944,7 @@ def com_thread_id(j, want):
     if not isinstance(j, dict) or j.get("ok") is not True:
         return False
     r = j.get("result")
-    return isinstance(r, dict) and (r.get("thread_id") == want or r.get("threadId") == want)
+    return isinstance(r, dict) and r.get("thread_id") == want and "threadId" not in r
 
 
 def parte_threads(c):
