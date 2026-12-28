@@ -223,8 +223,86 @@ fn verify_tokens(mcp_opt: Option<token.Registro>, op_opt: Option<token.Registro>
     }
 }
 
-pub fn run_inside(config: cfg.config.Config, opts: AppOptions, cmd: Command) -> Result<(), AppError>
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, http.Client, http.HostLookup, token.AvisoMcp, token.Armazenamento, Hooks } {
+fn join_sub(base: str, leaf: str) -> str {
+    if ends_sep(base.clone()) {
+        "${base}${leaf}"
+    } else {
+        "${base}/${leaf}"
+    }
+}
+
+fn env_non_empty(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        Option.Some(v) => if v.len > 0u64 { v.clone() } else { "".clone() },
+        Option.None => "".clone(),
+    }
+}
+
+// Quando a flag nao vem, o servico instalado usa o ambiente do processo:
+// home = HOME (POSIX) ou USERPROFILE (Windows); t3_home = T3CODE_HOME ou
+// <home>/.t3; tmp = <raiz>/tmp criado privado. Flags explicitas mandam sempre.
+// Nada aqui le o conteudo de t3_home nem altera a config.
+pub fn resolve_service_paths(root: str, opts: AppOptions, cmd: Command) -> Result<AppOptions, AppError>
+    needs {
+        std.sys.Env, std.sys.Fs, cfg.secure_fs.UmaskSys, std.os.Libc,
+        cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe
+    } {
+    let aplica: bool = match cmd {
+        Command.Run => true,
+        Command.IssueOperate => true,
+        Command.RenewOperate => true,
+        _ => false,
+    };
+    if !aplica { return Result.Ok(opts.clone()) }
+    let out: AppOptions = opts.clone()
+    if out.home.len == 0u64 {
+        let key: str = if std.os.target() is .Windows { "USERPROFILE".clone() } else { "HOME".clone() }
+        let v: str = env_non_empty(key)
+        if v.len > 0u64 { out.home = v }
+    }
+    if out.t3_home.len == 0u64 {
+        let v: str = env_non_empty("T3CODE_HOME".clone())
+        if v.len > 0u64 {
+            out.t3_home = v
+        } else if out.home.len > 0u64 {
+            out.t3_home = join_sub(out.home.clone(), ".t3".clone())
+        }
+    }
+    if out.tmp.len == 0u64 {
+        let tmp_path: str = join_sub(root.clone(), "tmp".clone())
+        let prep: Result<str, cfg.secure_fs.SecureError> = try {
+            Result.Ok(cfg.secure_fs.prepare_root(tmp_path.clone())?)
+        } catch { e => Result.Err(e) };
+        match prep {
+            Result.Ok(_) => (),
+            Result.Err(e) => return Result.Err(err("tmp_error", e.code.clone())),
+        }
+        out.tmp = tmp_path
+    }
+    let precisa_home: bool = match cmd {
+        Command.IssueOperate => true,
+        Command.RenewOperate => true,
+        _ => false,
+    };
+    if precisa_home && out.home.len == 0u64 {
+        return Result.Err(err("home_missing", "HOME/USERPROFILE not set; pass --home"))
+    }
+    Result.Ok(out)
+}
+
+pub fn run_inside(root: str, config: cfg.config.Config, opts: AppOptions, cmd: Command) -> Result<(), AppError>
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.sys.Env,
+        http.Client, http.HostLookup, token.AvisoMcp, token.Armazenamento, Hooks,
+        cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys,
+        std.os.Libc, std.Unsafe
+    } {
+    let opts_res: Result<AppOptions, AppError> = resolve_service_paths(root, opts, cmd)
+    let opts: AppOptions = match opts_res {
+        Result.Ok(v) => v,
+        Result.Err(e) => return Result.Err(e),
+    };
     let opts: AppOptions = with_installation_name(config.clone(), opts)
     let loaded: Result<(Option<token.Registro>, Option<token.Registro>), AppError> = load_tokens()
     let (mcp_opt, op_opt): (Option<token.Registro>, Option<token.Registro>) = match loaded {
@@ -489,8 +567,16 @@ pub fn run_app(root: str, opts: AppOptions, cmd: Command) -> Result<(), AppError
                     finish_session_quiet(move lk, old_umask, res)
                 },
                 Command.Run => {
-                    let res: Result<(), AppError> = run_session(root.clone(), config.clone(), opts.clone(), move st)
-                    finish_session(move lk, old_umask, res)
+                    match resolve_service_paths(root.clone(), opts.clone(), Command.Run) {
+                        Result.Err(e) => {
+                            store.close_store(move st)
+                            finish_session(move lk, old_umask, Result.Err(e))
+                        },
+                        Result.Ok(ropts) => {
+                            let res: Result<(), AppError> = run_session(root.clone(), config.clone(), ropts, move st)
+                            finish_session(move lk, old_umask, res)
+                        },
+                    }
                 },
                 _ => {
                     let res: Result<(), AppError> = provide {
@@ -498,7 +584,7 @@ pub fn run_app(root: str, opts: AppOptions, cmd: Command) -> Result<(), AppError
                         NoHooks,
                         StoreStorage,
                     } {
-                        run_inside(config, opts, cmd)
+                        run_inside(root.clone(), config, opts, cmd)
                     }
                     finish_session(move lk, old_umask, res)
                 },

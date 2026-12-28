@@ -123,7 +123,7 @@ fn parse_cli(args: Vec<str>) -> Result<Cli, app.AppError> {
 }
 
 fn run_teste(root: str, opts: app.AppOptions, cmd: app.Command, fault: SaveFault, pause: PauseSpec) -> Result<(), app.AppError>
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.os.Libc, http.Client, http.HostLookup, token.AvisoMcp, store.UmaskSys, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.sys.Env, std.os.Libc, http.Client, http.HostLookup, token.AvisoMcp, store.UmaskSys, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     let opened: Result<(cfg.secure_fs.InstanceLock, u32, cfg.config.Config, store.Store), app.AppError> = app.open_session(root)
     match opened {
         .Ok((lk, old_umask, config, st)) => {
@@ -136,7 +136,7 @@ fn run_teste(root: str, opts: app.AppOptions, cmd: app.Command, fault: SaveFault
                 PausaStorage(pause.stage, pause.marker.clone(), pause.ms),
                 PauseHooks(pause.stage, pause.marker.clone(), pause.ms),
             } {
-                app.run_inside(config, opts, cmd)
+                app.run_inside(root.clone(), config, opts, cmd)
             }
             app.finish_session(move lk, old_umask, res)
         },
