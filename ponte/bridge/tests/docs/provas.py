@@ -314,6 +314,23 @@ def check_parity(c):
         c.check("erros.todos_documentados." + rel, len(faltando) == 0, str(faltando[:8]))
 
 
+def check_answer_semantics(c):
+    casos = [
+        ("docs/en/commands.md",
+         "A valid ref that was already decided returns `already_decided`",
+         "dispute"),
+        ("docs/pt-BR/commands.md",
+         "Um ref válido já decidido devolve `already_decided`",
+         "disputa"),
+    ]
+    for rel, antigo, vocabulario in casos:
+        txt = ler(os.path.join(REPO, rel))
+        ok = (antigo not in txt and "ref_not_found" in txt
+              and "already_decided" in txt and vocabulario in txt)
+        c.check("doc.ref_fechado_devolve_ref_not_found." + rel, ok,
+                "frase antiga ou explicacao de disputa ausente")
+
+
 def check_legacy_word(c):
     """Falha se o nome antigo aparecer fora do glossario, ADR e da nota de migracao."""
     word = "mailbox"
@@ -582,6 +599,7 @@ def main():
     static_json_checks(c)
     check_links(c)
     check_parity(c)
+    check_answer_semantics(c)
     check_legacy_word(c)
     rodar_exemplos(c)
     return c.fim()

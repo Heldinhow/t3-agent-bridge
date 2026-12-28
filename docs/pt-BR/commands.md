@@ -132,7 +132,7 @@ Campos:
 - **Pergunta:** `text` é obrigatório em vez de `decision`. Precisa ser não vazio após trim, no máximo 4000 caracteres, sem NUL e sem começar com `-` depois de espaço. Pergunta não aceita decisão e aprovação não aceita texto (`invalid_request`).
 - `user_approved: true` é a declaração do agente de que a pessoa decidiu explicitamente; não é prova. O TOTP é a prova. Nunca aprove em nome de uma pessoa sem a decisão explícita dela.
 
-Resultado: `{"outcome":"confirmed","decision":"accept"|"decline"|"answer","ref":"..."}`. Um ref válido já decidido devolve `already_decided`; pedido expirado/cancelado/desconhecido devolve `request_not_found`.
+Resultado: `{"outcome":"confirmed","decision":"accept"|"decline"|"answer","ref":"..."}`. Um `ref` só resolve enquanto o pedido está aberto para este canal: pedido desconhecido, expirado, cancelado ou já decidido devolve `ref_not_found` (e um ref que casa com mais de um pedido aberto devolve `ref_ambiguous`). `already_decided` é devolvido quando esta resposta perde a disputa concorrente por um pedido ainda aberto para outra resposta.
 
 ```json
 {"id":"doc-approve-1","type":"t3.answer","ref":"<REF>","decision":"approve","user_approved":true,"totp":"<TOTP_CODE>"}

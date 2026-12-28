@@ -132,7 +132,7 @@ Fields:
 - **Question:** `text` is required instead of `decision`. It must be non-empty after trim, at most 4000 characters, contain no NUL, and not start with `-` after whitespace. A question cannot accept a decision and an approval cannot accept text (`invalid_request`).
 - `user_approved: true` is the agent's declaration that the person explicitly decided; it is not proof. TOTP is the proof. Never approve on behalf of a person without their explicit decision.
 
-Result: `{"outcome":"confirmed","decision":"accept"|"decline"|"answer","ref":"..."}`. A valid ref that was already decided returns `already_decided`; an expired/cancelled/unknown request returns `request_not_found`.
+Result: `{"outcome":"confirmed","decision":"accept"|"decline"|"answer","ref":"..."}`. A `ref` resolves only while its request is open for this channel: an unknown, expired, cancelled, or already-decided request returns `ref_not_found` (a ref matching more than one open request returns `ref_ambiguous`). `already_decided` is returned when this answer loses a concurrent dispute for a still-open request to another answer.
 
 ```json
 {"id":"doc-approve-1","type":"t3.answer","ref":"<REF>","decision":"approve","user_approved":true,"totp":"<TOTP_CODE>"}
