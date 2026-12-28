@@ -6,8 +6,12 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
+import socket
+import sqlite3
 import subprocess
 import sys
+import threading
 import time
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
@@ -15,6 +19,16 @@ COMUM_APP = os.path.join(AQUI, "..", "..", "app", "comum.py")
 spec = importlib.util.spec_from_file_location("protocol_app_comum", COMUM_APP)
 ac = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ac)
+
+def _carregar(nome, caminho):
+    spec = importlib.util.spec_from_file_location(nome, caminho)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[nome] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+FakeMcp = _carregar("protocol_fake_mcp", os.path.join(AQUI, "..", "..", "status", "testes", "fake_mcp.py")).FakeMcp
+FakeT3 = _carregar("protocol_fake_t3", os.path.join(AQUI, "..", "..", "ws_t3", "testes", "fake_t3.py")).FakeT3
 
 WIN = os.name == "nt"
 PY = sys.executable
@@ -415,6 +429,503 @@ def parte_journal(c):
             (rcl2.stdout or "") + f" old={os.path.exists(old_json)} mid={os.path.exists(mid_json)}")
 
 
+def plain(p):
+    return p.replace("\\", "/")
+
+
+def ler(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def wait_until(pred, timeout=12.0, step=0.05):
+    fim = time.time() + timeout
+    while time.time() < fim:
+        try:
+            v = pred()
+            if v:
+                return v
+        except Exception:
+            pass
+        time.sleep(step)
+    try:
+        return pred()
+    except Exception:
+        return False
+
+
+def db_connect(path):
+    con = sqlite3.connect(path, timeout=10.0)
+    return con
+
+
+def chmod_privados_db(db):
+    if WIN:
+        return
+    for suf in ("", "-wal", "-shm", "-journal"):
+        p = db + suf
+        if os.path.exists(p):
+            os.chmod(p, 0o600)
+
+
+def inserir_token(db, nome, valor, issuer, escopo):
+    os.umask(0o077)
+    con = db_connect(db)
+    try:
+        con.execute(
+            "INSERT OR REPLACE INTO tokens(nome, valor, escopo, emitido_em, expira_em, sessao_id, issuer, criado_em, atualizado_em) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (nome, valor, escopo, 1, 10**15, "", issuer, 1, 1))
+        con.commit()
+    finally:
+        con.close()
+    chmod_privados_db(db)
+
+
+def remover_token(db, nome):
+    con = db_connect(db)
+    try:
+        con.execute("DELETE FROM tokens WHERE nome=?", (nome,))
+        con.commit()
+    finally:
+        con.close()
+    chmod_privados_db(db)
+
+
+def criar_raiz(base, nome, port, canais, tokens):
+    w = os.path.join(base, nome)
+    os.makedirs(w, exist_ok=True)
+    root = os.path.join(w, "raiz")
+    home = os.path.join(w, "home")
+    tmp = os.path.join(w, "tmp")
+    preparar_pasta(root)
+    preparar_pasta(home)
+    preparar_pasta(tmp)
+    cfg = {
+        "version": 2,
+        "installation": {"name": "proto-test", "locale": "pt-BR"},
+        "t3": {"address": f"http://127.0.0.1:{port}"},
+        "channels": canais,
+        "paths": {"t3_cli": plain(os.path.abspath(sys.executable))},
+        "intervals": {"reconcile_s": 60},
+        "limits": {"command_request_bytes": 524288, "command_output_bytes": 200000,
+                   "webhook_body_bytes": 1048576, "request_timeout_s": 600},
+    }
+    cp = os.path.join(root, "config.json")
+    with open(cp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False)
+    if not WIN:
+        os.chmod(cp, 0o600)
+    r = rodar([APP, "create", plain(root)], timeout=30)
+    if r.returncode != 0 or "CREATE_OK" not in (r.stdout or ""):
+        raise RuntimeError("create falhou: " + (r.stdout or "") + (r.stderr or ""))
+    db = os.path.join(root, "ponte.sqlite")
+    issuer = f"http://127.0.0.1:{port}"
+    for nome_tok, valor, escopo in tokens:
+        inserir_token(db, nome_tok, valor, issuer, escopo)
+    return {"w": w, "root": root, "home": home, "tmp": tmp, "db": db, "log": os.path.join(w, "daemon.log")}
+
+
+def iniciar_daemon(sc, log_path=None):
+    args = [APP, "run", plain(sc["root"]), "--home", plain(sc["home"]), "--t3-home", plain(sc["home"]),
+            "--tmp", plain(sc["tmp"]), "--name", "proto-test"]
+    lp = log_path or sc["log"]
+    f = open(lp, "w", encoding="utf-8")
+    kw = dict(stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    if WIN:
+        kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kw["start_new_session"] = True
+    p = subprocess.Popen(args, **kw)
+    p._log = f
+    p._log_path = lp
+    return p
+
+
+def parar_daemon(p, timeout=6.0):
+    if p is None:
+        return None, 9.0
+    t0 = time.time()
+    if p.poll() is None:
+        try:
+            if WIN:
+                p.send_signal(signal.CTRL_BREAK_EVENT)
+            else:
+                p.send_signal(signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait(timeout=3)
+    dt = time.time() - t0
+    try:
+        p._log.close()
+    except Exception:
+        pass
+    return p.returncode, dt
+
+
+def matar_daemon(p):
+    if p is None:
+        return
+    if p.poll() is None:
+        try:
+            p.kill()
+            p.wait(timeout=5)
+        except Exception:
+            pass
+    try:
+        p._log.close()
+    except Exception:
+        pass
+
+
+def escrever_pedido(mb, req_id, raw):
+    inbox = os.path.join(mb, "inbox")
+    os.makedirs(inbox, exist_ok=True)
+    tmp = os.path.join(inbox, ".tmp-" + req_id)
+    path = os.path.join(inbox, req_id + ".json")
+    data = raw if isinstance(raw, bytes) else raw.encode("utf-8")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+    if not WIN:
+        os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    return path
+
+
+def pedido(mb, req_id, raw, timeout=25.0):
+    out = os.path.join(mb, "outbox", req_id + ".json")
+    escrever_pedido(mb, req_id, raw)
+    if not wait_until(lambda: os.path.exists(out), timeout):
+        return None
+    for _ in range(30):
+        try:
+            return json.loads(open(out, encoding="utf-8").read())
+        except Exception:
+            time.sleep(0.03)
+    return None
+
+
+def parte_status(c):
+    tok = "tok-protocol-mcp-98765"
+    SECRETS.append(tok)
+    threads = [{
+        "threadId": "t01", "title": "Alpha Protocol", "status": "idle",
+        "latestRunId": "run-1", "waitingForInput": False,
+        "updatedAt": "2026-12-27T12:00:00Z",
+    }]
+    srv = FakeMcp(tok, threads)
+    srv_base = srv.base
+    mb = plain(os.path.join(WORK, "status-case", "raiz", "mb-alpha"))
+    canais = [{"id": "alpha", "enabled": True, "level": "important", "authenticator": False,
+               "input": {"adapter": "command_folder", "path": mb}}]
+    p = None
+    try:
+        sc = criar_raiz(WORK, "status-case", srv.port, canais,
+                        [("mcp-read", tok, "orchestration:read")])
+        p = iniciar_daemon(sc)
+        okrun = wait_until(lambda: "RUN_OK channels=1 command_folder=1 inbox=0" in ler(sc["log"]), 15.0)
+        c.check("folder.status_daemon_sobe", bool(okrun), ler(sc["log"])[-300:])
+        if not okrun:
+            return
+        # caminho antigo argv: bytes, resposta e auditoria iguais aos de hoje
+        raw_old = b'{"id": "old1", "argv": ["bridge-ping"]}\n'
+        r_old = pedido(mb, "old1", raw_old)
+        c.check("folder.argv_antigo_continua",
+                isinstance(r_old, dict) and r_old.get("ok") is True and r_old.get("exit_code") == 0
+                and isinstance(r_old.get("stdout"), str) and json.loads(r_old["stdout"]).get("pong") is True
+                and "result" not in r_old and "error" not in r_old
+                and set(["ok", "exit_code", "stdout", "stderr", "truncated", "id", "finished_at"]).issubset(set(r_old.keys())),
+                str(r_old))
+        req_audit = open(os.path.join(sc["root"], "mb-alpha", "done", "old1.request.json"), "rb").read()
+        c.check("folder.argv_antigo_pedido_cru", req_audit == raw_old, repr(req_audit[:120]))
+        # status novo pelo protocolo
+        raw_st = '{"id":"new-status","type":"t3.status"}'
+        r_st = pedido(mb, "new-status", raw_st)
+        c.check("folder.t3_status_ok",
+                isinstance(r_st, dict) and r_st.get("ok") is True and r_st.get("id") == "new-status"
+                and isinstance(r_st.get("result"), dict) and r_st["result"].get("source") == "mcp"
+                and any(t.get("thread_id") == "t01" for t in r_st["result"].get("threads", [])),
+                str(r_st)[:400])
+        meta_path = os.path.join(sc["root"], "mb-alpha", "done", "new-status.request.json")
+        meta = json.loads(open(meta_path, encoding="utf-8").read())
+        c.check("folder.novo_meta_so_id_type_hash_horario",
+                set(meta.keys()) == {"id", "type", "hash", "accepted_at"}
+                and meta["id"] == "new-status" and meta["type"] == "t3.status"
+                and meta["hash"] == hashlib.sha256(raw_st.encode()).hexdigest(),
+                str(meta))
+        audit_path = os.path.join(sc["root"], "mb-alpha", "done", "new-status.result.json")
+        audit = json.loads(open(audit_path, encoding="utf-8").read())
+        c.check("folder.auditoria_nova_sem_resultado",
+                set(audit.keys()) == {"id", "type", "hash", "ok", "finished_at"}
+                and audit["ok"] is True and "result" not in audit and "code" not in audit,
+                str(audit))
+        for pth in (meta_path, audit_path, os.path.join(sc["root"], "mb-alpha", "outbox", "new-status.json")):
+            c.check("folder.arquivo_privado_" + os.path.basename(pth), arq_privado(pth), pth)
+        # campo desconhecido com Bearer: recusado e segredo fora de auditoria/log/registro
+        bearer = "Bearer SUPERSECRETBEARER123"
+        SECRETS.append(bearer)
+        raw_bad = json.dumps({"id": "new-auth", "type": "t3.status", "authorization": bearer})
+        r_bad = pedido(mb, "new-auth", raw_bad)
+        c.check("folder.campo_desconhecido_recusado",
+                isinstance(r_bad, dict) and r_bad.get("ok") is False
+                and r_bad.get("error", {}).get("code") == "invalid_request", str(r_bad))
+        done_txt = b""
+        for n in os.listdir(os.path.join(sc["root"], "mb-alpha", "done")):
+            done_txt += open(os.path.join(sc["root"], "mb-alpha", "done", n), "rb").read()
+        c.check("folder.sem_bearer_em_auditoria",
+                bearer.encode() not in done_txt and b"authorization" not in done_txt,
+                done_txt[-200:].decode("utf-8", "replace"))
+        # argv e type juntos: recusado, caminho novo, sem gravar cru
+        raw_both = '{"id":"both1","argv":["bridge-ping"],"type":"t3.status"}'
+        r_both = pedido(mb, "both1", raw_both)
+        c.check("folder.argv_e_type_recusado",
+                isinstance(r_both, dict) and r_both.get("ok") is False
+                and r_both.get("error", {}).get("code") == "invalid_request"
+                and "stdout" not in r_both, str(r_both))
+        both_meta = open(os.path.join(sc["root"], "mb-alpha", "done", "both1.request.json"), "rb").read()
+        c.check("folder.argv_e_type_sem_cru",
+                b"bridge-ping" not in both_meta and b"argv" not in both_meta
+                and json.loads(both_meta.decode()).get("type") == "t3.status", both_meta[:200].decode("utf-8", "replace"))
+        # pedido novo com segredos (code/totp) e JSON truncado: nada cru em auditoria
+        raw_ans = json.dumps({"id": "ans-sec", "type": "t3.answer", "ref": "r_1", "code": "ANSCODE77",
+                              "decision": "approve", "user_approved": True, "totp": "112233"})
+        r_ans = pedido(mb, "ans-sec", raw_ans)
+        c.check("folder.answer_ainda_unsupported",
+                isinstance(r_ans, dict) and r_ans.get("ok") is False
+                and r_ans.get("error", {}).get("code") == "unsupported_command", str(r_ans))
+        raw_mal = '{"id":"badjson","type":"t3.answer","ref":"r_1","code":"MALFORMEDCODE","text":"SEGREDO123"'
+        r_mal = pedido(mb, "badjson", raw_mal)
+        c.check("folder.json_novo_truncado_recusado",
+                isinstance(r_mal, dict) and r_mal.get("ok") is False
+                and r_mal.get("error", {}).get("code") == "invalid_json", str(r_mal))
+        segredos_ans = b"ANSCODE77", b"112233", b"MALFORMEDCODE", b"SEGREDO123", raw_ans.encode(), raw_mal.encode()
+        txt_ans = b""
+        for n in os.listdir(os.path.join(sc["root"], "mb-alpha", "done")):
+            txt_ans += open(os.path.join(sc["root"], "mb-alpha", "done", n), "rb").read()
+        for n in ("ans-sec", "badjson"):
+            op = os.path.join(sc["root"], "mb-alpha", "outbox", n + ".json")
+            if os.path.exists(op):
+                txt_ans += open(op, "rb").read()
+        c.check("folder.answer_metadata_sem_segredo",
+                all(x not in txt_ans for x in segredos_ans), txt_ans[-300:].decode("utf-8", "replace"))
+        # token recusado pelo T3 -> error.code claro
+        srv.token = "outro-token-nunca-salvo"
+        r_nt = pedido(mb, "new-badtoken", '{"id":"new-badtoken","type":"t3.status"}')
+        c.check("folder.status_token_recusado",
+                isinstance(r_nt, dict) and r_nt.get("ok") is False
+                and r_nt.get("error", {}).get("code") == "token_rejected", str(r_nt))
+        # servidor fora -> erro de transporte claro
+        srv.parar_servidor()
+        r_tr = pedido(mb, "new-trans", '{"id":"new-trans","type":"t3.status"}', timeout=20)
+        c.check("folder.status_transporte_claro",
+                isinstance(r_tr, dict) and r_tr.get("ok") is False
+                and r_tr.get("error", {}).get("code") in ("t3_unreachable", "t3_timeout", "transport_error")
+                and r_tr.get("error", {}).get("code") != "", str(r_tr))
+        rc, dt = parar_daemon(p)
+        p = None
+        log_txt = ler(sc["log"])
+        c.check("folder.status_parada_limpa", rc == 0 and "SHUTDOWN_OK" in log_txt and dt < 5.0, f"rc={rc} dt={dt:.2f}")
+        c.check("folder.status_log_sem_segredo",
+                tok not in log_txt and bearer not in log_txt and "new-status" not in log_txt,
+                log_txt[-300:])
+    finally:
+        if p is not None:
+            matar_daemon(p)
+        try:
+            srv.parar_servidor()
+        except Exception:
+            pass
+        shutil.rmtree(os.path.join(WORK, "status-case"), ignore_errors=True)
+
+
+def seed_pending(db, channel, rid, thread, code, *, usada=False, expirada=False, entregue=False):
+    now_ms = int(time.time() * 1000)
+    fact_id = "request.opened:" + rid
+    ref = "r_" + hashlib.sha256(("ref:" + channel + ":" + rid).encode()).hexdigest()[:8]
+    payload = json.dumps({
+        "v": 2, "id": hashlib.sha256(fact_id.encode()).hexdigest(), "type": "request.opened",
+        "occurred_at": "2026-12-27T00:00:00.000Z", "thread": {"title": "T " + rid},
+        "text": "pede", "request": {"kind": "approval", "ref": ref, "code": code,
+                                     "choices": ["approve", "deny"], "expires_at": "2026-12-30T00:00:00Z"},
+    }, ensure_ascii=False)
+    valida_ate = now_ms - 1000 if expirada else now_ms + 600_000
+    con = db_connect(db)
+    try:
+        con.execute("INSERT OR IGNORE INTO channels(canal, ativo, pausado) VALUES(?, 1, 0)", (channel,))
+        con.execute("INSERT OR REPLACE INTO facts(id, tipo, criado_em) VALUES(?, 'request.opened', ?)", (fact_id, now_ms))
+        if entregue:
+            con.execute(
+                "INSERT OR REPLACE INTO outbox(canal, fato_id, payload, tentativas, proxima_tentativa, estado, criado_em, entregue_em) "
+                "VALUES(?, ?, '', 1, ?, 'entregue', ?, ?)", (channel, fact_id, now_ms, now_ms, now_ms))
+        else:
+            con.execute(
+                "INSERT OR REPLACE INTO outbox(canal, fato_id, payload, tentativas, proxima_tentativa, estado, criado_em, entregue_em) "
+                "VALUES(?, ?, ?, 0, ?, 'pendente', ?, NULL)", (channel, fact_id, payload, now_ms, now_ms))
+        if usada:
+            con.execute(
+                "INSERT OR REPLACE INTO requests(id, thread, fato_id, estado, canal_vencedor, decisao, command_id, decidido_em, criado_em, expira_em, encerrado_em, decisao_final, origem_final) "
+                "VALUES(?, ?, ?, 'ja_decidido', NULL, NULL, NULL, NULL, ?, ?, ?, 'accept', 'external')",
+                (rid, thread, fact_id, now_ms, valida_ate, now_ms))
+            usado_em = now_ms
+        else:
+            con.execute(
+                "INSERT OR REPLACE INTO requests(id, thread, fato_id, estado, canal_vencedor, decisao, command_id, decidido_em, criado_em, expira_em, encerrado_em, decisao_final, origem_final) "
+                "VALUES(?, ?, ?, 'aberto', NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, NULL)",
+                (rid, thread, fact_id, now_ms, valida_ate))
+            usado_em = None
+        con.execute(
+            "INSERT OR REPLACE INTO refs(canal, hash, pedido_id, valida_ate, usado_em) VALUES(?, ?, ?, ?, ?)",
+            (channel, hashlib.sha256(code.encode()).hexdigest(), rid, valida_ate, usado_em))
+        con.commit()
+    finally:
+        con.close()
+    chmod_privados_db(db)
+    return ref
+
+
+def parte_pending(c):
+    mcp_tok = "tok-protocol-mcp-pending-1"
+    op_tok = "tok-protocol-op-pending-1"
+    SECRETS.append(mcp_tok)
+    SECRETS.append(op_tok)
+    srv = FakeT3(0)
+    port = srv.port
+    base = f"http://127.0.0.1:{port}"
+    rids = ["rid-ok", "rid-quest", "rid-used", "rid-exp", "rid-deliv"]
+    code_ok = "OKCODE23"
+    code_quest = "QUEST456"
+    code_used = "USED789A"
+    code_exp = "EXPIRED2"
+    code_deliv = "DELIV345"
+    codes = [code_ok, code_quest, code_used, code_exp, code_deliv]
+    SECRETS.extend(codes)
+    for rid, code in (("rid-ok", code_ok), ("rid-quest", code_quest), ("rid-used", code_used),
+                      ("rid-exp", code_exp), ("rid-deliv", code_deliv), ("rid-other", "OTHER123")):
+        tid = "th-" + rid
+        if rid == "rid-quest":
+            srv.add_request(rid, tid, "Pergunta " + rid, "user_input", item={
+                "type": "user_input_request", "requestId": rid,
+                "questions": [{"id": "cor", "header": "Cor", "question": "Qual cor?",
+                               "options": [{"label": "Azul", "description": "fria", "value": "blue"}],
+                               "allowCustomAnswer": False}]})
+        else:
+            srv.add_request(rid, tid, "Aprovacao " + rid, "command", item={
+                "type": "approval_request", "requestId": rid, "prompt": "Rodar comando " + rid,
+                "options": [{"decision": "accept", "label": "Aprovar"},
+                            {"decision": "decline", "label": "Negar"}]})
+    mb = plain(os.path.join(WORK, "pending-case", "raiz", "mb-alpha"))
+    canais = [{"id": "alpha", "enabled": True, "level": "important", "authenticator": False,
+               "input": {"adapter": "command_folder", "path": mb}}]
+    p = None
+    try:
+        sc = criar_raiz(WORK, "pending-case", port, canais, [("mcp-read", mcp_tok, "orchestration:read")])
+        db = sc["db"]
+        ref_ok = seed_pending(db, "alpha", "rid-ok", "th-rid-ok", code_ok)
+        ref_quest = seed_pending(db, "alpha", "rid-quest", "th-rid-quest", code_quest)
+        ref_used = seed_pending(db, "alpha", "rid-used", "th-rid-used", code_used, usada=True)
+        ref_exp = seed_pending(db, "alpha", "rid-exp", "th-rid-exp", code_exp, expirada=True)
+        ref_deliv = seed_pending(db, "alpha", "rid-deliv", "th-rid-deliv", code_deliv, entregue=True)
+        seed_pending(db, "beta", "rid-other", "th-rid-other", "OTHER123")
+        p = iniciar_daemon(sc)
+        okrun = wait_until(lambda: "RUN_OK channels=1 command_folder=1 inbox=0" in ler(sc["log"]), 15.0)
+        c.check("folder.pending_daemon_sobe", bool(okrun), ler(sc["log"])[-300:])
+        if not okrun:
+            return
+        # sem token operar: erro claro
+        r_nt = pedido(mb, "pend-nt", '{"id":"pend-nt","type":"t3.pending"}')
+        c.check("folder.pending_no_token",
+                isinstance(r_nt, dict) and r_nt.get("ok") is False
+                and r_nt.get("error", {}).get("code") == "no_token", str(r_nt))
+        # para o primeiro ciclo e grava o token operar com o daemon parado
+        rc1, dt1 = parar_daemon(p)
+        p = None
+        c.check("folder.pending_primeira_parada_limpa", rc1 == 0 and dt1 < 5.0, f"rc={rc1} dt={dt1:.2f}")
+        inserir_token(db, "t3-operate", op_tok, base, "orchestration:read orchestration:operate")
+        sc["log"] = os.path.join(sc["w"], "daemon2.log")
+        p = iniciar_daemon(sc)
+        okrun2 = wait_until(lambda: "RUN_OK channels=1 command_folder=1 inbox=0" in ler(sc["log"]), 15.0)
+        c.check("folder.pending_daemon_sobe_com_token", bool(okrun2), ler(sc["log"])[-300:])
+        if not okrun2:
+            return
+        raw_p = '{"id":"pend-ok","type":"t3.pending"}'
+        r_p = pedido(mb, "pend-ok", raw_p, timeout=30)
+        c.check("folder.pending_lista_json",
+                isinstance(r_p, dict) and r_p.get("ok") is True and isinstance(r_p.get("result"), list),
+                str(r_p)[:400])
+        if not (isinstance(r_p, dict) and isinstance(r_p.get("result"), list)):
+            return
+        itens = {x.get("request_id"): x for x in r_p["result"] if isinstance(x, dict)}
+        iok = itens.get("rid-ok", {})
+        iq = itens.get("rid-quest", {})
+        c.check("folder.pending_ref_code_validos",
+                iok.get("ref") == ref_ok and iok.get("code") == code_ok and iok.get("kind") == "approval"
+                and iok.get("provider_kind") == "command" and isinstance(iok.get("choices"), list)
+                and iq.get("ref") == ref_quest and iq.get("code") == code_quest
+                and iq.get("kind") == "user-input" and isinstance(iq.get("questions"), list),
+                str(itens)[:500])
+        def sem_par(item):
+            return isinstance(item, dict) and "ref" not in item and "code" not in item
+        c.check("folder.pending_sem_ref_usada_vencida_entregue_outro_canal",
+                sem_par(itens.get("rid-used")) and sem_par(itens.get("rid-exp"))
+                and sem_par(itens.get("rid-deliv")) and sem_par(itens.get("rid-other")),
+                str({k: {"ref": v.get("ref"), "code": v.get("code")} for k, v in itens.items()}))
+        # resultado de pending com code so pode ir ao outbox; auditoria/log/registro sem code
+        base_alpha = os.path.join(sc["root"], "mb-alpha")
+        audit_txt = ""
+        for n in os.listdir(os.path.join(base_alpha, "done")):
+            audit_txt += ler(os.path.join(base_alpha, "done", n))
+        log_txt = ler(sc["log"])
+        journal_txt = ""
+        jr = os.path.join(sc["root"], "commands")
+        if os.path.isdir(jr):
+            for dp, _, fs in os.walk(jr):
+                for n in fs:
+                    journal_txt += ler(os.path.join(dp, n))
+        c.check("folder.pending_code_so_no_outbox",
+                all(cd not in audit_txt and cd not in log_txt and cd not in journal_txt for cd in codes)
+                and code_ok in ler(os.path.join(base_alpha, "outbox", "pend-ok.json")),
+                f"audit={code_ok in audit_txt} log={code_ok in log_txt} journal={code_ok in journal_txt}")
+        # leitura sempre executa de novo: mesmo id reenvia e consulta o T3 outra vez
+        antes = srv.shell_calls
+        out_p = os.path.join(sc["root"], "mb-alpha", "outbox", "pend-ok.json")
+        os.unlink(out_p)
+        r_p2 = pedido(mb, "pend-ok", raw_p, timeout=30)
+        c.check("folder.pending_leitura_repete_mesmo_id",
+                isinstance(r_p2, dict) and r_p2.get("ok") is True and srv.shell_calls > antes
+                and any(x.get("request_id") == "rid-ok" and x.get("code") == code_ok for x in r_p2.get("result", [])),
+                f"antes={antes} depois={srv.shell_calls} r={str(r_p2)[:200]}")
+        # servidor fora: erro de transporte claro
+        srv.stop()
+        r_tr = pedido(mb, "pend-trans", '{"id":"pend-trans","type":"t3.pending"}', timeout=20)
+        c.check("folder.pending_transporte_claro",
+                isinstance(r_tr, dict) and r_tr.get("ok") is False
+                and r_tr.get("error", {}).get("code") in ("transport_error", "t3_timeout", "t3_unreachable")
+                and r_tr.get("error", {}).get("code") != "", str(r_tr))
+        rc, dt = parar_daemon(p)
+        p = None
+        log_txt = ler(sc["log"])
+        c.check("folder.pending_parada_limpa", rc == 0 and "SHUTDOWN_OK" in log_txt and dt < 5.0, f"rc={rc} dt={dt:.2f}")
+        c.check("folder.pending_log_sem_code", all(cd not in log_txt for cd in codes), log_txt[-300:])
+    finally:
+        if p is not None:
+            matar_daemon(p)
+        try:
+            srv.stop()
+        except Exception:
+            pass
+        shutil.rmtree(os.path.join(WORK, "pending-case"), ignore_errors=True)
+
+
 def main():
     global BIN, APP, WORK
     ap = argparse.ArgumentParser()
@@ -429,6 +940,11 @@ def main():
     c = C()
     parte_envelope(c)
     parte_journal(c)
+    if APP and os.path.exists(APP):
+        parte_status(c)
+        parte_pending(c)
+    else:
+        c.check("integracao_app_disponivel", False, APP)
     return c.fim()
 
 

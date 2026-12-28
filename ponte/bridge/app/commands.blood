@@ -402,7 +402,7 @@ pub fn classify(argv: Vec<str>) -> command_folder.Classification {
 // formatacao de pending/answer
 // ---------------------------------------------------------------------------
 
-fn choice_json(c: ws_t3.Choice) -> std.json.Value {
+pub fn choice_json(c: ws_t3.Choice) -> std.json.Value {
     let o = std.json.object()
     o.push("answer", std.json.Value.Str { value: c.answer.clone() })
     if c.label.len > 0u64 { o.push("label", std.json.Value.Str { value: c.label.clone() }) }
@@ -411,7 +411,7 @@ fn choice_json(c: ws_t3.Choice) -> std.json.Value {
     o.finish()
 }
 
-fn choices_json(list: Vec<ws_t3.Choice>) -> std.json.Value {
+pub fn choices_json(list: Vec<ws_t3.Choice>) -> std.json.Value {
     let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
     let i: u64 = 0u64
     while i < list.len() {
@@ -422,7 +422,7 @@ fn choices_json(list: Vec<ws_t3.Choice>) -> std.json.Value {
     std.json.Value.List { items: move out }
 }
 
-fn questions_json(list: Vec<ws_t3.Question>) -> std.json.Value {
+pub fn questions_json(list: Vec<ws_t3.Question>) -> std.json.Value {
     let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
     let i: u64 = 0u64
     while i < list.len() {
@@ -441,7 +441,7 @@ fn questions_json(list: Vec<ws_t3.Question>) -> std.json.Value {
     std.json.Value.List { items: move out }
 }
 
-fn pending_item_json(p: ws_t3.PendingRequest) -> std.json.Value {
+pub fn pending_item_json_refs(p: ws_t3.PendingRequest, ref_id: Option<str>, code: Option<str>) -> std.json.Value {
     let o = std.json.object()
     o.push("request_id", std.json.Value.Str { value: p.request_id.clone() })
     o.push("thread_id", std.json.Value.Str { value: p.thread_id.clone() })
@@ -455,7 +455,19 @@ fn pending_item_json(p: ws_t3.PendingRequest) -> std.json.Value {
     if p.choices.len() > 0u64 { o.push("choices", choices_json(p.choices.clone())) }
     if p.questions.len() > 0u64 { o.push("questions", questions_json(p.questions.clone())) }
     if p.unanswerable_reason.len > 0u64 { o.push("unanswerable_reason", std.json.Value.Str { value: p.unanswerable_reason.clone() }) }
+    match ref_id {
+        Option.Some(v) => o.push("ref", std.json.Value.Str { value: v.clone() }),
+        Option.None => (),
+    }
+    match code {
+        Option.Some(v) => o.push("code", std.json.Value.Str { value: v.clone() }),
+        Option.None => (),
+    }
     o.finish()
+}
+
+fn pending_item_json(p: ws_t3.PendingRequest) -> std.json.Value {
+    pending_item_json_refs(p, Option.None, Option.None)
 }
 
 fn pending_json(list: Vec<ws_t3.PendingRequest>) -> str {

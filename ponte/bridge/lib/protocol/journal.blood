@@ -288,6 +288,9 @@ pub fn run_effect(
     if !channel_ok(channel.clone()) || !safe_id(id.clone()) || hash.len == 0u64 {
         return Reply.err("journal_error".clone(), "invalid journal key".clone())
     }
+    if !ensure_dir(journal_root.clone()) {
+        return Reply.err("journal_error".clone(), "journal unavailable".clone())
+    }
     let dir: str = join_path(journal_root.clone(), channel.clone())
     if !ensure_dir(dir.clone()) {
         return Reply.err("journal_error".clone(), "journal unavailable".clone())
@@ -412,6 +415,14 @@ pub fn prepare_journal(base: str, channels: Vec<str>) -> Result<(), JournalError
     Result.Ok(())
 }
 
+fn exists_safe(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<bool, std.sys.IoError> = try { Result.Ok(std.sys.Fs.exists(path)?) } catch { e => Result.Err(e) };
+    match r {
+        Result.Ok(v) => v,
+        Result.Err(_) => true,
+    }
+}
+
 fn old_enough(path: str, threshold_ns: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let st_res: Result<std.sys.Stat, std.sys.IoError> = try { Result.Ok(std.sys.Fs.stat(path)?) } catch { e => Result.Err(e) };
     match st_res {
@@ -444,14 +455,38 @@ pub fn cleanup_journal(base: str, days: u64) -> u64 needs { std.sys.Fs, std.sys.
                         Result.Ok(files) => {
                             for f in files {
                                 let name: str = f.name.clone()
-                                if name.ends_with(".json") || name.ends_with(".lock") {
-                                    let full: str = join_path(dir.clone(), name)
+                                if name.ends_with(".json") {
+                                    let full: str = join_path(dir.clone(), name.clone())
                                     if old_enough(full.clone(), threshold_ns) {
                                         let rr: Result<(), std.sys.IoError> = try {
-                                            std.sys.Fs.remove(full)?;
+                                            std.sys.Fs.remove(full.clone())?;
                                             Result.Ok(())
                                         } catch { e => Result.Err(e) };
                                         if rr.is_ok() { removed += 1u64 }
+                                        let stem: str = name[0..name.len - 5u64].clone()
+                                        let lock_full: str = join_path(dir.clone(), "${stem}.lock")
+                                        let lr: Result<(), std.sys.IoError> = try {
+                                            std.sys.Fs.remove(lock_full)?;
+                                            Result.Ok(())
+                                        } catch { e => Result.Err(e) };
+                                        if lr.is_ok() { removed += 1u64 }
+                                    }
+                                }
+                            }
+                            for f in files {
+                                let name: str = f.name.clone()
+                                if name.ends_with(".lock") {
+                                    let stem: str = name[0..name.len - 5u64].clone()
+                                    let rec_full: str = join_path(dir.clone(), "${stem}.json")
+                                    if !exists_safe(rec_full) {
+                                        let lock_full: str = join_path(dir.clone(), name)
+                                        if old_enough(lock_full.clone(), threshold_ns) {
+                                            let lr: Result<(), std.sys.IoError> = try {
+                                                std.sys.Fs.remove(lock_full)?;
+                                                Result.Ok(())
+                                            } catch { e => Result.Err(e) };
+                                            if lr.is_ok() { removed += 1u64 }
+                                        }
                                     }
                                 }
                             }

@@ -13,6 +13,14 @@ fn d_err(kind: str, detail: str) -> AppError {
     AppError { kind: kind.clone(), detail: detail.clone() }
 }
 
+fn d_journal_root(root: str) -> str {
+    if root.ends_with("/") || root.ends_with("\\") {
+        "${root}commands"
+    } else {
+        "${root}/commands"
+    }
+}
+
 fn d_store_error(e: store.StoreError) -> AppError {
     match e {
         store.StoreError.Missing => d_err("database_missing", "ponte.sqlite"),
@@ -159,6 +167,7 @@ fn report_loop(
     start_ns: u64,
     report_ms: u64,
     cleanup_ms: u64,
+    journal_root: str,
 ) -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
     defer release_shared_store(move db)
     defer std.sync.Shared.release_mutex<events.StreamCounters>(move stats)
@@ -192,6 +201,7 @@ fn report_loop(
                 .Ok(_) => (),
                 .Err(e) => print_line("RUN status=cleanup_error kind=${e.kind} detail=${e.detail}\n"),
             }
+            let _ = protocol.cleanup_journal(journal_root.clone(), 30u64)
             next_cln = std.u64.saturating_add(next_cln, cln_ns)
             if next_cln <= now2 { next_cln = std.u64.saturating_add(now2, cln_ns) }
         }
@@ -298,6 +308,15 @@ pub fn run_session(root: str, config: cfg.config.Config, opts: AppOptions, move 
         TokenState.Error { kind } => print_line("RUN status=alert kind=operate_token reason=${kind}\n"),
     }
 
+    // Registro duravel de comandos com efeito, por canal, na raiz da instalacao.
+    let journal_root: str = d_journal_root(root.clone())
+    let prep_j: Result<(), protocol.JournalError> = protocol.prepare_journal(journal_root.clone(), plan.sync_ids.clone())
+    match prep_j {
+        .Ok(_) => (),
+        .Err(e) => return Result.Err(d_err("command_journal_error", e.code.clone())),
+    }
+    let _ = protocol.cleanup_journal(journal_root.clone(), 30u64)
+
     // Pastas de comandos dos canais ligados (preparadas antes das tarefas: std.Unsafe fica na thread principal).
     let command_folders: Vec<CommandFolderSpec> = Vec.new()
     let inboxes: Vec<http_inbox.InboxOptions> = Vec.new()
@@ -328,6 +347,7 @@ pub fn run_session(root: str, config: cfg.config.Config, opts: AppOptions, move 
                         max_request_bytes: config.limits.command_request_bytes,
                         partial_write_grace_ms: 5_000u64,
                         cleanup_age_days: Option.Some(30u64),
+                        journal_root: journal_root.clone(),
                     }
                     let mbr: Result<command_folder.CommandFolder, command_folder.CommandFolderError> = try {
                         Result.Ok(command_folder.prepare(inp.path.clone(), mopts)?)
@@ -336,7 +356,7 @@ pub fn run_session(root: str, config: cfg.config.Config, opts: AppOptions, move 
                         .Ok(v) => v,
                         .Err(e) => return Result.Err(d_err("command_folder_error", e.code.clone())),
                     }
-                    command_folder.recover(mb.clone())
+                    command_folder.recover_channel(mb.clone(), ch.id.clone())
                     command_folder.cleanup(mb.clone())
                     command_folders.push(CommandFolderSpec { channel: ch.id.clone(), mb: mb.clone() })
                 } else if inp.adapter == "http_inbox" {
@@ -422,7 +442,9 @@ pub fn run_session(root: str, config: cfg.config.Config, opts: AppOptions, move 
     let ctx_s: std.sync.Shared<std.sync.Mutex<CommandContext>> = std.sync.Shared.new_mutex<CommandContext>(ctx)
     let handler_ctx: std.sync.Shared<std.sync.Mutex<CommandContext>> = ctx_s
     let handler_db: std.sync.Shared<std.sync.Mutex<store.Store>> = shared.share()
-    let run_res: Result<(), AppError> = provide { DaemonCommands(handler_ctx, move handler_db) } {
+    let proto_ctx: std.sync.Shared<std.sync.Mutex<CommandContext>> = ctx_s
+    let proto_db: std.sync.Shared<std.sync.Mutex<store.Store>> = shared.share()
+    let run_res: Result<(), AppError> = provide { DaemonCommands(handler_ctx, move handler_db), ProtocolRunner(proto_ctx, move proto_db) } {
         scope {
             let watch_task: std.tasks.Task<(), std.tasks.NoError> = fork {
                 let ws: std.tasks.CancelSource = stop_src.share()
@@ -435,7 +457,7 @@ pub fn run_session(root: str, config: cfg.config.Config, opts: AppOptions, move 
                 let rdb: std.sync.Shared<std.sync.Mutex<store.Store>> = shared.share()
                 let rst: std.sync.Shared<std.sync.Mutex<events.StreamCounters>> = stats.share()
                 let ost: std.sync.Shared<std.sync.Mutex<outbox.OutboxStats>> = out_stats.share()
-                report_loop(move rdb, move rst, move ost, rs.token(), start_ns, opts.report_ms, opts.cleanup_ms)
+                report_loop(move rdb, move rst, move ost, rs.token(), start_ns, opts.report_ms, opts.cleanup_ms, journal_root.clone())
             }
             let rec_task: std.tasks.Task<(), std.tasks.NoError> = fork {
                 recovery_loop(shared, arb_opts.clone(), stop, opts.recover_ms)

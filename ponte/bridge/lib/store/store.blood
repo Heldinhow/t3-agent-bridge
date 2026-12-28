@@ -134,6 +134,13 @@ pub struct UnfinishedRequest {
 }
 
 // Linha de requests para leitura pontual (repeticao de answer_id e conferencia de desfecho).
+@derive(std.Eq)
+pub struct PendingRef {
+    pub request_id: str,
+    pub ref_id: str,
+    pub code: str,
+}
+
 @derive(std.Eq, std.Show)
 pub struct RequestInfo {
     pub id: str,
@@ -2315,6 +2322,65 @@ pub fn lookup_ref_info(mut st: Store, channel: str, code: str, now: i64) -> RefL
                 }
             }
         } catch { e => Result<RefLookupInfo, bsqlite.Error>.Err(e) }
+        r
+    })?
+}
+
+fn json_field(keys: buf<str>, values: buf<std.json.Value>, key: str) -> Option<std.json.Value> {
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        if keys.get(i) == key { return Option.Some(values.get(i).clone()) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn json_field_str(keys: buf<str>, values: buf<std.json.Value>, key: str) -> str {
+    match json_field(keys, values, key) {
+        Option.Some(std.json.Value.Str { value }) => value,
+        _ => "".clone(),
+    }
+}
+
+// Leitura para t3.pending: pares ref/code ainda validos daquele canal, recuperados
+// do payload request.opened ainda nao entregue no outbox e conferidos contra a
+// linha em refs (hash do code, ref derivada do pedido, uso unico e validade).
+pub fn pending_refs(mut st: Store, channel: str, now: i64) -> Vec<PendingRef> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !canal_formato_ok(channel) || now < 0i64 { fail StoreError.InvalidInput }
+    com_leitura(mut st, { mut db: bsqlite.Database =>
+        let r: Result<Vec<PendingRef>, bsqlite.Error> = try {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(channel.clone()), bsqlite.OwnedVal.Int(now)]
+            let q: bsqlite.RowSet = db.query_params("SELECT r.id, f.hash, o.payload FROM requests r JOIN refs f ON f.pedido_id = r.id AND f.canal = ? JOIN outbox o ON o.canal = f.canal AND o.fato_id = r.fato_id WHERE r.estado = 'aberto' AND f.usado_em IS NULL AND f.valida_ate > ? AND o.estado = 'pendente' AND o.payload <> '' ORDER BY r.id", p.view_of())?
+            let out: Vec<PendingRef> = Vec.new()
+            let i: u64 = 0u64
+            while i < q.len() {
+                let rid: str = cel_str(q, i, 0u64)
+                let h: str = cel_str(q, i, 1u64)
+                let payload: str = cel_str(q, i, 2u64)
+                let parsed: Option<std.json.Value> = try {
+                    Option.Some(std.json.Value.parse(payload)?)
+                } catch { std.json.Bad { .. } => Option.None };
+                match parsed {
+                    Option.Some(std.json.Value.Object { keys, values }) => {
+                        if json_field_str(keys.clone(), values.clone(), "type") == "request.opened" {
+                            match json_field(keys, values, "request") {
+                                Option.Some(std.json.Value.Object { keys: rk, values: rv }) => {
+                                    let rf: str = json_field_str(rk.clone(), rv.clone(), "ref")
+                                    let code: str = json_field_str(rk, rv, "code")
+                                    if rf == ref_for(channel.clone(), rid.clone()) && hash_hex(code.clone()) == h {
+                                        out.push(PendingRef { request_id: rid, ref_id: rf, code: code })
+                                    }
+                                },
+                                _ => (),
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+                i += 1u64
+            }
+            Result<Vec<PendingRef>, bsqlite.Error>.Ok(out)
+        } catch { e => Result<Vec<PendingRef>, bsqlite.Error>.Err(e) }
         r
     })?
 }

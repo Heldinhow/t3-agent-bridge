@@ -20,6 +20,7 @@ pub struct CommandFolderOptions {
     pub max_request_bytes: u64 = 524_288u64,
     pub partial_write_grace_ms: u64 = 5_000u64,
     pub cleanup_age_days: Option<u64> = Option.None,
+    pub journal_root: str = "",
 }
 
 pub struct CommandFolder {
@@ -33,12 +34,20 @@ pub struct CommandFolder {
 @derive(Copy, std.Eq, std.Show)
 pub enum Lane { Quick, Waiting }
 
-@derive(std.Eq, std.Show)
+@derive(std.Eq)
+pub struct JsonJob {
+    pub kind: str,
+    pub hash: str,
+    pub raw: Vec<u8>,
+}
+
+@derive(std.Eq)
 pub struct Accepted {
     pub id: str,
     pub argv: Vec<str>,
     pub timeout_ms: u64,
     pub lane: Lane,
+    pub json: Option<JsonJob> = Option.None,
 }
 
 @derive(std.Eq, std.Show)
@@ -622,8 +631,140 @@ fn exists_safe(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+fn journal_root_for(mb: CommandFolder) -> str {
+    if mb.opts.journal_root.len > 0u64 {
+        mb.opts.journal_root.clone()
+    } else {
+        "${mb.root}/journal"
+    }
+}
+
+fn loose_type_key(raw: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < raw.len {
+        if raw[i] == 34u8 {
+            let start: u64 = i + 0u64
+            let mut_j: u64 = i + 1u64
+            let closed: bool = false
+            while mut_j < raw.len {
+                if raw[mut_j] == 92u8 { mut_j += 2u64; continue }
+                if raw[mut_j] == 34u8 { closed = true; break }
+                mut_j += 1u64
+            }
+            if !closed { return false }
+            let is_type: bool = mut_j - start == 5u64
+                && raw[start + 1u64] == 116u8 && raw[start + 2u64] == 121u8
+                && raw[start + 3u64] == 112u8 && raw[start + 4u64] == 101u8
+            if is_type {
+                let mut_k: u64 = mut_j + 1u64
+                while mut_k < raw.len && (raw[mut_k] == 32u8 || raw[mut_k] == 9u8
+                    || raw[mut_k] == 10u8 || raw[mut_k] == 13u8) { mut_k += 1u64 }
+                if mut_k < raw.len && raw[mut_k] == 58u8 { return true }
+            }
+            i = mut_j + 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    false
+}
+
+fn looks_new_json(raw: [u8]) -> bool {
+    let valid: Result<str, std.Malformed> = try {
+        Result.Ok(std.text.from_utf8_slice(raw)?)
+    } catch { e => Result.Err(e) };
+    match valid {
+        Result.Ok(_) => {
+            let parsed: Result<std.json.Value, std.json.Bad> = try {
+                Result.Ok(std.json.decode_value_bytes(raw, 64u64)?)
+            } catch { e => Result.Err(e) };
+            match parsed {
+                Result.Ok(std.json.Value.Object { keys, values }) => {
+                    let _ = values
+                    let i: u64 = 0u64
+                    while i < keys.len() {
+                        if keys.get(i) == "type" { return true }
+                        i += 1u64
+                    }
+                    false
+                },
+                _ => loose_type_key(raw),
+            }
+        },
+        Result.Err(_) => loose_type_key(raw),
+    }
+}
+
+fn write_new_meta(mb: CommandFolder, id: str, kind: str, hash: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let o = std.json.object()
+    o.push("id", std.json.Value.Str { value: id.clone() })
+    o.push("type", std.json.Value.Str { value: kind.clone() })
+    o.push("hash", std.json.Value.Str { value: hash.clone() })
+    o.push("accepted_at", std.json.Value.Str { value: make_stamp() })
+    write_durable_ok("${mb.done}/${id}.request.json", o.finish().encode())
+}
+
+fn write_protocol_outcome(mb: CommandFolder, outcome: protocol.Outcome) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    let out_path: str = "${mb.outbox}/${outcome.id}.json"
+    if !write_durable_ok(out_path, outcome.response.clone()) { return false }
+    let a = std.json.object()
+    a.push("id", std.json.Value.Str { value: outcome.id.clone() })
+    a.push("type", std.json.Value.Str { value: outcome.kind.clone() })
+    a.push("hash", std.json.Value.Str { value: outcome.hash.clone() })
+    a.push("ok", std.json.Value.Bool { value: outcome.ok })
+    a.push("finished_at", std.json.Value.Str { value: make_stamp() })
+    let _ = write_durable_ok("${mb.done}/${outcome.id}.result.json", a.finish().encode())
+    true
+}
+
+fn accept_new_json(mb: CommandFolder, name: str, stem: str, raw_slice: [u8]) -> Option<Accepted>
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let record: str = "${mb.done}/${stem}.request.json"
+    let inbox_path: str = "${mb.inbox}/${name}"
+    let parsed: Result<protocol.Command, protocol.Failure> = protocol.parse(raw_slice)
+    match parsed {
+        Result.Ok(cmd) => {
+            if !exists_safe(record.clone()) {
+                if !write_new_meta(mb.clone(), stem.clone(), cmd.kind.clone(), cmd.hash.clone()) { return Option.None }
+            }
+            if cmd.id != stem {
+                if !unlink_raw(inbox_path) { return Option.None }
+                let response: str = protocol.error_response(stem.clone(), "invalid_request".clone(), "id must match the file name".clone())
+                let outcome: protocol.Outcome = protocol.Outcome {
+                    id: stem.clone(), kind: cmd.kind.clone(), hash: cmd.hash.clone(),
+                    response: response, ok: false, parsed: false,
+                }
+                let _ = write_protocol_outcome(mb, outcome)
+                return Option.None
+            }
+            if !unlink_raw(inbox_path) { return Option.None }
+            let buf: Vec<u8> = Vec.with_capacity(raw_slice.len)
+            for b in raw_slice { buf.push(b) }
+            Option.Some(Accepted {
+                id: stem.clone(), argv: Vec.new(), timeout_ms: 120_000u64, lane: Lane.Quick,
+                json: Option.Some(JsonJob { kind: cmd.kind.clone(), hash: cmd.hash.clone(), raw: buf }),
+            })
+        },
+        Result.Err(f) => {
+            let kind: str = protocol.type_hint(raw_slice)
+            let hash: str = protocol.sha256_hex(raw_slice)
+            if !exists_safe(record.clone()) {
+                let _ = write_new_meta(mb.clone(), stem.clone(), kind.clone(), hash.clone())
+            }
+            if !unlink_raw(inbox_path) { return Option.None }
+            let response: str = protocol.error_response(stem.clone(), f.code.clone(), f.message.clone())
+            let outcome: protocol.Outcome = protocol.Outcome {
+                id: stem.clone(), kind: kind, hash: hash, response: response, ok: false, parsed: false,
+            }
+            let _ = write_protocol_outcome(mb, outcome)
+            Option.None
+        },
+    }
+}
+
 fn accept_path_ch(mb: CommandFolder, name: str) -> Option<Accepted>
-    needs { ChannelHandler, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    needs { ChannelHandler, protocol.Executor, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     if !ends_with_json(name) { return Option.None }
     let stem: str = strip_json(name)
     if stem.len() == 0u64 { return Option.None }
@@ -632,19 +773,26 @@ fn accept_path_ch(mb: CommandFolder, name: str) -> Option<Accepted>
         return Option.None
     }
     let record: str = "${mb.done}/${stem}.request.json"
-    if exists_safe(record) {
-        let _ = set_aside(mb, name)
-        return Option.None
-    }
+    let record_exists: bool = exists_safe(record)
     match read_request_file(mb, name) {
         ReadResult.Missing => return Option.None,
         ReadResult.Refused => {
             let _ = set_aside(mb, name)
-            let _ = finish_failed(mb, stem, "request file refused")
+            if !record_exists {
+                let _ = finish_failed(mb, stem, "request file refused")
+            }
             return Option.None
         },
         ReadResult.Data { raw, age_ns } => {
             let raw_slice: [u8] = raw
+            let is_new: bool = looks_new_json(raw_slice)
+            if record_exists && !is_new {
+                let _ = set_aside(mb, name)
+                return Option.None
+            }
+            if is_new {
+                return accept_new_json(mb, name, stem, raw_slice)
+            }
             let pr: Result<Accepted, RequestError> = parse_request_bytes_ch(raw_slice, stem)
             match pr {
                 .Ok(job) => {
@@ -667,23 +815,32 @@ fn accept_path_ch(mb: CommandFolder, name: str) -> Option<Accepted>
         },
     }
 }
-
 pub fn accept_path(mb: CommandFolder, name: str) -> Option<Accepted>
-    needs { CommandHandler, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    needs { CommandHandler, protocol.Executor, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     provide { IgnoreChannel } {
         accept_path_ch(mb, name)
     }
 }
 
 fn execute_job_ch(mb: CommandFolder, channel: str, job: Accepted) -> bool
-    needs { ChannelHandler, std.sys.Fs, std.sys.Clock } {
-    let result: CommandResult = ChannelHandler.run(channel, job.id.clone(), job.argv.clone(), job.timeout_ms)
-    if std.tasks.scope_cancelled() { return false }
-    write_finish(mb, job.id, result)
+    needs { ChannelHandler, protocol.Executor, std.sys.Fs, std.sys.Clock } {
+    match job.json {
+        Option.Some(j) => {
+            let jr: str = journal_root_for(mb.clone())
+            let outcome: protocol.Outcome = protocol.process_expected(jr, channel.clone(), j.raw, job.id.clone())
+            if std.tasks.scope_cancelled() { return false }
+            write_protocol_outcome(mb, outcome)
+        },
+        Option.None => {
+            let result: CommandResult = ChannelHandler.run(channel, job.id.clone(), job.argv.clone(), job.timeout_ms)
+            if std.tasks.scope_cancelled() { return false }
+            write_finish(mb, job.id, result)
+        },
+    }
 }
 
 pub fn execute_job(mb: CommandFolder, job: Accepted) -> bool
-    needs { CommandHandler, std.sys.Fs, std.sys.Clock } {
+    needs { CommandHandler, protocol.Executor, std.sys.Fs, std.sys.Clock } {
     provide { IgnoreChannel } {
         execute_job_ch(mb, "", job)
     }
@@ -730,7 +887,112 @@ fn audit_from_answer(mb: CommandFolder, id: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-pub fn recover(mb: CommandFolder) needs { std.sys.Fs, std.sys.Clock } {
+struct NewMeta {
+    kind: str,
+    hash: str,
+}
+
+fn read_new_meta(path: str) -> Option<NewMeta> needs { std.sys.Fs } {
+    let text_opt: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    let raw: str = match text_opt { Option.Some(t) => t, Option.None => return Option.None }
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(raw)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    match parsed {
+        Option.Some(std.json.Value.Object { keys, values }) => {
+            if keys.len() != 4u64 { return Option.None }
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let k: str = keys.get(i)
+                if !(k == "id" || k == "type" || k == "hash" || k == "accepted_at") { return Option.None }
+                i += 1u64
+            }
+            let kind: str = match json_get_last(keys.clone(), values.clone(), "type") {
+                Option.Some(std.json.Value.Str { value }) => value,
+                _ => return Option.None,
+            }
+            let hash: str = match json_get_last(keys.clone(), values.clone(), "hash") {
+                Option.Some(std.json.Value.Str { value }) => value,
+                _ => return Option.None,
+            }
+            match json_get_last(keys, values, "id") {
+                Option.Some(std.json.Value.Str { .. }) => (),
+                _ => return Option.None,
+            }
+            Option.Some(NewMeta { kind: kind, hash: hash })
+        },
+        _ => Option.None,
+    }
+}
+
+fn audit_from_protocol_answer(mb: CommandFolder, id: str, meta: NewMeta) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    let text_opt: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text("${mb.outbox}/${id}.json")?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    let raw: str = match text_opt { Option.Some(t) => t, Option.None => return false }
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(raw)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    match parsed {
+        Option.Some(std.json.Value.Object { keys, values }) => {
+            let same: bool = match json_get_last(keys.clone(), values.clone(), "id") {
+                Option.Some(std.json.Value.Str { value }) => value == id,
+                _ => false,
+            };
+            if !same { return false }
+            let ok_val: bool = match json_get_last(keys, values, "ok") {
+                Option.Some(std.json.Value.Bool { value }) => value,
+                _ => return false,
+            };
+            let a = std.json.object()
+            a.push("id", std.json.Value.Str { value: id.clone() })
+            a.push("type", std.json.Value.Str { value: meta.kind.clone() })
+            a.push("hash", std.json.Value.Str { value: meta.hash.clone() })
+            a.push("ok", std.json.Value.Bool { value: ok_val })
+            a.push("finished_at", std.json.Value.Str { value: make_stamp() })
+            write_durable_ok("${mb.done}/${id}.result.json", a.finish().encode())
+        },
+        _ => false,
+    }
+}
+
+fn recover_new_request(mb: CommandFolder, id: str, meta: NewMeta, channel: str)
+    needs { std.sys.Fs, std.sys.Clock } {
+    let result_path: str = "${mb.done}/${id}.result.json"
+    if exists_safe(result_path) { return () }
+    let out_path: str = "${mb.outbox}/${id}.json"
+    if exists_safe(out_path.clone()) {
+        if audit_from_protocol_answer(mb.clone(), id.clone(), meta.clone()) { return () }
+    }
+    let jr: str = journal_root_for(mb.clone())
+    let rec: Option<protocol.Outcome> = protocol.recover_record(jr, channel.clone(), id.clone())
+    let outcome: protocol.Outcome = match rec {
+        Option.Some(o) => o,
+        Option.None => {
+            let response: str = protocol.error_response(id.clone(), "interrupted".clone(), INTERRUPTED.clone())
+            protocol.Outcome {
+                id: id.clone(), kind: meta.kind.clone(), hash: meta.hash.clone(),
+                response: response, ok: false, parsed: false,
+            }
+        },
+    };
+    let _ = write_protocol_outcome(mb, outcome)
+}
+
+pub fn recover_channel(mb: CommandFolder, channel: str) needs { std.sys.Fs, std.sys.Clock } {
     let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
         Result.Ok(std.sys.Fs.list(mb.done)?)
     } catch {
@@ -743,9 +1005,15 @@ pub fn recover(mb: CommandFolder) needs { std.sys.Fs, std.sys.Clock } {
                 if name.ends_with(".request.json") {
                     let id: str = slice_str(name, 0u64, name.len() - 13u64)
                     if id.len() > 0u64 {
-                        let result_path: str = "${mb.done}/${id}.result.json"
-                        if !exists_safe(result_path) && !audit_from_answer(mb, id) {
-                            let _ = finish_failed(mb, id, INTERRUPTED)
+                        let req_path: str = "${mb.done}/${name}"
+                        match read_new_meta(req_path) {
+                            Option.Some(meta) => recover_new_request(mb.clone(), id, meta, channel.clone()),
+                            Option.None => {
+                                let result_path: str = "${mb.done}/${id}.result.json"
+                                if !exists_safe(result_path) && !audit_from_answer(mb.clone(), id.clone()) {
+                                    let _ = finish_failed(mb.clone(), id, INTERRUPTED)
+                                }
+                            },
                         }
                     }
                 }
@@ -753,6 +1021,10 @@ pub fn recover(mb: CommandFolder) needs { std.sys.Fs, std.sys.Clock } {
         },
         .Err(_) => (),
     }
+}
+
+pub fn recover(mb: CommandFolder) needs { std.sys.Fs, std.sys.Clock } {
+    recover_channel(mb, "".clone())
 }
 
 fn stat_age_ns(path: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } {
@@ -821,7 +1093,7 @@ pub fn cleanup(mb: CommandFolder) needs { std.sys.Fs, std.sys.Clock, std.os.Libc
 // ---------- daemon: duas filas, sinais e encerramento ----------
 
 fn worker_loop(tok: std.tasks.CancelToken, ch: std.sync.Channel<Work>)
-    needs { CommandHandler, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    needs { CommandHandler, protocol.Executor, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
     loop {
         if tok.is_cancelled() { break }
         let got: Result<Work, std.sync.RecvTimeoutError> = ch.recv_timeout(50_000_000u64)
@@ -839,7 +1111,7 @@ fn worker_loop(tok: std.tasks.CancelToken, ch: std.sync.Channel<Work>)
 }
 
 fn worker_loop_ch(mb: CommandFolder, channel: str, tok: std.tasks.CancelToken, ch: std.sync.Channel<Work>)
-    needs { ChannelHandler, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    needs { ChannelHandler, protocol.Executor, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
     loop {
         if tok.is_cancelled() { break }
         let got: Result<Work, std.sync.RecvTimeoutError> = ch.recv_timeout(50_000_000u64)
@@ -859,7 +1131,7 @@ fn worker_loop_ch(mb: CommandFolder, channel: str, tok: std.tasks.CancelToken, c
 // Laco de uma pasta de comandos dentro do daemon: nao pega trava nem escuta sinais; para
 // quando `stop` cancela. O canal e repassado ao ChannelHandler.
 pub fn serve(mb: CommandFolder, channel: str, stop: std.tasks.CancelToken) -> ()
-    needs { ChannelHandler, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    needs { ChannelHandler, protocol.Executor, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let quick_ch: std.sync.Channel<Work> = std.sync.Channel.unbounded<Work>()
     let wait_ch: std.sync.Channel<Work> = std.sync.Channel.unbounded<Work>()
     let poll_ms: u64 = mb.opts.poll_ms
@@ -934,7 +1206,7 @@ pub fn serve(mb: CommandFolder, channel: str, stop: std.tasks.CancelToken) -> ()
 
 pub fn run_daemon(root: str, opts: CommandFolderOptions) -> u8
     needs {
-        CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals,
+        CommandHandler, protocol.Executor, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals,
         std.sys.Stdio, std.tasks.Tasks, std.os.Libc,
         cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe,
     } {

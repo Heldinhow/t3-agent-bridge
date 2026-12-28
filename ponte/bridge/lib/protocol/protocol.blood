@@ -4,10 +4,14 @@
 //   protocol.process_expected(journal_root, channel, raw, expected_id) -> Outcome
 // Recebe o canal e os bytes crus do pedido e devolve Outcome.response, o texto
 // JSON completo de {"id","ok":true,"result":...} ou {"id","ok":false,"error":...}.
-// A execucao dos tipos vem de protocol.Executor (o app fornece o layer real; o
-// default Unsupported responde unsupported_command). Tipos novos entram em
-// seus proprios arquivos no app e ligam em Executor.implemented; o registro
-// duravel de efeitos fica em protocol.run_effect/journal.blood.
+// process_expected exige que o id do envelope seja expected_id (pasta); process
+// usa fallback_id quando o envelope nao traz id valido. journal_root deve ser
+// preparado com prepare_journal na thread principal. A execucao dos tipos vem
+// de protocol.Executor (o app fornece ProtocolRunner; o default Unsupported
+// responde unsupported_command). Tipos novos entram em seus proprios arquivos
+// no app e ligam em Executor.implemented; o registro duravel de efeitos fica
+// em protocol.run_effect/journal.blood e e aplicado por process para os tipos
+// t3.answer/t3.start/t3.send quando Executor.implemented os aceita.
 namespace protocol
 
 pub const TYPE_STATUS: str = "t3.status"
@@ -70,7 +74,7 @@ pub struct Outcome {
 // Cada tipo implementado no app responde por estas operacoes. implemented()
 // separa tipos ativos de tipos ainda nao implementados (unsupported_command).
 // O protocolo nunca imprime comandos, respostas ou campos secretos.
-pub service Executor {
+pub service Executor default Unsupported {
     fn implemented(kind: str) -> bool;
     fn status(channel: str, id: str) -> Reply;
     fn pending(channel: str, id: str) -> Reply;

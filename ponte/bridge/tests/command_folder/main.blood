@@ -580,7 +580,7 @@ fn run_parse_envelope(args: Vec<str>, hcfg: HConfig) -> u8 needs { command_folde
     }
 }
 
-fn run_accept_one(args: Vec<str>, hcfg: HConfig) -> u8 needs { command_folder.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+fn run_accept_one(args: Vec<str>, hcfg: HConfig) -> u8 needs { protocol.Executor, command_folder.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     let name: str = arg_val(args.clone(), "--name") ?? ""
     let mb_res = prepare_mb(args, hcfg)
     match mb_res {
@@ -594,7 +594,7 @@ fn run_accept_one(args: Vec<str>, hcfg: HConfig) -> u8 needs { command_folder.Co
     }
 }
 
-fn run_run_one(args: Vec<str>, hcfg: HConfig) -> u8 needs { command_folder.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+fn run_run_one(args: Vec<str>, hcfg: HConfig) -> u8 needs { protocol.Executor, command_folder.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     let name: str = arg_val(args.clone(), "--name") ?? ""
     let mb_res = prepare_mb(args, hcfg)
     match mb_res {
@@ -612,7 +612,7 @@ fn run_run_one(args: Vec<str>, hcfg: HConfig) -> u8 needs { command_folder.Comma
     }
 }
 
-fn run_accept_all(args: Vec<str>, hcfg: HConfig) -> u8 needs { command_folder.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+fn run_accept_all(args: Vec<str>, hcfg: HConfig) -> u8 needs { protocol.Executor, command_folder.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     let mb_res = prepare_mb(args, hcfg)
     match mb_res {
         CommandFolder_or_err.Ok(mb) => {
@@ -724,7 +724,7 @@ fn run_fuzz_parse(args: Vec<str>) -> u8 needs { command_folder.CommandHandler, s
     0u8
 }
 
-fn run_daemon(args: Vec<str>, hcfg: HConfig) -> u8 needs { command_folder.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
+fn run_daemon(args: Vec<str>, hcfg: HConfig) -> u8 needs { protocol.Executor, command_folder.CommandHandler, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.Unsafe } {
     let root: str = arg_val(args.clone(), "--data") ?? ""
     let mopts: command_folder.CommandFolderOptions = command_folder.CommandFolderOptions {
         poll_ms: hcfg.poll_ms,
@@ -745,7 +745,7 @@ pub fn main() -> u8
     }
     let cmd: str = args[0].clone()
     let hcfg: HConfig = parse_hcfg(args.clone())
-    provide { std.Unsafe } { provide { std.sys.ProcSys, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.tasks.PoolTasks, Handler(hcfg.clone()) } {
+    provide { std.Unsafe } { provide { std.sys.ProcSys, cfg.secure_fs.UmaskSys, cfg.secure_fs.AclSys, cfg.secure_fs.WinSecSys, std.tasks.PoolTasks, Handler(hcfg.clone()), protocol.Unsupported } {
         match runner.adopt_process_tree() {
             .Ok(_) => (),
             .Err(why) => {
