@@ -47,8 +47,8 @@ pub struct Intervals {
 
 @derive(std.Show, std.Eq)
 pub struct Limits {
-    pub mailbox_request_bytes: u64,
-    pub mailbox_output_bytes: u64,
+    pub command_request_bytes: u64,
+    pub command_output_bytes: u64,
     pub webhook_body_bytes: u64,
     pub request_timeout_s: u64,
 }
@@ -498,7 +498,7 @@ fn valid_channel_id(s: str) -> bool {
 
 // Caminho absoluto de configuracao: POSIX comeca em '/'; no Windows tambem aceita
 // unidade absoluta (X:\... ou X:/..., sem outro ':'), mantendo '/' para compatibilidade
-// com configuracoes e provas existentes. Quem consome (token, mailbox, secure_fs) aplica
+// com configuracoes e provas existentes. Quem consome (token, command_folder, secure_fs) aplica
 // a validacao estrita do seu sistema.
 fn caminho_absoluto_config(p: str) -> bool {
     let b: [u8] = p
@@ -619,16 +619,16 @@ fn parse_output(v: std.json.Value, prefix: str) -> OutputSpec fails { ConfigErro
 
 // Registro de adaptadores de entrada: um adaptador novo e uma linha aqui e um parser.
 fn parse_input_adapter(name: str, v: std.json.Value, prefix: str) -> InputSpec fails { ConfigError } {
-    if name == "mailbox" { return parse_input_mailbox(v, prefix)? }
+    if name == "command_folder" || name == "mailbox" { return parse_input_command_folder(v, prefix)? }
     if name == "http_inbox" { return parse_input_http_inbox(v, prefix)? }
     fail err(field_path(prefix, "adapter"), "adaptador desconhecido")
 }
 
-fn parse_input_mailbox(v: std.json.Value, prefix: str) -> InputSpec fails { ConfigError } {
+fn parse_input_command_folder(v: std.json.Value, prefix: str) -> InputSpec fails { ConfigError } {
     check_object_keys(v, prefix, ["adapter", "path"])?
     let path: str = req_str(v, "path", prefix)?
     validate_abs_path(path, "${prefix}.path")?
-    InputSpec { adapter: "mailbox".clone(), path: path, url: "".clone(), max_poll_s: 0u64 }
+    InputSpec { adapter: "command_folder".clone(), path: path, url: "".clone(), max_poll_s: 0u64 }
 }
 
 fn parse_input_http_inbox(v: std.json.Value, prefix: str) -> InputSpec fails { ConfigError } {
@@ -727,22 +727,44 @@ fn parse_intervals(v: std.json.Value) -> Intervals fails { ConfigError } {
 
 fn parse_limits(v: std.json.Value) -> Limits fails { ConfigError } {
     let def: Limits = Limits {
-        mailbox_request_bytes: 524288u64,
-        mailbox_output_bytes: 200000u64,
+        command_request_bytes: 524288u64,
+        command_output_bytes: 200000u64,
         webhook_body_bytes: 1048576u64,
         request_timeout_s: 600u64,
     }
     match get_val(v, "limits") {
         .None => def,
         .Some(lv) => {
-            check_object_keys(lv, "limits", ["mailbox_request_bytes", "mailbox_output_bytes", "webhook_body_bytes", "request_timeout_s"])?
-            let a: u64 = opt_u64(lv, "mailbox_request_bytes", "limits", def.mailbox_request_bytes, 1024u64, 16777216u64)?
-            let b: u64 = opt_u64(lv, "mailbox_output_bytes", "limits", def.mailbox_output_bytes, 1024u64, 16777216u64)?
+            check_object_keys(lv, "limits", ["command_request_bytes", "mailbox_request_bytes", "command_output_bytes", "mailbox_output_bytes", "webhook_body_bytes", "request_timeout_s"])?
+            let req_new: bool = match get_val(lv, "command_request_bytes") { .Some(_) => true, .None => false }
+            let req_old: bool = match get_val(lv, "mailbox_request_bytes") { .Some(_) => true, .None => false }
+            if req_new && req_old {
+                fail err("limits.command_request_bytes", "nome antigo mailbox_request_bytes e nome novo command_request_bytes nao podem aparecer juntos")
+            }
+            let out_new: bool = match get_val(lv, "command_output_bytes") { .Some(_) => true, .None => false }
+            let out_old: bool = match get_val(lv, "mailbox_output_bytes") { .Some(_) => true, .None => false }
+            if out_new && out_old {
+                fail err("limits.command_output_bytes", "nome antigo mailbox_output_bytes e nome novo command_output_bytes nao podem aparecer juntos")
+            }
+            let a: u64 = if req_new {
+                opt_u64(lv, "command_request_bytes", "limits", def.command_request_bytes, 1024u64, 16777216u64)?
+            } else if req_old {
+                opt_u64(lv, "mailbox_request_bytes", "limits", def.command_request_bytes, 1024u64, 16777216u64)?
+            } else {
+                def.command_request_bytes
+            }
+            let b: u64 = if out_new {
+                opt_u64(lv, "command_output_bytes", "limits", def.command_output_bytes, 1024u64, 16777216u64)?
+            } else if out_old {
+                opt_u64(lv, "mailbox_output_bytes", "limits", def.command_output_bytes, 1024u64, 16777216u64)?
+            } else {
+                def.command_output_bytes
+            }
             let c: u64 = opt_u64(lv, "webhook_body_bytes", "limits", def.webhook_body_bytes, 1024u64, 16777216u64)?
             let d: u64 = opt_u64(lv, "request_timeout_s", "limits", def.request_timeout_s, 1u64, 3600u64)?
             Limits {
-                mailbox_request_bytes: a,
-                mailbox_output_bytes: b,
+                command_request_bytes: a,
+                command_output_bytes: b,
                 webhook_body_bytes: c,
                 request_timeout_s: d,
             }
@@ -845,7 +867,7 @@ impl std.Show for InputSpec {
         s.push("InputSpec { adapter: \"")
         s.push(x.adapter)
         s.push("\"")
-        if x.adapter == "mailbox" {
+        if x.adapter == "command_folder" {
             s.push(", path: \"")
             s.push(x.path)
             s.push("\"")
@@ -974,7 +996,7 @@ fn output_value(o: OutputSpec) -> std.json.Value {
 fn input_value(x: InputSpec) -> std.json.Value {
     let obj = std.json.object()
     obj.push("adapter", std.json.Value.Str { value: x.adapter.clone() })
-    if x.adapter == "mailbox" {
+    if x.adapter == "command_folder" {
         obj.push("path", std.json.Value.Str { value: x.path.clone() })
     } else if x.adapter == "http_inbox" {
         obj.push("url", std.json.Value.Str { value: redact_url(x.url) })
@@ -1028,8 +1050,8 @@ pub fn display(c: Config) -> str {
     iv.push("reconcile_s", std.json.Value.from_u64(c.intervals.reconcile_s))
     root.push("intervals", iv.finish())
     let lm = std.json.object()
-    lm.push("mailbox_request_bytes", std.json.Value.from_u64(c.limits.mailbox_request_bytes))
-    lm.push("mailbox_output_bytes", std.json.Value.from_u64(c.limits.mailbox_output_bytes))
+    lm.push("command_request_bytes", std.json.Value.from_u64(c.limits.command_request_bytes))
+    lm.push("command_output_bytes", std.json.Value.from_u64(c.limits.command_output_bytes))
     lm.push("webhook_body_bytes", std.json.Value.from_u64(c.limits.webhook_body_bytes))
     lm.push("request_timeout_s", std.json.Value.from_u64(c.limits.request_timeout_s))
     root.push("limits", lm.finish())

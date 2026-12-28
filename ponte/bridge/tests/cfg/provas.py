@@ -895,7 +895,7 @@ def base_config(secret_path=True):
                     "auth": "bearer",
                     "format": "canonical",
                 },
-                "input": {"adapter": "mailbox", "path": "/var/tmp/mailbox"},
+                "input": {"adapter": "command_folder", "path": "/var/tmp/commands"},
             },
             {
                 "id": "beta",
@@ -920,8 +920,8 @@ def base_config(secret_path=True):
         "paths": {"t3_cli": "/usr/local/bin/t3"},
         "intervals": {"reconcile_s": 60},
         "limits": {
-            "mailbox_request_bytes": 524288,
-            "mailbox_output_bytes": 200000,
+            "command_request_bytes": 524288,
+            "command_output_bytes": 200000,
             "webhook_body_bytes": 1048576,
             "request_timeout_s": 600,
         },
@@ -979,7 +979,7 @@ def part5(tmp):
     al, be, ga = disp["channels"]
     need(al["enabled"] is True and al["level"] == "important" and al["authenticator"] is True, f"alpha: {al}")
     need(al["output"] == {"adapter": "webhook", "url": "https://example.invalid/<oculto>", "auth": "bearer", "format": "canonical"}, f"alpha.output: {al['output']}")
-    need(al["input"] == {"adapter": "mailbox", "path": "/var/tmp/mailbox"}, f"alpha.input: {al['input']}")
+    need(al["input"] == {"adapter": "command_folder", "path": "/var/tmp/commands"}, f"alpha.input: {al['input']}")
     need(be["enabled"] is True and be["level"] == "requests" and be["authenticator"] is True, f"beta: {be}")
     need(be["output"]["auth"] == "standard-webhooks" and be["output"]["url"] == "https://example.invalid/<oculto>", f"beta.output: {be['output']}")
     need(be["input"] == {"adapter": "http_inbox", "url": "https://example.invalid/<oculto>", "max_poll_s": 30}, f"beta.input: {be['input']}")
@@ -988,14 +988,45 @@ def part5(tmp):
     need("input" not in ga, f"gamma.input nao deveria existir: {ga}")
     need(disp["paths"] == {"t3_cli": "/usr/local/bin/t3"}, f"paths: {disp['paths']}")
     need(disp["intervals"] == {"reconcile_s": 60}, f"intervalos: {disp['intervals']}")
-    need(disp["limits"] == {"mailbox_request_bytes": 524288, "mailbox_output_bytes": 200000, "webhook_body_bytes": 1048576, "request_timeout_s": 600}, f"limits: {disp['limits']}")
+    need(disp["limits"] == {"command_request_bytes": 524288, "command_output_bytes": 200000, "webhook_body_bytes": 1048576, "request_timeout_s": 600}, f"limits: {disp['limits']}")
+
+    # formato antigo completo: adapter mailbox e limites mailbox_* sobem iguais aos nomes novos
+    velho = base_config()
+    velho["channels"][0]["input"]["adapter"] = "mailbox"
+    velho["limits"] = {
+        "mailbox_request_bytes": 700000,
+        "mailbox_output_bytes": 300000,
+        "webhook_body_bytes": 1048576,
+        "request_timeout_s": 600,
+    }
+    dvelho = load_ok(velho)
+    need(dvelho["channels"][0]["input"] == {"adapter": "command_folder", "path": "/var/tmp/commands"}, f"input antigo normalizado: {dvelho['channels'][0]['input']}")
+    need(dvelho["limits"] == {"command_request_bytes": 700000, "command_output_bytes": 300000, "webhook_body_bytes": 1048576, "request_timeout_s": 600}, f"limits antigos normalizados: {dvelho['limits']}")
+    equivalente = base_config()
+    equivalente["limits"] = {
+        "command_request_bytes": 700000,
+        "command_output_bytes": 300000,
+        "webhook_body_bytes": 1048576,
+        "request_timeout_s": 600,
+    }
+    need(load_ok(equivalente) == dvelho, "config antiga e nova devem produzir a mesma exibicao")
+
+    # config.example.json do instalador usa os nomes novos e carrega
+    exemplo_path = os.path.normpath(os.path.join(ROOT, "..", "..", "..", "instalacao", "config.example.json"))
+    with open(exemplo_path, "r", encoding="utf-8") as f:
+        exemplo_txt = f.read()
+    need("mailbox" not in exemplo_txt, "config.example.json ainda cita mailbox")
+    dex = load_ok(exemplo_txt)
+    need(dex["channels"][0]["input"] == {"adapter": "command_folder", "path": "/var/lib/ponte-blood/commands-muse"}, f"input do exemplo: {dex['channels'][0]['input']}")
+    need(dex["limits"]["command_request_bytes"] == 524288 and dex["limits"]["command_output_bytes"] == 200000, f"limits do exemplo: {dex['limits']}")
+    need("mailbox_request_bytes" not in dex["limits"] and "mailbox_output_bytes" not in dex["limits"], f"exemplo com limite antigo: {dex['limits']}")
 
     # minimo: canais vazios, installation, intervals e limits padrao
     dmin = load_ok(minimal_config())
     need(dmin["installation"] == {"name": "ponte-blood", "locale": "pt-BR"}, f"installation padrao: {dmin['installation']}")
     need(dmin["channels"] == [], f"channels vazios: {dmin['channels']}")
     need(dmin["intervals"] == {"reconcile_s": 60}, f"intervalos padrao: {dmin['intervals']}")
-    need(dmin["limits"] == {"mailbox_request_bytes": 524288, "mailbox_output_bytes": 200000, "webhook_body_bytes": 1048576, "request_timeout_s": 600}, f"limits padrao: {dmin['limits']}")
+    need(dmin["limits"] == {"command_request_bytes": 524288, "command_output_bytes": 200000, "webhook_body_bytes": 1048576, "request_timeout_s": 600}, f"limits padrao: {dmin['limits']}")
 
     # padroes de canal: ligado, important, autenticador ligado, sem output/input
     cdef = minimal_config()
@@ -1049,7 +1080,7 @@ def part5(tmp):
     add("chave desconhecida output", mutate(lambda c: c["channels"][0]["output"].__setitem__("extra", 1)), "channels[0].output.extra", "desconhecida")
     add("chave desconhecida input", mutate(lambda c: c["channels"][1]["input"].__setitem__("extra", 1)), "channels[1].input.extra", "desconhecida")
     add("chave desconhecida paths", mutate(lambda c: c["paths"].__setitem__("extra", 1)), "paths.extra", "desconhecida")
-    add("chave antiga paths.mailbox", mutate(lambda c: c["paths"].__setitem__("mailbox", "/tmp/m")), "paths.mailbox", "desconhecida")
+    add("chave antiga paths.commands", mutate(lambda c: c["paths"].__setitem__("commands", "/tmp/m")), "paths.commands", "desconhecida")
     add("chave antiga max_inbox", mutate(lambda c: c.__setitem__("max_inbox", {"enabled": False, "url": ""})), "max_inbox", "desconhecida")
     add("chave desconhecida intervals", mutate(lambda c: c["intervals"].__setitem__("extra", 1)), "intervals.extra", "desconhecida")
     add("chave desconhecida limits", mutate(lambda c: c["limits"].__setitem__("extra", 1)), "limits.extra", "desconhecida")
@@ -1062,7 +1093,7 @@ def part5(tmp):
     add("formato antigo sem version", {
         "t3": {"address": "http://127.0.0.1:3773"},
         "channels": {"alpha": {"enabled": True, "url": "https://example.invalid/h", "auth": "bearer"}, "beta": {"enabled": False}},
-        "paths": {"mailbox": "/var/tmp/m", "t3_cli": "/usr/local/bin/t3"},
+        "paths": {"commands": "/var/tmp/m", "t3_cli": "/usr/local/bin/t3"},
         "max_inbox": {"enabled": False, "url": ""},
     }, "version", "formato antigo")
     add("falta version", mutate(lambda c: c.pop("version")), "version", "formato antigo")
@@ -1121,13 +1152,13 @@ def part5(tmp):
     add("output format numero", mutate(lambda c: c["channels"][0]["output"].__setitem__("format", 2)), "channels[0].output.format", "texto")
     add("output url http localhost", mutate(lambda c: c["channels"][0]["output"].__setitem__("url", "http://localhost:8080/hook")), "channels[0].output.url", "127.0.0.1")
 
-    add("input tipo errado", mutate(lambda c: c["channels"][0].__setitem__("input", "mailbox")), "channels[0].input", "objeto")
+    add("input tipo errado", mutate(lambda c: c["channels"][0].__setitem__("input", "command_folder")), "channels[0].input", "objeto")
     add("input sem adapter", mutate(lambda c: c["channels"][0]["input"].pop("adapter")), "channels[0].input.adapter", "obrigatorio")
     add("input adapter desconhecido", mutate(lambda c: c["channels"][1]["input"].__setitem__("adapter", "queue")), "channels[1].input.adapter", "desconhecido")
-    add("mailbox sem path", mutate(lambda c: c["channels"][0]["input"].pop("path")), "channels[0].input.path", "obrigatorio")
-    add("mailbox path relativo", mutate(lambda c: c["channels"][0]["input"].__setitem__("path", "relativo/mail")), "channels[0].input.path", "absoluto")
-    add("mailbox path numero", mutate(lambda c: c["channels"][0]["input"].__setitem__("path", 9)), "channels[0].input.path", "texto")
-    add("mailbox path grande", mutate(lambda c: c["channels"][0]["input"].__setitem__("path", "/" + "a" * 4096)), "channels[0].input.path", "invalido")
+    add("command_folder sem path", mutate(lambda c: c["channels"][0]["input"].pop("path")), "channels[0].input.path", "obrigatorio")
+    add("command_folder path relativo", mutate(lambda c: c["channels"][0]["input"].__setitem__("path", "relativo/mail")), "channels[0].input.path", "absoluto")
+    add("command_folder path numero", mutate(lambda c: c["channels"][0]["input"].__setitem__("path", 9)), "channels[0].input.path", "texto")
+    add("command_folder path grande", mutate(lambda c: c["channels"][0]["input"].__setitem__("path", "/" + "a" * 4096)), "channels[0].input.path", "invalido")
     add("http_inbox sem url", mutate(lambda c: c["channels"][1]["input"].pop("url")), "channels[1].input.url", "obrigatorio")
     add("http_inbox http", mutate(lambda c: c["channels"][1]["input"].__setitem__("url", "http://example.invalid/inbox")), "channels[1].input.url", "https")
     add("http_inbox userpass", mutate(lambda c: c["channels"][1]["input"].__setitem__("url", f"https://u:{SEGREDO}@example.invalid/inbox")), "channels[1].input.url", "usuario/senha")
@@ -1153,11 +1184,14 @@ def part5(tmp):
     add("intervalo reconciliacao alto", mutate(lambda c: c["intervals"].__setitem__("reconcile_s", 3601)), "intervals.reconcile_s", "faixa")
     add("intervalo tipo texto", mutate(lambda c: c["intervals"].__setitem__("reconcile_s", "60")), "intervals.reconcile_s", "inteiro")
     add("intervalo negativo", mutate(lambda c: c["intervals"].__setitem__("reconcile_s", -1)), "intervals.reconcile_s", "inteiro")
-    add("limite baixo", mutate(lambda c: c["limits"].__setitem__("mailbox_request_bytes", 1023)), "limits.mailbox_request_bytes", "faixa")
+    add("limite baixo", mutate(lambda c: c["limits"].__setitem__("command_request_bytes", 1023)), "limits.command_request_bytes", "faixa")
+    add("limite antigo baixo", mutate(lambda c: (c["limits"].pop("command_request_bytes"), c["limits"].__setitem__("mailbox_request_bytes", 1023))), "limits.mailbox_request_bytes", "faixa")
     add("limite alto", mutate(lambda c: c["limits"].__setitem__("webhook_body_bytes", 16777217)), "limits.webhook_body_bytes", "faixa")
     add("limite timeout zero", mutate(lambda c: c["limits"].__setitem__("request_timeout_s", 0)), "limits.request_timeout_s", "faixa")
-    add("limite negativo", mutate(lambda c: c["limits"].__setitem__("mailbox_output_bytes", -5)), "limits.mailbox_output_bytes", "inteiro")
-    add("limite tipo booleano", mutate(lambda c: c["limits"].__setitem__("mailbox_output_bytes", True)), "limits.mailbox_output_bytes", "inteiro")
+    add("limite negativo", mutate(lambda c: c["limits"].__setitem__("command_output_bytes", -5)), "limits.command_output_bytes", "inteiro")
+    add("limite tipo booleano", mutate(lambda c: c["limits"].__setitem__("command_output_bytes", True)), "limits.command_output_bytes", "inteiro")
+    add("limites nome antigo e novo juntos request", mutate(lambda c: c["limits"].__setitem__("mailbox_request_bytes", 524288)), "limits.command_request_bytes", "mailbox_request_bytes")
+    add("limites nome antigo e novo juntos output", mutate(lambda c: c["limits"].__setitem__("mailbox_output_bytes", 200000)), "limits.command_output_bytes", "mailbox_output_bytes")
     add("caminho t3_cli relativo", mutate(lambda c: c["paths"].__setitem__("t3_cli", "t3")), "paths.t3_cli", "absoluto")
     add("caminho t3_cli numero", mutate(lambda c: c["paths"].__setitem__("t3_cli", 9)), "paths.t3_cli", "texto")
     add("caminho t3_cli grande", mutate(lambda c: c["paths"].__setitem__("t3_cli", "/" + "a" * 4096)), "paths.t3_cli", "invalido")
