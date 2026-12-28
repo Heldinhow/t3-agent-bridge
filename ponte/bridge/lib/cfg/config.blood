@@ -54,6 +54,11 @@ pub struct Limits {
 }
 
 @derive(std.Eq)
+pub struct HttpApi {
+    pub port: u64,
+}
+
+@derive(std.Eq)
 pub struct Config {
     pub version: u64,
     pub installation_name: str,
@@ -63,6 +68,7 @@ pub struct Config {
     pub t3_cli_path: str,
     pub intervals: Intervals,
     pub limits: Limits,
+    pub http_api: Option<HttpApi>,
 }
 
 pub const MAX_CONFIG_BYTES: u64 = 65536u64
@@ -621,7 +627,13 @@ fn parse_output(v: std.json.Value, prefix: str) -> OutputSpec fails { ConfigErro
 fn parse_input_adapter(name: str, v: std.json.Value, prefix: str) -> InputSpec fails { ConfigError } {
     if name == "command_folder" || name == "mailbox" { return parse_input_command_folder(v, prefix)? }
     if name == "http_inbox" { return parse_input_http_inbox(v, prefix)? }
+    if name == "http_api" { return parse_input_http_api(v, prefix)? }
     fail err(field_path(prefix, "adapter"), "adaptador desconhecido")
+}
+
+fn parse_input_http_api(v: std.json.Value, prefix: str) -> InputSpec fails { ConfigError } {
+    check_object_keys(v, prefix, ["adapter"])?
+    InputSpec { adapter: "http_api".clone(), path: "".clone(), url: "".clone(), max_poll_s: 0u64 }
 }
 
 fn parse_input_command_folder(v: std.json.Value, prefix: str) -> InputSpec fails { ConfigError } {
@@ -700,6 +712,50 @@ fn parse_channels(root: std.json.Value) -> Vec<Channel> fails { ConfigError } {
             out
         },
         _ => fail err("channels", "esperado lista"),
+    }
+}
+
+fn parse_http_api(root: std.json.Value) -> Option<HttpApi> fails { ConfigError } {
+    match get_val(root, "http_api") {
+        .None => Option.None,
+        .Some(v) => {
+            check_object_keys(v, "http_api", ["port"])?
+            let port_val: std.json.Value = match get_val(v, "port") {
+                .Some(x) => x,
+                .None => fail err("http_api.port", "obrigatorio"),
+            };
+            match port_val {
+                std.json.Value.Number { .. } => match port_val.as_u64() {
+                    .Some(n) => {
+                        if n < 1024u64 || n > 65535u64 {
+                            fail err("http_api.port", "valor fora da faixa 1024..65535")
+                        }
+                        Option.Some(HttpApi { port: n })
+                    },
+                    .None => fail err("http_api.port", "esperado inteiro"),
+                },
+                _ => fail err("http_api.port", "esperado inteiro"),
+            }
+        },
+    }
+}
+
+fn check_http_api_channel(channels: Vec<Channel>, http_api: Option<HttpApi>) fails { ConfigError } {
+    let i: u64 = 0u64
+    while i < channels.len() {
+        let ch: Channel = channels.get(i) ?? Channel {
+            id: "".clone(), enabled: false, level: "important".clone(), authenticator: true,
+            output: Option.None, input: Option.None,
+        }
+        if ch.enabled {
+            match ch.input {
+                .Some(inp) => if inp.adapter == "http_api" && http_api is Option.None {
+                    fail err("http_api", "obrigatorio quando um canal ligado usa http_api")
+                },
+                .None => (),
+            }
+        }
+        i += 1u64
     }
 }
 
@@ -791,10 +847,12 @@ pub fn parse_text(text: str) -> Config fails { ConfigError } {
         _ => fail err("config", "raiz deve ser objeto"),
     }
     let version: u64 = parse_version(root)?
-    check_object_keys(root, "", ["version", "installation", "t3", "channels", "paths", "intervals", "limits"])?
+    check_object_keys(root, "", ["version", "installation", "t3", "channels", "paths", "intervals", "limits", "http_api"])?
     let (installation_name, locale): (str, str) = parse_installation(root)?
     let t3_address: str = parse_t3(root)?
     let channels: Vec<Channel> = parse_channels(root)?
+    let http_api: Option<HttpApi> = parse_http_api(root)?
+    check_http_api_channel(channels.clone(), http_api.clone())?
     let t3_cli_path: str = parse_paths(root)?
     let intervals: Intervals = parse_intervals(root)?
     let limits: Limits = parse_limits(root)?
@@ -807,6 +865,7 @@ pub fn parse_text(text: str) -> Config fails { ConfigError } {
         t3_cli_path: t3_cli_path,
         intervals: intervals,
         limits: limits,
+        http_api: http_api,
     }
 }
 
@@ -915,7 +974,16 @@ impl std.Show for Config {
         s.push(x.locale)
         s.push("\", t3_address: \"")
         s.push(x.t3_address)
-        s.push("\", channels: [")
+        s.push("\", http_api: ")
+        match x.http_api {
+            .Some(h) => {
+                s.push("HttpApi { port: ")
+                s.push(std.text.show(h.port))
+                s.push(" }")
+            },
+            .None => s.push("none"),
+        }
+        s.push(", channels: [")
         let i: u64 = 0u64
         while i < x.channels.len() {
             if i > 0u64 { s.push(", ") }
@@ -1032,6 +1100,14 @@ pub fn display(c: Config) -> str {
     let t3 = std.json.object()
     t3.push("address", std.json.Value.Str { value: c.t3_address.clone() })
     root.push("t3", t3.finish())
+    match c.http_api {
+        Option.Some(h) => {
+            let ha = std.json.object()
+            ha.push("port", std.json.Value.from_u64(h.port))
+            root.push("http_api", ha.finish())
+        },
+        Option.None => (),
+    }
     let chans: buf<std.json.Value> = std.buf.new<std.json.Value>()
     let i: u64 = 0u64
     while i < c.channels.len() {
